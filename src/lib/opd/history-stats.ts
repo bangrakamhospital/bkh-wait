@@ -1,13 +1,16 @@
 import { isoWeekday } from "./history-range";
 import {
   HISTORY_MIN_N,
+  SERVICE_STEPS,
   type HistoryChange,
   type HistoryClinic,
   type HistoryHour,
   type HistorySegment,
+  type HistorySteps,
   type HistoryTrendPoint,
   type HistoryWeekday,
   type OpdHistory,
+  type ServiceStepKey,
 } from "./history-types";
 import { mean, mergeSorted, roundOrNull, segment } from "./stats";
 
@@ -37,7 +40,23 @@ export interface HistoryDayRow {
   rx_wait_minutes: number[];
   rx_excluded: number;
   has_segments: boolean;
+  /** Service steps: visits that qualify and seconds per step over them. */
+  steps_n: number;
+  step_wait_screen_sec: number;
+  step_screen_sec: number;
+  step_wait_doctor_sec: number;
+  step_doctor_sec: number;
+  step_wait_rx_sec: number;
+  has_steps: boolean;
 }
+
+const STEP_COLUMNS = {
+  waitScreen: "step_wait_screen_sec",
+  screen: "step_screen_sec",
+  waitDoctor: "step_wait_doctor_sec",
+  doctor: "step_doctor_sec",
+  waitRx: "step_wait_rx_sec",
+} as const satisfies Record<ServiceStepKey, keyof HistoryDayRow>;
 
 /**
  * opd_hourly summed over the same clinic-days, per clinic and hour.
@@ -135,6 +154,27 @@ class SegmentCell implements SuppressionCell {
   }
 }
 
+/** Service steps of a scope's total. */
+class StepsCell implements SuppressionCell {
+  n = 0;
+  hidden = false;
+  base = 0;
+  /** Seconds per step, in the order of SERVICE_STEPS. */
+  readonly seconds = SERVICE_STEPS.map(() => 0);
+
+  add(row: HistoryDayRow): void {
+    // Without seen visits there is no base (a recount can still find some),
+    // and a clinic that has none in the whole period is not listed: its
+    // visits would be in the total but in no cell of the suppression list.
+    if (!row.has_steps || row.seen === 0) return;
+    this.n += row.steps_n;
+    this.base += row.seen;
+    SERVICE_STEPS.forEach(({ key }, i) => {
+      this.seconds[i] += row[STEP_COLUMNS[key]];
+    });
+  }
+}
+
 class DataCell {
   seen = 0;
   readonly days = new Set<string>();
@@ -158,6 +198,7 @@ interface HourCell extends SuppressionCell {
 /** The lists of all visible clinics together, or of one clinic. */
 class Scope {
   readonly total = new DataCell();
+  readonly steps = new StepsCell();
   readonly trend = new Map<string, DataCell>();
   readonly weekdays = new Map<number, DataCell>();
   readonly hours = new Map<number, HourCell>();
@@ -177,6 +218,7 @@ class Scope {
     const point = getOrCreate(this.trend, pointKey, () => new DataCell());
     const weekdayCell = getOrCreate(this.weekdays, weekday, () => new DataCell());
     for (const cell of [this.total, point, weekdayCell]) cell.add(row);
+    this.steps.add(row);
     if (daily) getOrCreate(this.weekdayPoints, weekday, () => new Map<string, DataCell>()).set(pointKey, point);
   }
 
@@ -232,6 +274,7 @@ export interface PeriodCells {
   /** Clinics with at least one visit seen, in display order. */
   clinics: ClinicScope[];
   daysWithoutSegments: number;
+  daysWithoutSteps: number;
 }
 
 /** Groups one period into cells and decides which of them are hidden. */
@@ -243,6 +286,7 @@ export function buildPeriod(
   const all = new Scope(granularity);
   const byCode = new Map<string, ClinicScope>();
   const daysWithoutSegments = new Set<string>();
+  const daysWithoutSteps = new Set<string>();
 
   for (const row of rows) {
     const clinic = getOrCreate(byCode, row.clinic_code, () => ({
@@ -259,6 +303,7 @@ export function buildPeriod(
     all.addDay(row);
     clinic.scope.addDay(row);
     if (row.seen > 0 && !row.has_segments) daysWithoutSegments.add(row.visit_date);
+    if (row.seen > 0 && !row.has_steps) daysWithoutSteps.add(row.visit_date);
   }
   for (const row of hours) {
     if (row.seen === 0) continue;
@@ -280,7 +325,14 @@ export function buildPeriod(
       ...clinics.flatMap((c) => c.scope.lists(key)),
     ]);
   }
-  return { all, clinics, daysWithoutSegments: daysWithoutSegments.size };
+  // The steps are published for the total and the clinics only.
+  suppress([{ total: all.steps, cells: clinics.map((c) => c.scope.steps) }]);
+  return {
+    all,
+    clinics,
+    daysWithoutSegments: daysWithoutSegments.size,
+    daysWithoutSteps: daysWithoutSteps.size,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +352,39 @@ function publishSegment(cell: SegmentCell): HistorySegment {
     };
   }
   return { ...segment(mergeSorted(cell.minutes), cell.excluded, cell.base), suppressed: false };
+}
+
+/**
+ * Average whole minutes of the steps and their total, for n > 0 visits. The
+ * total is rounded first. Every step gets its whole minutes, and the minutes
+ * still missing go to the steps with the largest remainders (equal ones in
+ * step order), so the steps always add up to the total. All of them are
+ * >= 0, and a step of 0 seconds stays 0. Exact (whole seconds).
+ */
+export function roundSteps(seconds: readonly number[], n: number): { minutes: number[]; totalMinutes: number } {
+  const divisor = n * 60;
+  const totalMinutes = Math.round(seconds.reduce((a, b) => a + b, 0) / divisor);
+  const minutes = seconds.map((s) => (s - (s % divisor)) / divisor);
+  const missing = totalMinutes - minutes.reduce((a, b) => a + b, 0);
+  const byRemainder = seconds.map((s, i) => ({ i, rest: s % divisor })).sort((a, b) => b.rest - a.rest || a.i - b.i);
+  for (const { i } of byRemainder.slice(0, missing)) minutes[i]++;
+  return { minutes, totalMinutes };
+}
+
+/**
+ * n can be higher than base (frozen `seen`) after a recount; those n visits
+ * were seen too, so base is then n. A hidden cell keeps its own base, which
+ * would otherwise give n away.
+ */
+function publishSteps({ n, base, seconds, hidden }: StepsCell): HistorySteps {
+  if (hidden) return { steps: null, totalMinutes: null, n: null, base, suppressed: true };
+  if (n === 0) return { steps: null, totalMinutes: null, n: 0, base, suppressed: false };
+  const { minutes, totalMinutes } = roundSteps(seconds, n);
+  const steps = Object.fromEntries(SERVICE_STEPS.map(({ key }, i) => [key, minutes[i]])) as Record<
+    ServiceStepKey,
+    number
+  >;
+  return { steps, totalMinutes, n, base: Math.max(base, n), suppressed: false };
 }
 
 function publishCell(cell: DataCell) {
@@ -323,12 +408,13 @@ function publishChange(current: HistorySegment, previous: SegmentCell | undefine
 
 /** A total or clinic row with its change; `previous` null = no previous period. */
 function publishRow(
-  cell: DataCell,
+  { total, steps }: Scope,
   previous: { cell: DataCell | undefined } | null,
 ): Omit<HistoryClinic, "clinicCode" | "clinicName"> {
-  const row = publishCell(cell);
+  const row = publishCell(total);
   return {
     ...row,
+    serviceSteps: publishSteps(steps),
     screenToDoctorChange: previous && publishChange(row.screenToDoctor, previous.cell?.screen),
     doctorToRxChange: previous && publishChange(row.doctorToRx, previous.cell?.rx),
   };
@@ -343,6 +429,7 @@ export function publishHistory(
   OpdHistory,
   | "daysWithData"
   | "daysWithoutSegments"
+  | "daysWithoutSteps"
   | "totals"
   | "clinics"
   | "trendClinicCode"
@@ -357,11 +444,12 @@ export function publishHistory(
   return {
     daysWithData: current.all.total.days.size,
     daysWithoutSegments: current.daysWithoutSegments,
-    totals: publishRow(current.all.total, previous && { cell: previous.all.total }),
+    daysWithoutSteps: current.daysWithoutSteps,
+    totals: publishRow(current.all, previous && { cell: previous.all.total }),
     clinics: current.clinics.map((c) => ({
       clinicCode: c.code,
       clinicName: c.name,
-      ...publishRow(c.scope.total, previous && { cell: previousClinics.get(c.code) }),
+      ...publishRow(c.scope, previous && { cell: previousClinics.get(c.code) }),
     })),
     trendClinicCode: selected?.code ?? null,
     trend: byKey(scope.trend).map(([key, cell]): HistoryTrendPoint => ({ key, ...publishCell(cell) })),

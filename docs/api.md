@@ -471,7 +471,7 @@ segments below.
 
 | term | definition |
 | --- | --- |
-| screen time | the **latest** `ovst_service_time` `OPD-SCREEN` `service_begin_datetime` at or before the doctor exam start (not seen yet: the latest one). `opdscreen.begintime/endtime/outtime` are empty in every row and `update_datetime` is the last edit, so they are not used. Screening takes a median 3 min (begin → end); the end is often re-saved after the doctor. |
+| screen time | the **latest** `ovst_service_time` `OPD-SCREEN` `service_begin_datetime` at or before the doctor exam start (not seen yet: the latest one). `opdscreen.begintime/endtime/outtime` are empty in every row and `update_datetime` is the last edit, so they are not used. Screening takes a median 3 min (begin → end). These segments do not use the end; see "Service steps". |
 | doctor exam end | `service_end_datetime` of the same first `OPD-DOCTOR` row (median 1–4 min after the start; missing → start) |
 | medicine handed over | the earliest `rx_dispenser_detail.rx_dispenser_datetime` with `rx_dispenser_type_id = 4` "ผู้จ่ายยา" (depcode `013`). Types 1 ผู้บันทึกรายการใบสั่งยา / 2 ผู้จัดยา / 3 ผู้ตรวจสอบยา are earlier pharmacy steps. The visit is mostly sent home in the same minute. `rx_operator.pay/call_time`, `ovst_rx_queue`, `rx_queue_dispense*`, `ovst_queue_server_*`, `opitemrece_pay` are empty in this HOSxP. |
 | `screenToDoctor` | doctor exam start − screen time, over `seenToday` visits that have a screen time |
@@ -487,6 +487,34 @@ visits at `001` / `047`; none at PCU `032` / `034` and few at `030` (those
 units do not record `OPD-SCREEN`). Drug handover for 63–93 % of seen
 visits with a drug item. Hospital medians: screening → doctor 54–82 min
 (registration → doctor 94–158 min); doctor → medicine 62–111 min.
+
+### Service steps (db/011) — `/opd/history` page only
+
+The hospital's six-line form: five steps that add up to the total. They
+are stored per clinic and day in `wait.opd_daily` as a visit count and
+sums of whole seconds. **No API returns them:** the output of the public
+and central APIs, including `/api/v1/opd/current` and
+`/api/v1/opd/daily`, is unchanged.
+
+| step | from → to |
+| --- | --- |
+| `waitScreen` | registration → screen time (above) |
+| `screen` | screen time → `service_end_datetime` of that **same** `OPD-SCREEN` row (several rows with that begin: the highest `ovst_service_time_id`) |
+| `waitDoctor` | that end → doctor exam start |
+| `doctor` | doctor exam start → end of the same first `OPD-DOCTOR` row (**no** fallback when the end is missing) |
+| `waitRx` | doctor exam end → medicine handed over (a drug item in `opitemrece` is not required) |
+| total | registration → medicine handed over |
+
+Only non-ER visits seen at a clinic, with all six times in order (equal is
+allowed) and every step ≤ 480 min before rounding, are used. The total has
+no limit of its own. All steps use the same visits, so they do not match
+the averages of the wait segments above. An earlier version of this page
+said that the screening end "is often re-saved after the doctor". In
+November 2026 this did not hold for the row used here: its end was after
+the doctor exam start in only 7 of 6496 visits. Other `OPD-SCREEN` rows
+and other months were not checked. Rounding, suppression and caveats
+(about half of the visits seen are used; `waitRx` includes later doctor
+records): [`opd-history.md`](opd-history.md).
 
 ### Visit flow (`OpdBoard.flow`, `wait.opd_flow`, db/008)
 
@@ -672,6 +700,6 @@ waits, not of the clinic medians). `finalized`: `false` = today (changes
 every 5 min) · `true` = recomputed for the whole day from HOSxP by the
 first OPD sync of a later day, never changes again (except the segment
 columns, which `scripts/sync-opd.mjs --resegment=N` recomputes for days
-finalized before db/009). `screenToDoctor` / `doctorToRx` (`WaitSegment`,
+finalized before db/009; `--resteps=N` changes nothing in this API). `screenToDoctor` / `doctorToRx` (`WaitSegment`,
 1 decimal) are `null` for days finalized before db/009 and not
 recomputed.

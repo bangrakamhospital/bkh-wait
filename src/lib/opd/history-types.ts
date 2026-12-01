@@ -54,6 +54,39 @@ export type HistorySegment = {
   suppressed: boolean;
 };
 
+/**
+ * The service steps of one visit, in order (the hospital's own form). They
+ * follow each other without gaps, so they add up to the total.
+ */
+export const SERVICE_STEPS = [
+  { key: "waitScreen", label: "ระยะเวลารอซักประวัติ" },
+  { key: "screen", label: "ระยะเวลาในการซักประวัติ" },
+  { key: "waitDoctor", label: "ระยะเวลาในการรอตรวจ" },
+  { key: "doctor", label: "ระยะเวลาในการตรวจ" },
+  { key: "waitRx", label: "ระยะเวลารอรับยา" },
+] as const;
+
+export const SERVICE_TOTAL_LABEL = "รวมระยะเวลาการให้บริการ";
+
+export type ServiceStepKey = (typeof SERVICE_STEPS)[number]["key"];
+
+/**
+ * Average minutes of the service steps. All of them use the SAME visits:
+ * those with every time recorded, in order, and no step over 480 min.
+ * Whole minutes, rounded on the server so that the steps always add up to
+ * totalMinutes exactly. When `suppressed` is true (see HistorySegment) or
+ * no visit qualifies, steps and totalMinutes are null.
+ */
+export type HistorySteps = {
+  steps: Record<ServiceStepKey, number> | null;
+  totalMinutes: number | null;
+  /** Visits used; 0 = none qualifies; null when suppressed. */
+  n: number | null;
+  /** Visits seen on the days with step data (denominator of n). */
+  base: number;
+  suppressed: boolean;
+};
+
 /** Same cell in the previous period; change = current - previous (negative = faster). */
 export type HistoryChange = {
   previousAvgMinutes: number | null;
@@ -68,6 +101,8 @@ export type HistoryClinic = {
   seen: number;
   screenToDoctor: HistorySegment;
   doctorToRx: HistorySegment;
+  /** The six-line summary: steps + total. */
+  serviceSteps: HistorySteps;
   /** null when OpdHistory.previous is null. */
   screenToDoctorChange: HistoryChange | null;
   doctorToRxChange: HistoryChange | null;
@@ -110,6 +145,8 @@ export type OpdHistory = {
   daysWithData: number;
   /** Days with data but without segment times (finalized before db/009, not recomputed). */
   daysWithoutSegments: number;
+  /** Days with data but without step times (finalized before db/011, not recomputed). */
+  daysWithoutSteps: number;
   totals: Omit<HistoryClinic, "clinicCode" | "clinicName">;
   /** Visible clinics with at least one visit seen, in display order. */
   clinics: HistoryClinic[];

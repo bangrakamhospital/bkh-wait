@@ -3,7 +3,11 @@ import { fmtNum } from "../../format";
 import { HistoryCards } from "./HistoryCards";
 import { HistoryClinicTable } from "./HistoryClinicTable";
 import { HistoryDefinitions } from "./HistoryDefinitions";
+import { HistoryDetails } from "./HistoryDetails";
 import { HistoryExportButton } from "./HistoryExportButton";
+import { HistoryStepsByClinic } from "./HistoryStepsByClinic";
+import { HistoryStepsDefinitions } from "./HistoryStepsDefinitions";
+import { HistoryStepsOverview } from "./HistoryStepsOverview";
 import { HistoryTrendChart } from "./HistoryTrendChart";
 import { HistoryWhenSection } from "./HistoryWhenSection";
 import { fmtPeriodRange } from "./historyFormat";
@@ -44,20 +48,28 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
         ) : null}
       </section>
 
-      <HistoryCards data={data} />
+      <HistoryStepsOverview data={data} />
 
-      <HistoryClinicTable
-        clinics={data.clinics}
-        totals={data.totals}
-        baseQuery={baseQuery}
-        selectedCode={data.trendClinicCode}
-      />
+      <HistoryStepsByClinic clinics={data.clinics} daysWithoutSteps={data.daysWithoutSteps} />
 
-      <HistoryTrendChart points={data.trend} granularity={data.granularity} scopeLabel={scopeLabel} />
+      <HistoryStepsDefinitions />
 
-      <HistoryWhenSection weekdays={data.weekdays} hours={data.hours} scopeLabel={scopeLabel} />
+      <HistoryDetails initiallyOpen={data.trendClinicCode !== null}>
+        <HistoryCards data={data} />
 
-      <HistoryDefinitions />
+        <HistoryClinicTable
+          clinics={data.clinics}
+          totals={data.totals}
+          baseQuery={baseQuery}
+          selectedCode={data.trendClinicCode}
+        />
+
+        <HistoryTrendChart points={data.trend} granularity={data.granularity} scopeLabel={scopeLabel} />
+
+        <HistoryWhenSection weekdays={data.weekdays} hours={data.hours} scopeLabel={scopeLabel} />
+
+        <HistoryDefinitions />
+      </HistoryDetails>
     </>
   );
 }

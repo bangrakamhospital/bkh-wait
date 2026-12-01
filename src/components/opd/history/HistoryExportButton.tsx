@@ -2,7 +2,15 @@
 
 import { useState } from "react";
 import { Download, Loader2 } from "lucide-react";
-import type { HistoryClinic, HistorySegment, OpdHistory } from "@/lib/opd/history-types";
+import type { Workbook } from "exceljs";
+import {
+  SERVICE_STEPS,
+  SERVICE_TOTAL_LABEL,
+  type HistoryClinic,
+  type HistorySegment,
+  type HistorySteps,
+  type OpdHistory,
+} from "@/lib/opd/history-types";
 import { buttonGhostClass } from "../../ui";
 import {
   SUPPRESSED_TEXT,
@@ -17,6 +25,7 @@ import {
 type Cell = string | number | null;
 type Table = { name: string; title: string; columns: string[]; rows: Cell[][]; footer?: Cell[][] };
 
+const BORDER = { style: "thin" as const, color: { argb: "FFD4D4D8" } };
 const NO_TIME = "ไม่มีข้อมูลเวลา";
 
 const num = (s: HistorySegment, v: number | null): Cell => (s.suppressed ? SUPPRESSED_TEXT : v === null ? NO_TIME : v);
@@ -128,6 +137,61 @@ const bangkokStamp = (): string => {
 
 const sanitize = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "");
 
+const OTHER_SHEETS_NOTE =
+  "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
+const STEPS_GROUP_NOTE =
+  "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม";
+const NO_DATA = "ไม่มีข้อมูล";
+
+/** One row of the six-line summary: label, five steps, total, n, base (numbers stay numbers). */
+function stepsRow(name: string, s: HistorySteps): Cell[] {
+  if (s.suppressed) return [name, ...SERVICE_STEPS.map(() => SUPPRESSED_TEXT), SUPPRESSED_TEXT, SUPPRESSED_TEXT, s.base];
+  if (s.steps === null || s.totalMinutes === null) return [name, ...SERVICE_STEPS.map(() => NO_DATA), NO_DATA, s.n ?? 0, s.base];
+  const steps = s.steps;
+  return [name, ...SERVICE_STEPS.map((x) => steps[x.key]), s.totalMinutes, s.n, s.base];
+}
+
+/** First sheet: the hospital's six-line summary, overall and per clinic. */
+function addStepsSheet(wb: Workbook, data: OpdHistory): void {
+  const ws = wb.addWorksheet("สรุป 6 ขั้นตอน");
+  ws.addRow(["ขั้นตอนการบริการ: เวลาเฉลี่ยของผู้ป่วยนอก (นาที)"]).font = { bold: true, size: 13 };
+  ws.addRow([`${data.period.label} (${fmtPeriodRange(data.period.from, data.period.to)})`]);
+  if (data.daysWithoutSteps > 0) {
+    ws.addRow([`มี ${data.daysWithoutSteps} วันที่ยังไม่ได้คำนวณเวลาตามขั้นตอน จึงไม่นับในชีตนี้`]);
+  }
+  ws.addRow([]);
+  const columns = [
+    "แผนก",
+    ...SERVICE_STEPS.map((s, i) => `${i + 1}. ${s.label} (นาที)`),
+    `${SERVICE_TOTAL_LABEL} (นาที)`,
+    "จำนวนผู้ป่วยที่ใช้คำนวณ (ราย)",
+    "ผู้ป่วยที่พบแพทย์ (ราย)",
+  ];
+  const head = ws.addRow(columns);
+  head.eachCell((c) => {
+    c.font = { bold: true, color: { argb: "FFFFFFFF" } };
+    c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF115E59" } };
+    c.alignment = { vertical: "middle", wrapText: true };
+  });
+  const add = (vals: Cell[], bold: boolean) => {
+    const row = ws.addRow(vals);
+    row.eachCell({ includeEmpty: true }, (cell, i) => {
+      // Text is stored as a string and never evaluated as a formula, even when it starts with = + - @.
+      if (typeof vals[i - 1] === "string") cell.numFmt = "@";
+      cell.border = { top: BORDER, bottom: BORDER, left: BORDER, right: BORDER };
+      if (bold) cell.font = { bold: true };
+    });
+  };
+  add(stepsRow("ภาพรวมทุกแผนก", data.totals.serviceSteps), true);
+  data.clinics.forEach((c) => add(stepsRow(c.clinicName, c.serviceSteps), false));
+  ws.addRow([]);
+  [STEPS_GROUP_NOTE, OTHER_SHEETS_NOTE].forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
+  ws.views = [{ state: "frozen", ySplit: head.number, xSplit: 1 }];
+  columns.forEach((_, i) => {
+    ws.getColumn(i + 1).width = i === 0 ? 26 : 18;
+  });
+}
+
 async function buildAndDownload(data: OpdHistory): Promise<void> {
   const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
@@ -142,7 +206,10 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
     "ค่าเฉลี่ย มัธยฐาน และ P90 คำนวณจากผู้ป่วยทุกรายที่วัดเวลาได้ ไม่ใช่การเฉลี่ยค่ารายวัน; ค่าที่ติดลบหรือเกิน 480 นาทีไม่นำมาคำนวณ",
     "ตัวเลขคำนวณจากเวลาที่บันทึกในระบบ การบันทึกไม่ครบหรือล่าช้าส่งผลต่อตัวเลข",
     "แนวโน้ม วันในสัปดาห์ และรายชั่วโมง แสดงตามขอบเขตแผนกที่ระบุ; ตารางแผนกแสดงทุกแผนก",
+    OTHER_SHEETS_NOTE,
   ];
+
+  addStepsSheet(wb, data);
 
   const info = wb.addWorksheet("ช่วงเวลา");
   info.getColumn(1).width = 34;
@@ -168,7 +235,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
   info.addRow([]);
   notes.forEach((n) => (info.addRow([n]).font = { color: { argb: "FF666666" } }));
 
-  const border = { style: "thin" as const, color: { argb: "FFD4D4D8" } };
+  const border = BORDER;
   for (const t of buildTables(data)) {
     const ws = wb.addWorksheet(t.name);
     ws.addRow([t.title]).font = { bold: true, size: 13 };

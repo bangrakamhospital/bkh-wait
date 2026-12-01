@@ -213,6 +213,55 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 011 (service steps on `/opd/history`):
+- Additive: new columns of `opd_daily` only (the table grants of 005 cover
+  them). **011 must be applied before the new OPD worker, backfill or web
+  app runs.** `server-upgrade.sh` updates the code several minutes before it
+  migrates, so cron runs in between would fail (`PG_42703`, nothing written;
+  the board gets no new data until a run after the migration). So migrate
+  first; the old code works with the new columns. Deploy in this order,
+  after 21:00 or on a day off (no OPD cron after 20:55, little HOSxP load):
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/011_opd_service_steps.sql
+npm run db:migrate                # must print "applying 011_opd_service_steps.sql ... ok"
+# 2. new code: worker, build, restart
+bash scripts/server-upgrade.sh
+# 3. compare totals.serviceSteps of one past day with db-cli (HOSxP only, no writes)
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-11-30
+# 4. steps of the days that are already stored
+node --env-file=.env.sync scripts/sync-opd.mjs --resteps=92 2>&1 | tee -a logs/sync-opd.log
+# 5. only then the history: "OPD history backfill" below (backup, dry run, compare, real run)
+```
+
+- Step 4 changes only the step columns of finalized days and also does a
+  normal sync of today. The stored days start on 2026-10-27: on 2026-12-01
+  that is 35 days back, and `--resteps=92` still reaches it until
+  **2027-01-27**. Steps of later days are written when they are finalized.
+  Read the log line: `resteps N day(s)` must be all of these days, and
+  `resteps SKIPPED <day> <reason>` lists days that were not changed
+  (`COUNT_MISMATCH`, `NO_VISITS`, `NONE_SEEN`: probably a bad HOSxP read).
+  Run step 4 again for those, or check them with `db-cli`. This must
+  return no rows:
+
+```bash
+sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND steps_at IS NULL GROUP BY 1 ORDER BY 1"
+```
+
+- Resteps comes before the backfill so that it reads only the days that are
+  already stored. The backfill writes the steps of its own days. **Never run
+  the backfill with older code:** its days would have no steps, it does not
+  write existing days again, and `--resteps` reaches only the last 92 days.
+- Rollback: go back to the old code and **keep the columns**. The old worker
+  and web app do not use them (the old `db:migrate` only warns that 011 has
+  no file). Open days never have steps (they are written when the day is
+  finalized), so days finalized by the old code keep `steps_at` NULL, also
+  days that the new code had already synced. After returning to the new
+  code, run `--resteps=N` (within 92 days) to fill them; until then the
+  page counts them as days without steps.
+
 Upgrade notes for 010 (OPD waiters, HN):
 - Additive: new table `opd_waiter` and function `opd_waiters_for_clinic`
   (sync role INSERT / DELETE only, app role EXECUTE only). The OPD worker
@@ -259,13 +308,15 @@ the aggregates. The board flags data older than 30 minutes as stale.
 OPD runs log `opd sync ok: run N, <date>, 14 clinic(s), waiting W, seen S ...`
 (own advisory lock, `sync_run.job = 'opd'`). The first run of a day finalizes
 the earlier open days of `opd_daily`; `--backfill=N` fills up to 92 past days
-that have no rows yet.
+that have no rows yet. `--resteps=N` (1-92) recomputes only the service
+steps of finalized days (db/011, "Upgrade notes for 011").
 
 ### OPD history backfill (one time, `scripts/backfill-opd.mjs`)
 
 Fills past days (from 2025-10-01) that have no `opd_daily` row yet. It
 **writes only `opd_daily` and `opd_hourly`** (no `sync_run`, so the "last
-sync" of the board does not change; no migration needed). Days with any
+sync" of the board does not change). It needs migration 011 **and the
+code that came with it**, see "Upgrade notes for 011". Days with any
 `opd_daily` row are never touched. Each day is one short transaction that
 only tries the sync-opd lock. The cron can stay on, but do not run
 `sync-opd.mjs --backfill` at the same time: it lists the missing days
@@ -302,11 +353,18 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --from=2026-04-01 --to=YYYY-M
    `COUNT(*)` of `ovst`). Compare them with the holiday calendar; a rerun
    tries them again. Weekend days without visits or clinics are `empty`
    (no row).
-4. Check the result against the `month` lines of the log. They cover only
-   the days written by that run, so days that already existed are extra here:
+4. Check the result. Every day, every month and the whole run (`run:`) end
+   with the hospital-wide service steps: `steps n=... base=... waitScreen=...
+   ... total=...` (base = visits seen, then average minutes over the n
+   visits). The dry run prints the same figures, so compare them with
+   `db-cli` **before** the real run: a written day is never touched again,
+   and `--resteps` reaches only 92 days back. All these lines cover only the
+   days written by that run (in a dry run: the days it would write). Days that
+   already existed are extra in this query, but **not** in a dry run, which
+   never reads PostgreSQL. `complete` must be `t` in every month:
 
 ```bash
-sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL) AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
+sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL AND steps_at IS NOT NULL) AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
 ```
 
 Clinics and routes come from the 28 days ending with each 7-day chunk

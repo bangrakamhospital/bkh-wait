@@ -78,9 +78,8 @@
 //                 the doctor exam start (not seen yet: the latest one). The
 //                 opdscreen table is no use: begintime / endtime / outtime
 //                 are empty in every row, update_datetime is the last edit.
-//                 Screening takes a median 3 min (begin -> end) and the end
-//                 is often re-saved after the doctor, so begin is the
-//                 stable stamp.
+//                 Screening takes a median 3 min (begin -> end). Only its
+//                 begin is used here; for its end see "Service steps".
 //   doctor time   the first OPD-DOCTOR row at a clinic (as above): begin =
 //                 exam start, end = exam screen closed (median 1-4 min
 //                 later; missing end -> begin).
@@ -99,6 +98,31 @@
 //   and counted (screenExcluded / rxExcluded).
 //   longestScreenWait = longest (now - screen time) among the visits
 //   waiting now that were screened (<= STALE_WAIT_MINUTES), null if none.
+//
+// Service steps (the hospital's six-line form, wait.opd_daily db/011;
+// checked on HOSxP 2026-11). Six times of a seen visit:
+//   reg       registration
+//   scrBegin  the screen time above
+//   scrEnd    service_end_datetime of that SAME row (several rows with that
+//             begin: the highest ovst_service_time_id). In November 2026 it
+//             was after the doctor exam start in only 7 of 6496 visits, so
+//             the older note here that it is often re-saved after the
+//             doctor does not hold for this row in that month. Other
+//             OPD-SCREEN rows and other months were not checked.
+//   docBegin, docEnd  the doctor time above, but without an end the visit
+//             does not qualify (no fallback to the begin)
+//   rx        medicine handed over (above); a drug item is not required
+// waitScreen = scrBegin - reg, screen = scrEnd - scrBegin, waitDoctor =
+// docBegin - scrEnd, doctor = docEnd - docBegin, waitRx = rx - docEnd;
+// total = rx - reg = their sum.
+// A visit qualifies when all six times exist, none is before the previous
+// one, and each step is <= SEGMENT_MAX_MINUTES (unrounded). The total has
+// no limit of its own. All steps use the same visits: about half of those
+// seen in November 2026 (none without drugs or without screening).
+// Caveats: waitScreen includes everything before screening (possibly
+// fasting lab). doctor is the first doctor record only: 302 of 4260 visits
+// had a later one that ended before rx (about 56 min later on average),
+// and for those waitRx includes the time until then.
 //
 // Visit flow (classifyFlow, verified on HOSxP 2026-11-24 .. 2026-11-27):
 // EVERY ovst row of the day (ER included) = COUNT(*) FROM ovst WHERE
@@ -135,6 +159,8 @@ export const STALE_WAIT_MINUTES = 480;
 export const MAX_WAIT_MINUTES = 720;
 /** Segment waits above this (or negative) are impossible / stale: excluded and counted. */
 export const SEGMENT_MAX_MINUTES = 480;
+/** Service steps in order (header "Service steps"; SERVICE_STEPS in src/lib/opd/history-types.ts). */
+export const STEP_KEYS = ["waitScreen", "screen", "waitDoctor", "doctor", "waitRx"];
 /** rx_dispenser_type_id of the pharmacist who handed the drugs over (ผู้จ่ายยา). */
 export const RX_DISPENSE_TYPE = 4;
 export const ER_DEP = "011";
@@ -258,7 +284,11 @@ export async function fetchRoutes(his, today) {
  * One row per visit of `date` — ALL ovst rows of the day, ER included
  * (er = true; the per-clinic board skips them) — coded fields only:
  * { vn (in-memory join key, never output), regMs, mainDep, curDep, er, admitted, screened, docDep, docMs,
- *   docEndMs, scrMs, rxMs, hasRx } (wait segments: see header).
+ *   docEndMs, scrMs, scrEndMs, rxMs, hasRx } (wait segments and service steps: see header).
+ * scr_end = end of the scr_at row, only for visits with a doctor exam.
+ * GROUP_CONCAT instead of ORDER BY ... LIMIT 1: the latter may make the
+ * optimizer scan an index in that order instead of using ix_vn. Cutting
+ * the list at group_concat_max_len never affects its first value.
  */
 export async function fetchVisits(his, date) {
   const rows = await his.query(
@@ -270,6 +300,11 @@ export async function fetchVisits(his, date) {
             (SELECT MAX(s.service_begin_datetime) FROM ovst_service_time s
               WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN'
                 AND (d.b IS NULL OR s.service_begin_datetime <= d.b)) AS scr_at,
+            (SELECT SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(s.service_end_datetime, '')
+                      ORDER BY s.service_begin_datetime DESC, s.ovst_service_time_id DESC), ',', 1)
+               FROM ovst_service_time s
+              WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN'
+                AND s.service_begin_datetime <= d.b) AS scr_end,
             (SELECT MIN(x.rx_dispenser_datetime) FROM rx_dispenser_detail x
               WHERE x.vn = o.vn AND x.rx_dispenser_type_id = :rxType) AS rx_at,
             EXISTS (SELECT 1 FROM opitemrece r JOIN drugitems di ON di.icode = r.icode
@@ -292,12 +327,13 @@ export async function fetchVisits(his, date) {
     docMs: r.doc_at ? hisMs(r.doc_at) : null,
     docEndMs: r.doc_end ? hisMs(r.doc_end) : null,
     scrMs: r.scr_at ? hisMs(r.scr_at) : null,
+    scrEndMs: r.scr_end ? hisMs(r.scr_end) : null,
     rxMs: r.rx_at ? hisMs(r.rx_at) : null,
     hasRx: num(r.has_rx) === 1,
   }));
 }
 
-/** COUNT(*) FROM ovst of `date` (dry-run cross-check of the flow total). */
+/** COUNT(*) FROM ovst of `date` (check that fetchVisits read every visit). */
 export async function fetchVisitCount(his, date) {
   const [r] = await his.query("SELECT COUNT(*) AS n FROM ovst WHERE vstdate = :d", { d: date });
   return num(r?.n);
@@ -405,6 +441,8 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
           else e.rxWaits.push(m);
         }
       }
+      const steps = serviceSteps(v);
+      if (steps) addSteps(e.steps, steps);
       if (nowMs !== null && v.docMs >= nowMs - 3_600_000 && v.docMs <= nowMs + 60_000) e.seenLastHour += 1;
       continue;
     }
@@ -437,13 +475,15 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
  * Empty per-clinic aggregate: { visits, seen, waits (registration -> doctor,
  * sorted), waitingNow, waitingForDoctor, longestWait, seenLastHour,
  * screenWaits / rxWaits (segments, sorted), screenExcluded / rxExcluded,
- * seenWithRx, longestScreenWait (null = nobody screened is waiting),
+ * seenWithRx, steps (see emptySteps), longestScreenWait (null = nobody
+ * screened is waiting),
  * hourly: 24 x { arrived, seen, waitSum, waitN, screenSum, screenN } }.
  */
 export function emptyAgg() {
   return {
     visits: 0, seen: 0, waits: [], waitingNow: 0, waitingForDoctor: 0, longestWait: 0, seenLastHour: 0,
     screenWaits: [], screenExcluded: 0, rxWaits: [], rxExcluded: 0, seenWithRx: 0, longestScreenWait: null,
+    steps: emptySteps(),
     hourly: Array.from({ length: 24 }, () => ({ arrived: 0, seen: 0, waitSum: 0, waitN: 0, screenSum: 0, screenN: 0 })),
   };
 }
@@ -452,6 +492,39 @@ export function emptyAgg() {
 function segmentMinutes(fromMs, toMs) {
   const m = Math.round((toMs - fromMs) / 60_000);
   return m < 0 || m > SEGMENT_MAX_MINUTES ? null : m;
+}
+
+/** Service-step sums: visits (n) and seconds per step. */
+export function emptySteps() {
+  return { n: 0, waitScreen: 0, screen: 0, waitDoctor: 0, doctor: 0, waitRx: 0 };
+}
+
+/** Adds the step sums `b` to `a`. */
+export function addSteps(a, b) {
+  for (const k of Object.keys(a)) a[k] += b[k];
+}
+
+/** Step sums of one seen visit (n = 1), or null when it does not qualify (header "Service steps"). */
+function serviceSteps(v) {
+  const times = [v.regMs, v.scrMs, v.scrEndMs, v.docMs, v.docEndMs, v.rxMs];
+  if (times.includes(null)) return null;
+  const out = { n: 1 };
+  for (const [i, key] of STEP_KEYS.entries()) {
+    const ms = times[i + 1] - times[i];
+    // an invalid time (NaN) does not qualify either
+    if (!(ms >= 0 && ms <= SEGMENT_MAX_MINUTES * 60_000)) return null;
+    out[key] = Math.round(ms / 1000);
+  }
+  return out;
+}
+
+/** { n, base, average minutes of each step and of the total } for reports (1 decimal; null when n = 0). */
+export function stepStats(steps, base) {
+  const avg = (seconds) => (steps.n ? round1(seconds / steps.n / 60) : null);
+  const out = { n: steps.n, base };
+  for (const k of STEP_KEYS) out[k] = avg(steps[k]);
+  out.total = avg(STEP_KEYS.reduce((sum, k) => sum + steps[k], 0));
+  return out;
 }
 
 /** Seen by a doctor at a clinic (the board's definition). */

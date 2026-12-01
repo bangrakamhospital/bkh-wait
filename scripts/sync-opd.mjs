@@ -44,13 +44,29 @@
 //   screening -> doctor, doctor -> medicine) of the finalized days among
 //   the N days before today (days finalized before db/009). Nothing else
 //   of a finalized day changes.
+// --resteps=N (1-92): recompute ONLY the service-step columns (db/011) of
+//   the finalized days among the N days before today, from what HOSxP holds
+//   now. visits, seen, segments, opd_hourly, finalized_at and updated_at
+//   stay as they are, so steps_n can be higher than the frozen seen.
+//   - Every row of the day is updated: a clinic without qualifying visits
+//     in the recount gets 0 and steps_at too, so no day is left half
+//     recomputed. No row is added: qualifying visits of a clinic without a
+//     row are left out, and the log counts them.
+//   - A day that may be a bad HOSxP read is skipped (its step columns do
+//     not change) and logged: COUNT_MISMATCH (the visits read differ from
+//     COUNT(*) FROM ovst), NO_VISITS, or NONE_SEEN (nobody seen, but the
+//     stored day has visits seen).
+// --resegment / --resteps are extra steps of a normal run (today is synced
+// too). They can be repeated and combined; --dry-run ignores them.
 
 import { errCode, fetchClock, openHis, SyncError } from "./lib/hosxp.mjs";
 import {
   addDays,
+  addSteps,
   aggregateDay,
   classifyFlow,
   emptyAgg,
+  emptySteps,
   estimateWait,
   fetchDepartmentNames,
   fetchDoctorsActive,
@@ -61,6 +77,7 @@ import {
   FLOW_BUCKETS,
   hisMs,
   listWaiters,
+  stepStats,
   waitStats,
 } from "./lib/hosxp-opd.mjs";
 import { clinicSetOf, dayRows, LOCK_KEY, writeDay } from "./lib/opd-write.mjs";
@@ -71,7 +88,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const argv = process.argv.slice(2);
 if (argv.includes("--help") || argv.includes("-h")) {
-  console.log("usage: node --env-file=.env.sync scripts/sync-opd.mjs [--dry-run [--date=YYYY-MM-DD]] [--backfill=N] [--resegment=N]");
+  console.log("usage: node --env-file=.env.sync scripts/sync-opd.mjs [--dry-run [--date=YYYY-MM-DD]] [--backfill=N] [--resegment=N] [--resteps=N]");
   process.exit(0);
 }
 const dryRun = argv.includes("--dry-run");
@@ -92,6 +109,12 @@ if (!Number.isInteger(resegment) || resegment < 0 || resegment > 92) {
   console.error("--resegment=N: N must be 1-92");
   process.exit(2);
 }
+const restepsArg = argv.find((a) => a.startsWith("--resteps="))?.slice(10) ?? null;
+const resteps = restepsArg === null ? 0 : Number(restepsArg);
+if (restepsArg !== null && !(Number.isInteger(resteps) && resteps >= 1 && resteps <= 92)) {
+  console.error("--resteps=N: N must be 1-92");
+  process.exit(2);
+}
 
 const ts = () => new Date().toISOString();
 
@@ -101,7 +124,15 @@ function segReport(waits, excluded, base) {
   return { n: waits.length, excluded, recorded: waits.length + excluded, base, avg, median, p90 };
 }
 
-async function readHis(his, { routesStored, openDays, backfillDays, resegmentDays }) {
+/** Why the recount of a finalized day may be a bad HOSxP read and is not stored, or null. */
+function restepsProblem(visits, ovstCount, storedSeen) {
+  if (visits.length !== ovstCount) return "COUNT_MISMATCH";
+  if (visits.length === 0) return "NO_VISITS";
+  if (storedSeen > 0 && !visits.some((v) => v.docDep && !v.er)) return "NONE_SEEN";
+  return null;
+}
+
+async function readHis(his, { routesStored, openDays, backfillDays, resegmentDays, restepsDays }) {
   const clock = await fetchClock(his);
   const today = dateArg ?? clock.today;
   const names = await fetchDepartmentNames(his);
@@ -118,7 +149,20 @@ async function readHis(his, { routesStored, openDays, backfillDays, resegmentDay
   for (const day of resegmentDays) {
     if (day < clock.today && !closingDays.has(day)) reseg.push({ day, visits: await fetchVisits(his, day) });
   }
-  return { clock, today, names, routes, routesFresh: routesStored === null, visits, doctors, closing, reseg, countCheck };
+  const restep = [];
+  const restepSkipped = [];
+  for (const { day, seen } of restepsDays) {
+    if (day >= clock.today) continue;
+    const dayVisits = reseg.find((c) => c.day === day)?.visits ?? (await fetchVisits(his, day));
+    const ovstCount = await fetchVisitCount(his, day);
+    const problem = restepsProblem(dayVisits, ovstCount, seen);
+    if (problem) restepSkipped.push(`${day} ${problem} (read=${dayVisits.length} ovst=${ovstCount})`);
+    else restep.push({ day, visits: dayVisits });
+  }
+  return {
+    clock, today, names, routes, routesFresh: routesStored === null, visits, doctors, closing, reseg, restep,
+    restepSkipped, countCheck,
+  };
 }
 
 function summarize(h) {
@@ -140,10 +184,16 @@ function summarize(h) {
     day: c.day,
     rows: dayRows(aggregateDay(c.visits, clinicSet, route, null), h.names),
   }));
+  // Own clinic set per day: a clinic that only an old day has must not be
+  // added to his_opd_clinic or change the other days.
+  const restep = h.restep.map((c) => ({
+    day: c.day,
+    rows: dayRows(aggregateDay(c.visits, clinicSetOf(h.routes.clinics, c.visits), route, null), h.names),
+  }));
   // The flow is always "now": cur_dep is HOSxP's current state (also for --date).
   const flow = classifyFlow(h.visits, clinicSet, route, hisMs(h.clock.now));
   const waiters = nowMs === null ? [] : listWaiters(h.visits, clinicSet, route, nowMs);
-  return { nowMs, clinicSet, today, closing, reseg, flow, waiters };
+  return { nowMs, clinicSet, today, closing, reseg, restep, flow, waiters };
 }
 
 /**
@@ -218,6 +268,8 @@ function waiterReport(s, rows) {
 function dryRunReport(h, s) {
   const all = s.today.flatMap((r) => r.waits).sort((a, b) => a - b);
   const sum = (k) => s.today.reduce((n, r) => n + r.e[k], 0);
+  const steps = emptySteps();
+  for (const r of s.today) addSteps(steps, r.e.steps);
   return {
     dryRun: true,
     hisClock: h.clock,
@@ -243,6 +295,7 @@ function dryRunReport(h, s) {
         regToDoctor: { avg: r.avg, median: r.median, p90: r.p90, within60Pct: r.within60 },
         screenToDoctor: segReport(r.e.screenWaits, r.e.screenExcluded, r.seen),
         doctorToRx: segReport(r.e.rxWaits, r.e.rxExcluded, r.e.seenWithRx),
+        serviceSteps: stepStats(r.e.steps, r.seen),
       })),
     totals: {
       visits: sum("visits"),
@@ -260,6 +313,7 @@ function dryRunReport(h, s) {
         sum("rxExcluded"),
         sum("seenWithRx"),
       ),
+      serviceSteps: stepStats(steps, sum("seen")),
       longestScreenWait: s.today.reduce((m, r) => (r.e.longestScreenWait === null ? m : Math.max(m ?? 0, r.e.longestScreenWait)), null),
     },
     flow: {
@@ -318,6 +372,17 @@ async function readPgState(client) {
     );
     resegmentDays = fin.rows.map((x) => x.d);
   }
+  let restepsDays = []; // { day, seen (frozen) } of the days with only finalized rows
+  if (resteps > 0) {
+    const fin = await client.query(
+      `SELECT visit_date::text AS d, sum(seen)::int AS seen FROM opd_daily
+        WHERE visit_date >= current_date - $1::int AND visit_date < current_date
+        GROUP BY visit_date HAVING bool_and(finalized_at IS NOT NULL)
+        ORDER BY visit_date`,
+      [resteps],
+    );
+    restepsDays = fin.rows.map((x) => ({ day: x.d, seen: x.seen }));
+  }
   let backfillDays = [];
   if (backfill > 0) {
     const have = await client.query("SELECT DISTINCT visit_date::text AS d FROM opd_daily WHERE visit_date >= current_date - $1::int", [backfill]);
@@ -328,7 +393,7 @@ async function readPgState(client) {
       if (!got.has(d)) backfillDays.push(d);
     }
   }
-  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays };
+  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays };
 }
 
 /**
@@ -370,6 +435,38 @@ async function writeSegments(client, day, rows) {
     [day, hc, hh, hss, hsn],
   );
   return res.rowCount;
+}
+
+/**
+ * --resteps: write ONLY the service-step columns (db/011) of a finalized
+ * day, in EVERY row of it (header).
+ * -> number of qualifying visits left out (their clinic has no row)
+ */
+async function writeSteps(client, day, rows) {
+  const d = rows.filter((r) => r.e.steps.n > 0);
+  const res = await client.query(
+    `UPDATE opd_daily o
+        SET steps_n = coalesce(x.n, 0), step_wait_screen_sec = coalesce(x.s1, 0), step_screen_sec = coalesce(x.s2, 0),
+            step_wait_doctor_sec = coalesce(x.s3, 0), step_doctor_sec = coalesce(x.s4, 0),
+            step_wait_rx_sec = coalesce(x.s5, 0), steps_at = now()
+       FROM opd_daily k
+       LEFT JOIN unnest($2::text[], $3::int[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[])
+              AS x(c, n, s1, s2, s3, s4, s5) ON x.c = k.clinic_code
+      WHERE k.visit_date = $1::date AND k.finalized_at IS NOT NULL
+        AND o.visit_date = k.visit_date AND o.clinic_code = k.clinic_code
+      RETURNING o.steps_n`,
+    [
+      day,
+      d.map((r) => r.clinic),
+      d.map((r) => r.e.steps.n),
+      d.map((r) => r.e.steps.waitScreen),
+      d.map((r) => r.e.steps.screen),
+      d.map((r) => r.e.steps.waitDoctor),
+      d.map((r) => r.e.steps.doctor),
+      d.map((r) => r.e.steps.waitRx),
+    ],
+  );
+  return d.reduce((n, r) => n + r.e.steps.n, 0) - res.rows.reduce((n, r) => n + r.steps_n, 0);
 }
 
 async function writePg(client, h, s, startedAt) {
@@ -477,10 +574,12 @@ async function writePg(client, h, s, startedAt) {
 
   for (const c of s.closing) await writeDay(client, c.day, c.rows, true);
   for (const c of s.reseg) await writeSegments(client, c.day, c.rows);
+  let stepsLeftOut = 0;
+  for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows);
   await writeDay(client, h.today, s.today, false);
 
   await client.query("COMMIT");
-  return run.id;
+  return { runId: run.id, stepsLeftOut };
 }
 
 async function logFailure(client, startedAt, code) {
@@ -500,7 +599,7 @@ async function main() {
   let his = null;
   let stage = "his";
   try {
-    let pgState = { openDays: [], routesStored: null, backfillDays: [], resegmentDays: [] };
+    let pgState = { openDays: [], routesStored: null, backfillDays: [], resegmentDays: [], restepsDays: [] };
     if (!dryRun) {
       stage = "pg";
       client = await openPg("bkh-wait-sync-opd");
@@ -521,7 +620,7 @@ async function main() {
       return;
     }
     stage = "pg";
-    const runId = await writePg(client, h, s, startedAt);
+    const { runId, stepsLeftOut } = await writePg(client, h, s, startedAt);
     const waiting = s.today.reduce((n, r) => n + r.e.waitingNow, 0);
     const seen = s.today.reduce((n, r) => n + r.seen, 0);
     console.log(
@@ -529,6 +628,9 @@ async function main() {
         (h.routesFresh ? ", routes refreshed" : "") +
         (h.closing.length ? `, finalized ${h.closing.map((c) => c.day).join(" ")}` : "") +
         (h.reseg.length ? `, resegmented ${h.reseg.length} day(s)` : "") +
+        (resteps ? `, resteps ${h.restep.length} day(s)` : "") +
+        (stepsLeftOut ? `, ${stepsLeftOut} visit(s) of clinics without a row left out of the steps` : "") +
+        (h.restepSkipped.length ? `, resteps SKIPPED ${h.restepSkipped.join(", ")}` : "") +
         `, ${Date.now() - startedAt.getTime()} ms`,
     );
   } catch (err) {

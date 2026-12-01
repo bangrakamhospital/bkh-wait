@@ -1,4 +1,4 @@
-import type { HistoryChange, HistorySegment } from "@/lib/opd/history-types";
+import type { HistoryChange, HistorySegment, HistorySteps } from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
 
 export const SUPPRESSED_TEXT = "ปกปิด";
@@ -144,4 +144,30 @@ export function sortClinics<T extends { seen: number; screenToDoctor: HistorySeg
     if (vb === null) return -1;
     return dir === "desc" ? vb - va : va - vb;
   });
+}
+
+/** Short column headers of the six-line summary, same order as SERVICE_STEPS. */
+export const SHORT_STEP_LABELS = ["รอซักประวัติ", "ซักประวัติ", "รอตรวจ", "ตรวจ", "รอรับยา"] as const;
+export const SHORT_TOTAL_LABEL = "รวม";
+
+/** "1 ชม. 45 นาที" for 60 minutes or more, else null. */
+export function hoursMinutesText(minutes: number): string | null {
+  if (minutes < 60) return null;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m === 0 ? `${fmtNum(h)} ชม.` : `${fmtNum(h)} ชม. ${m} นาที`;
+}
+
+export type StepsState = "ok" | "suppressed" | "notCalculated" | "noComplete";
+
+/** Which of the four displays a six-line summary gets. 0 minutes is a real value. */
+export function stepsState(s: HistorySteps, daysWithoutSteps: number): StepsState {
+  if (s.suppressed) return "suppressed";
+  if (s.steps !== null && s.totalMinutes !== null) return "ok";
+  return s.base === 0 && daysWithoutSteps > 0 ? "notCalculated" : "noComplete";
+}
+
+/** "n/base" of the six-line summary. */
+export function stepsNOfBase(s: HistorySteps): string {
+  return s.suppressed || s.n === null ? `ปกปิด (จาก ${fmtNum(s.base)})` : `${fmtNum(s.n)}/${fmtNum(s.base)}`;
 }
