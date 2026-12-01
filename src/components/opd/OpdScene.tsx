@@ -32,6 +32,7 @@ import { OpdGrid2D } from "./OpdGrid2D";
  *               waiting), patients waiting for the doctor seated on the
  *               benches in front of each room  -> bucket "doctor"
  *   corridor    banner of the doctor queue, Admit sign, "other" sign
+ *               (off-site visits are not drawn: their count is in the caption and legend only)
  *   front wing  screening, seen-doctor-next-step, Lab / X-ray (large),
  *               other services, pharmacy / cashier, exit door (home), ER
  *
@@ -125,6 +126,8 @@ type Layout = {
   other: Sign | null;
   total: number | null;
   present: number;
+  /** Served outside the hospital: counted in the day total only, never drawn or counted as present. */
+  offsite: number;
 };
 
 /** Display name for the 3D pill: HOSxP names carry notes in brackets, e.g. "(รอพบแพทย์ ห้ามนัด)". */
@@ -204,6 +207,7 @@ function layoutOpd(flow: OpdFlow | null, clinics: ClinicWait[]): Layout {
     other: null,
     total: flow?.total ?? null,
     present: 0,
+    offsite: 0,
   };
 
   const doctorHex = FLOW_COLOR.doctor.hex;
@@ -237,7 +241,8 @@ function layoutOpd(flow: OpdFlow | null, clinics: ClinicWait[]): Layout {
     out.exit = { x: W / 2 - 0.6, z: out.corridorZ, count: count("done") };
     const o = count("other");
     if (o > 0) out.other = { x: W / 2 - 9, z: out.corridorZ, count: o };
-    out.present = flow.total - count("done") - count("admit");
+    out.offsite = count("offsite");
+    out.present = flow.total - count("done") - count("admit") - out.offsite;
   }
   return out;
 }
@@ -1028,6 +1033,7 @@ export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clin
             <>
               visit วันนี้ <span className="text-sm font-bold text-brand-700 tabular-nums">{fmtNum(lay.total)}</span> ครั้ง · อยู่ตามจุดบริการ{" "}
               <span className="text-sm font-bold tabular-nums">{fmtNum(lay.present)}</span> คน
+              {lay.offsite > 0 ? <> · นอกสถานที่ {fmtNum(lay.offsite)} (ไม่แสดงในภาพ)</> : null}
             </>
           ) : (
             "ยังไม่มีข้อมูลสถานะ visit วันนี้ แสดงเฉพาะคิวห้องตรวจ"

@@ -109,6 +109,8 @@ Wait = registration (`ovst.vstdate + vsttime`) → first `ovst_service_time`
 row of type `OPD-DOCTOR` at a doctor-exam clinic. Clinics, routes, the
 waiting / stale rules and the estimate are defined in the header of
 `scripts/lib/hosxp-opd.mjs` and in [`docs/api.md`](docs/api.md) "OPD".
+Visits marked as off-site (`ovst.at_hospital = 'N'`) are in no waiting
+figure, only in the visit-flow bucket `offsite` and, for staff, per origin.
 Rename / hide / order a clinic (until there is a settings page):
 
 ```sql
@@ -225,6 +227,91 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 013 (off-site visits out of the waiting times):
+- 013 allows the bucket `offsite` in `opd_flow` and adds
+  `opd_state_origin.offsite` (default 0). Privileges do not change. The old
+  code (`7109345`, worker and web app) works with 013. Without 013 the new
+  worker stops (`PG_42703`, nothing written) and the new
+  `/api/opd/origins` fails, so migrate first. Deploy after 21:00 or on a
+  day off.
+- **Tell the users of the central API first:** `/api/v1/opd/current` gets a
+  new flow key and lower figures, and `/api/v1/opd/daily` changes for newly
+  finalized and backfilled days ([`docs/api.md`](docs/api.md)).
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/013_opd_offsite.sql
+npm run db:migrate                # must print "applying 013_opd_offsite.sql ... ok"
+# 2. new code: worker, build, restart (also runs --resegment=30)
+bash scripts/server-upgrade.sh
+# 3. HOSxP only, no writes: origins.check must be "OK", flow.sum = flow.ovstCount = visitsRead,
+#    and offsiteVisits = COUNT(*) of that day's ovst rows with at_hospital = 'N' (db-cli)
+for d in "" "--date=2026-11-30"; do
+  node --env-file=.env.sync scripts/sync-opd.mjs --dry-run $d | grep -E '"(check|sum|ovstCount|visitsRead|offsiteVisits|offsite)"'
+done
+# 4. steps and origins of the days that are already stored (2026-10-27 onwards)
+node --env-file=.env.sync scripts/sync-opd.mjs --resteps=92 2>&1 | tee -a logs/sync-opd.log
+```
+
+- Check step 4 as in "Upgrade notes for 012": the log line
+  (`resteps N day(s)`, `SKIPPED`) and both SQL checks. It reaches
+  2026-10-27 until **2027-01-27**. It changes only the steps and origins.
+  Frozen figures of these days may still include off-site visits. Step 2
+  also recomputes the segments of the last 30 days without them, but not
+  those of older days ([`docs/opd-history.md`](docs/opd-history.md)
+  "ผู้รับบริการนอกสถานที่").
+- Then make a **new backup** of `opd_daily`, `opd_hourly` and
+  `opd_daily_origin` ("OPD history backfill" below, step 1: use a new file
+  name, an older backup is from before step 4). **Only then** run the FY2569
+  backfill. The minimum code for it is **the version that came with 013**:
+  older code counts off-site visits, and a written day is never written
+  again.
+- **Route cache:** `opd_route` and the active clinics are used for up to 6 h
+  before the worker reads them again. Until then they come from the old
+  code, where off-site visits without an exam lower a department's share
+  (its route can be missing), and off-site exams can change a route or add
+  an active clinic. The new code still leaves off-site visits out of every
+  figure; only the clinic of visits that are not seen (live and when a day
+  is finalized) and the list of clinics can differ. Steps, origins of
+  finalized days, the dry run (it always reads the routes again) and the
+  backfill (it has its own) do not use the cached routes to choose a
+  clinic. A day finalized with the old routes keeps its `visits`. So:
+  - **21:00 to midnight (recommended): no refresh needed.** At 06:00 a
+    cache written by the old code is more than 6 h old, so that run reads
+    the routes again before it finalizes the day.
+  - Midnight to 06:00: run only the `UPDATE` below **before** step 2. No
+    cron runs then, and the sync in step 2, which finalizes yesterday,
+    reads the routes again.
+  - Daytime: run both commands **after** step 2, or the live figures can
+    use the old routes for up to 6 h.
+
+```bash
+sudo -u postgres psql -d bkh_wait -c "UPDATE wait.opd_route SET computed_at = computed_at - interval '7 hours'"
+node --env-file=.env.sync scripts/sync-opd.mjs 2>&1 | tee -a logs/sync-opd.log   # must say "routes refreshed"
+```
+
+- Between the code update and the restart of the web app in step 2, the
+  cron may run the new worker while the old web app is still running. It
+  does not know `offsite`, so its `flow.total` (board and central API) is
+  too low by that bucket until the restart.
+- Rollback: go back to code `7109345`, **keep 013**, and run one sync with
+  the old code after the restart:
+  `node --env-file=.env.sync scripts/sync-opd.mjs`. Until then the
+  `offsite` row of today makes the old web app's `flow.total` too low (at
+  night until 06:00). The sync replaces the rows of today, and the old web
+  app shows no earlier day after it. The old `db:migrate` only warns that 013 has no file.
+  - The old code counts off-site visits again, also in the days that it
+    finalizes: `visits`, `seen` and the registration → doctor waits of
+    these days stay that way. The old worker sets `offsite` of the live
+    origins to 0.
+  - **Never run the backfill during a rollback.**
+  - After returning to the new code, run `--resteps=N` for the days that
+    the old code finalized or recomputed. Their origins look valid
+    (`origins_at = steps_at`), so the SQL checks of 012 do **not** find
+    them: note the dates of the rollback. The route cache needs the same
+    care as above.
+
 Upgrade notes for 012 (OPD figures by origin department, staff only):
 - Additive: tables `opd_state_origin` and `opd_daily_origin` (app role
   SELECT only; sync role INSERT / DELETE, plus SELECT on the daily one) and
@@ -264,9 +351,8 @@ sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_
 sudo -u postgres psql -d bkh_wait -c "SELECT d.visit_date, d.clinic_code FROM wait.opd_daily d LEFT JOIN wait.opd_daily_origin o USING (visit_date, clinic_code) WHERE d.origins_at = d.steps_at GROUP BY d.visit_date, d.clinic_code HAVING coalesce(sum(o.steps_n), 0) <> d.steps_n OR coalesce(sum(o.step_wait_screen_sec + o.step_screen_sec + o.step_wait_doctor_sec + o.step_doctor_sec + o.step_wait_rx_sec), 0) <> d.step_wait_screen_sec + d.step_screen_sec + d.step_wait_doctor_sec + d.step_doctor_sec + d.step_wait_rx_sec"
 ```
 
-- **Only then** run the FY2569 history ("OPD history backfill" below; it had
-  not run when 012 was written). It needs the migrations **and** the code of
-  both 011 and 012.
+- The FY2569 history ("OPD history backfill" below) now needs 013 first:
+  see "Upgrade notes for 013".
 - Rollback: go back to code `ddd1774` and **keep 012** (the old
   `db:migrate` only warns that 012 has no file). The old worker and web app
   do not use it:
@@ -303,7 +389,7 @@ bash scripts/server-upgrade.sh
 node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-11-30
 # 4. steps of the days that are already stored
 node --env-file=.env.sync scripts/sync-opd.mjs --resteps=92 2>&1 | tee -a logs/sync-opd.log
-# 5. the history now needs 012 first: "Upgrade notes for 012"
+# 5. the history now needs 012 and 013 first: "Upgrade notes for 013"
 ```
 
 - Step 4 changes only the step columns of finalized days and also does a
@@ -322,9 +408,10 @@ sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_
 
 - Resteps comes before the backfill so that it reads only the days that are
   already stored. The backfill writes the steps and origins (012) of its own
-  days. **Never run the backfill with code from before 012:** its days would
-  have no origins (and before 011 no steps either), it does not write
-  existing days again, and `--resteps` reaches only the last 92 days.
+  days. **Never run the backfill with code from before 013:** its days would
+  include off-site visits (before 012 they would have no origins, and
+  before 011 no steps either), it does not write existing days again, and
+  `--resteps` reaches only the last 92 days.
 - Rollback: go back to the old code and **keep the columns**. The old worker
   and web app do not use them (the old `db:migrate` only warns that 011 has
   no file). Open days never have steps (they are written when the day is
@@ -388,9 +475,8 @@ steps (db/011) and origins (db/012) of finalized days ("Upgrade notes for
 Fills past days (from 2025-10-01) that have no `opd_daily` row yet. It
 **writes only `opd_daily`, `opd_hourly` and `opd_daily_origin`** (no
 `sync_run`, so the "last sync" of the board does not change). It needs
-migrations 011 and 012 **and the code that came with 012** (or later), see
-"Upgrade notes for 012". Days with any
-`opd_daily` row are never touched. Each day is one short transaction that
+migrations 011 to 013 **and the code that came with 013** (or later), see
+"Upgrade notes for 013". Days with any `opd_daily` row are never touched. Each day is one short transaction that
 only tries the sync-opd lock. The cron can stay on, but do not run
 `sync-opd.mjs --backfill` at the same time: it lists the missing days
 before it takes the lock.
@@ -425,7 +511,10 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --from=2026-04-01 --to=YYYY-M
    holiday or a bad read), or `COUNT_MISMATCH` (the visits read differ from
    `COUNT(*)` of `ovst`). Compare them with the holiday calendar; a rerun
    tries them again. Weekend days without visits or clinics are `empty`
-   (no row).
+   (no row). `OFFSITE_ONLY` on a weekday: nobody was seen in the hospital,
+   and the exams that were read are all off-site (or every visit is). It is
+   **written** with `seen` = 0, or is `empty` without a clinic. Check these
+   days in the dry run, before they are written.
 4. Check the result. Every day, every month and the whole run (`run:`) end
    with the hospital-wide service steps: `steps n=... base=... waitScreen=...
    ... total=...` (base = visits seen, then average minutes over the n
@@ -434,7 +523,8 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --from=2026-04-01 --to=YYYY-M
    and `--resteps` reaches only 92 days back. All these lines cover only the
    days written by that run (in a dry run: the days it would write). Days that
    already existed are extra in this query, but **not** in a dry run, which
-   never reads PostgreSQL. `originRows=` is only the number of
+   never reads PostgreSQL. `offsite=` is the number of all visits marked as
+   off-site: they are part of `ovst=` but of no other figure. `originRows=` is only the number of
    `opd_daily_origin` rows of the day; the log has no figures by origin.
    Run both checks of "Upgrade notes for 012" too. `complete` must be `t` in every month:
 

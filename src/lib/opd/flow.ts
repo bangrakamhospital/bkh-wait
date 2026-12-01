@@ -41,6 +41,11 @@ export const FLOW_DEFS: readonly { key: OpdFlowKey; label: string; definition: s
   { key: "er", label: "ห้องฉุกเฉิน (ER)", definition: "visit ที่ลงทะเบียนที่ห้องฉุกเฉิน หรืออยู่ที่ ER ขณะนี้" },
   { key: "admit", label: "Admit", definition: "รับไว้เป็นผู้ป่วยใน (มี AN) หรืออยู่ที่แผนกผู้ป่วยใน" },
   {
+    key: "offsite",
+    label: "นอกสถานที่",
+    definition: "บันทึกใน HOSxP ว่ารับบริการนอกโรงพยาบาล ไม่นับในเวลารอคอย",
+  },
+  {
     key: "other",
     label: "อื่นๆ / ค้างในระบบ",
     definition: "ไม่เข้ากลุ่มใดข้างต้น เช่น ยังไม่พบแพทย์แต่ลงทะเบียนเกิน 8 ชม. หรือไม่ระบุจุด",
@@ -62,5 +67,6 @@ export const FLOW_COLOR: Record<OpdFlowKey, { bg: string; hex: string }> = {
   done: { bg: "bg-emerald-500", hex: "#10b981" },
   er: { bg: "bg-red-500", hex: "#ef4444" },
   admit: { bg: "bg-rose-400", hex: "#fb7185" },
+  offsite: { bg: "bg-lime-700", hex: "#4d7c0f" },
   other: { bg: "bg-slate-400", hex: "#94a3b8" },
 };

@@ -33,6 +33,19 @@
 //   used to range-scan ovst_service_time (index ix_vn).
 // - ER: visits with main_dep '011' are left out of the per-clinic board (ER
 //   triage, not an OPD queue); they are counted in the visit flow.
+// - Off-site: ovst.at_hospital = 'N' (trimmed, exactly upper case). NULL
+//   and any other value = in the hospital. E.g. visits opened in
+//   the morning for a service given elsewhere in the afternoon.
+//   isCounted() is the one rule: ER and off-site visits are in no wait,
+//   seen, visits, hourly, segment, step, waiter or origin figure (live or
+//   closed day), and they add no clinic to the clinic set. Off-site visits
+//   are also left out of the routes and the active doctors
+//   (IN_HOSPITAL_SQL). fetchVisits still returns every visit. Off-site ones
+//   are only counted: in the flow bucket 'offsite' and, live, as "offsite"
+//   of their origin. Visits that staff did not mark can not be told apart:
+//   they are never guessed from times. The mark is read as it is now, so a
+//   later change reaches a finalized day only through a recount
+//   (docs/opd-history.md).
 // - Steps (ovst_service_time.ovst_service_time_type_code):
 //     OPD-NEW-VISIT  registration (depcode 023 medical records / 060 insurance / PCU)
 //     OPD-SCREEN     screening, vital signs (061 general, 062 NCD, 020 psych, ...)
@@ -153,8 +166,11 @@
 //                 (also of n).
 //   leftWithoutDoctor (live)  not ER, not seen, not admitted, cur_dep 013 /
 //                 014 / 999, at routeOf(main_dep); no route = not counted.
-//                 No time limit. Like everything on the board it needs a
+//                 No time limit. Like every figure above it needs a
 //                 registration time.
+//   offsite (live)  the visits of the flow bucket 'offsite' (so not ER or
+//                 admitted) at routeOf(main_dep); no route = not counted.
+//                 They are in no other figure, not even in `visits`.
 //   steps         header "Service steps"
 //
 // Visit flow (classifyFlow, verified on HOSxP 2026-11-24 .. 2026-11-27):
@@ -163,6 +179,7 @@
 // bucket, first match wins:
 //   admit         ovst.an set, or cur_dep 010 (IPD)
 //   er            main_dep 011 or cur_dep 011 (ER visit, whatever its state)
+//   offsite       marked as off-site (header "Off-site"), whatever its state
 //   done          cur_dep 999 (sent home)
 //   pharmacy      cur_dep 013 pharmacy / 014 cashier. A visit stays here
 //                 until staff send it home, also after the drugs were
@@ -222,12 +239,18 @@ export const HOME_DEP = "999";
 export const PHARMACY_DEPS = new Set(["013", "014"]);
 export const REGISTRATION_DEPS = ["023", "060"];
 export const LAB_DEPS = new Set(["006", "007"]);
-/** Visit-flow buckets in display order; also the CHECK list of db/008. */
+/** Visit-flow buckets in display order (src/lib/opd/flow.ts); also the CHECK list of db/013. */
 export const FLOW_BUCKETS = [
-  "screening", "doctor", "after_doctor", "lab", "services", "pharmacy", "done", "er", "admit", "other",
+  "screening", "doctor", "after_doctor", "lab", "services", "pharmacy", "done", "er", "admit", "offsite", "other",
 ];
 
 const NON_DOCTOR_CSV = NON_DOCTOR_DEPS.join(",");
+/**
+ * Not off-site (header "Off-site"), for `ovst o`. NULL, also from a LEFT
+ * JOIN without a match, is in the hospital. BINARY: the column's collation
+ * may ignore case, and only an upper-case N is off-site.
+ */
+const IN_HOSPITAL_SQL = "COALESCE(o.at_hospital, '') <> BINARY 'N'";
 const num = (v) => Number(v ?? 0);
 const code = (v) => (v === null || v === undefined ? "" : String(v).trim());
 
@@ -286,6 +309,7 @@ export async function fetchRoutes(his, today) {
        LEFT JOIN (${FIRST_DOCTOR}) d ON d.vn = o.vn AND d.rn = 1
       WHERE o.vstdate >= :from AND o.vstdate < :today
         AND (o.main_dep IS NULL OR o.main_dep <> :er)
+        AND ${IN_HOSPITAL_SQL}
       GROUP BY o.main_dep, d.depcode`,
     { from, today, lo: vnPrefix(from), hi: vnPrefix(today), nonDoctor: NON_DOCTOR_CSV, er: ER_DEP },
   );
@@ -316,10 +340,10 @@ export async function fetchRoutes(his, today) {
 }
 
 /**
- * One row per visit of `date` — ALL ovst rows of the day, ER included
- * (er = true; the per-clinic board skips them) — coded fields only:
- * { vn (in-memory join key, never output), regMs, mainDep, curDep, er, admitted, screened, docDep, docMs,
- *   docEndMs, scrMs, scrEndMs, rxMs, hasRx } (wait segments and service steps: see header).
+ * One row per visit of `date` — ALL ovst rows of the day, ER and off-site
+ * included (er / offsite = true; isCounted() skips them) — coded fields only:
+ * { vn (in-memory join key, never output), regMs, mainDep, curDep, er, offsite, admitted, screened, docDep,
+ *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx } (wait segments and service steps: see header).
  * scr_end = end of the scr_at row, only for visits with a doctor exam.
  * GROUP_CONCAT instead of ORDER BY ... LIMIT 1: the latter may make the
  * optimizer scan an index in that order instead of using ix_vn. Cutting
@@ -327,7 +351,7 @@ export async function fetchRoutes(his, today) {
  */
 export async function fetchVisits(his, date) {
   const rows = await his.query(
-    `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.main_dep, o.cur_dep,
+    `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.main_dep, o.cur_dep, o.at_hospital,
             (o.an IS NOT NULL AND o.an <> '') AS admitted,
             EXISTS (SELECT 1 FROM ovst_service_time s
                      WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN') AS screened,
@@ -356,6 +380,7 @@ export async function fetchVisits(his, date) {
     mainDep: code(r.main_dep),
     curDep: code(r.cur_dep),
     er: code(r.main_dep) === ER_DEP,
+    offsite: code(r.at_hospital) === "N",
     admitted: num(r.admitted) === 1,
     screened: num(r.screened) === 1,
     docDep: code(r.doc_dep) || null,
@@ -374,15 +399,21 @@ export async function fetchVisitCount(his, date) {
   return num(r?.n);
 }
 
-/** Distinct doctors with an OPD-DOCTOR row per clinic in the last 60 min (today's visits). */
+/**
+ * Distinct doctors with an OPD-DOCTOR row per clinic in the last 60 min
+ * (today's visits, not off-site). LEFT JOIN: rows without an ovst row
+ * still count, and ovst is only looked up by vn.
+ */
 export async function fetchDoctorsActive(his, date) {
   const rows = await his.query(
     `SELECT t.depcode, COUNT(DISTINCT t.doctor) AS n
        FROM ovst_service_time t
+       LEFT JOIN ovst o ON o.vn = t.vn
       WHERE t.vn >= :lo AND t.vn < :hi
         AND t.ovst_service_time_type_code = 'OPD-DOCTOR'
         AND t.service_begin_datetime >= NOW() - INTERVAL 60 MINUTE
         AND t.doctor IS NOT NULL AND t.doctor <> ''
+        AND ${IN_HOSPITAL_SQL}
       GROUP BY t.depcode`,
     { lo: vnPrefix(date), hi: vnPrefix(addDays(date, 1)) },
   );
@@ -423,6 +454,18 @@ export function waitStats(sorted) {
 
 const bkkHour = (ms) => new Date(ms + 7 * 3_600_000).getUTCHours();
 
+/** Counts in the OPD figures: not ER and not off-site (header). The ONE rule; only the flow and "offsite" use the others. */
+export function isCounted(v) {
+  return !v.er && !v.offsite;
+}
+
+/** The first flow buckets, whatever else the visit did: "admit", "er", "offsite", or null (none of them). */
+function outsideOpd(v) {
+  if (v.admitted || v.curDep === IPD_DEP) return "admit";
+  if (v.er || v.curDep === ER_DEP) return "er";
+  return v.offsite ? "offsite" : null;
+}
+
 /**
  * Per-clinic aggregates of one day.
  *   visits: fetchVisits rows; clinicSet: Set of clinic codes;
@@ -442,8 +485,12 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
   const r = router(clinicSet, route);
 
   for (const v of visits) {
-    // ER visits and rows without a registration time are not on the board
-    if (v.er || v.regMs === null) continue;
+    if (nowMs !== null && outsideOpd(v) === "offsite") {
+      const room = r.routeOf(v.mainDep);
+      if (room) originOf(get(room), v).offsite += 1;
+    }
+    // rows without a registration time are not on the board either
+    if (!isCounted(v) || v.regMs === null) continue;
     if (isSeen(v, clinicSet)) {
       const e = get(v.docDep);
       e.visits += 1;
@@ -544,7 +591,7 @@ export function emptyAgg() {
 /** Empty aggregate of one origin of a clinic (header "Origins"); waits are whole minutes. */
 export function emptyOrigin() {
   return {
-    visits: 0, seen: 0, leftWithoutDoctor: 0,
+    visits: 0, seen: 0, leftWithoutDoctor: 0, offsite: 0,
     waitingScreen: { count: 0, over180: 0, longest: null },
     waitingDoctor: { count: 0, over180: 0, longest: null },
     regToScreen: { sum: 0, n: 0 },
@@ -661,8 +708,8 @@ export function classifyFlow(visits, clinicSet, route, nowMs) {
   const r = router(clinicSet, route);
   const opdPoints = new Set([...r.targets, ...route.keys(), ...REGISTRATION_DEPS]);
   const bucketOf = (v) => {
-    if (v.admitted || v.curDep === IPD_DEP) return "admit";
-    if (v.er || v.curDep === ER_DEP) return "er";
+    const outside = outsideOpd(v);
+    if (outside) return outside;
     if (v.curDep === HOME_DEP) return "done";
     if (PHARMACY_DEPS.has(v.curDep)) return "pharmacy";
     const seen = isSeen(v, clinicSet);
@@ -702,7 +749,7 @@ export function listWaiters(visits, clinicSet, route, nowMs) {
   const r = router(clinicSet, route);
   const out = [];
   for (const v of visits) {
-    if (v.er || v.regMs === null || isSeen(v, clinicSet)) continue;
+    if (!isCounted(v) || v.regMs === null || isSeen(v, clinicSet)) continue;
     const clinic = r.liveClinic(v);
     if (!clinic) continue;
     let w = waitState(v, clinic, nowMs);

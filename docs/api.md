@@ -447,7 +447,8 @@ only logged-in staff can read.
 
 | term | definition |
 | --- | --- |
-| visit | `ovst` row of the day (`vstdate`), registration time = `vstdate + vsttime`. Visits registered at the ER (`main_dep = '011'`) are left out of the per-clinic board (ER has its own triage, not an OPD queue); they are counted in the visit flow below. Cancelled visits are deleted from `ovst` by HOSxP, so they never appear. |
+| visit | `ovst` row of the day (`vstdate`), registration time = `vstdate + vsttime`. Visits registered at the ER (`main_dep = '011'`) are left out of the per-clinic board (ER has its own triage, not an OPD queue); they are counted in the visit flow below. **Off-site visits** (next row) are in no figure except the flow bucket `offsite`, and for staff the `offsite` count of "OPD origins". Cancelled visits are deleted from `ovst` by HOSxP, so they never appear. |
+| off-site visit | `ovst.at_hospital = 'N'`: served outside the hospital. NULL and any other value = in the hospital (`n` too). Off-site visits are in no waiting, seen, visits, hourly, segment or step figure and not in the waiter list; their exams add no clinic, route or active doctor. A visit that was not marked cannot be told apart and is never guessed from its times, so staff should mark it when they open the visit. The worker uses the mark as it is at each read: see [`opd-history.md`](opd-history.md) "ผู้รับบริการนอกสถานที่" for changes after a day is finalized |
 | doctor exam start | the earliest `ovst_service_time.service_begin_datetime` with `ovst_service_time_type_code = 'OPD-DOCTOR'` of the visit, at a **clinic** (below). `OPD-NEW-VISIT` = registration (≈ `vsttime`), `OPD-SCREEN` = screening / vital signs (ซักประวัติ), `OPD-DOCTOR` = the doctor-room screen was opened. |
 | clinic (`clinicCode`) | a `kskdepartment.depcode` where doctor exams happen: any depcode with `OPD-DOCTOR` rows in the last 28 days, **minus** non-doctor points: `010` IPD, `011` ER, `027` physiotherapy, `020`/`061`/`062` screening points, `006` X-ray, `007` lab, `013` pharmacy, `014` cashier, `023` medical records, `060` insurance, `999` home. Name = `kskdepartment.department` without the leading `NNN-`. Staff can rename / hide / order clinics in `wait.opd_clinic_config` (SQL for now). |
 | clinic of a seen visit | the depcode of its doctor exam start |
@@ -523,7 +524,7 @@ records): [`opd-history.md`](opd-history.md).
 ### Visit flow (`OpdBoard.flow`, `wait.opd_flow`, db/008)
 
 Starts from the TOTAL: `flow.total` = `COUNT(*) FROM ovst WHERE vstdate = date`
-(every visit of the day, ER included; the same number as bkh-kpi
+(every visit of the day, ER and off-site included; the same number as bkh-kpi
 "visit ผู้ป่วยนอก"). Each visit is put in exactly ONE bucket by where it is
 now (`ovst.cur_dep` + the board's waiting rules), so
 `sum(flow.buckets[].count) === flow.total` always. First match wins:
@@ -532,14 +533,15 @@ now (`ovst.cur_dep` + the board's waiting rules), so
 | --- | --- | --- | --- |
 | 1 | `admit` | Admit | `ovst.an` set, or `cur_dep = '010'` (IPD) |
 | 2 | `er` | ห้องฉุกเฉิน (ER) | `main_dep = '011'` or `cur_dep = '011'` |
-| 3 | `done` | กลับบ้านแล้ว | `cur_dep = '999'` |
-| 4 | `pharmacy` | ห้องยา / การเงิน | `cur_dep` `013` pharmacy / `014` cashier. Patients who already got their drugs (`rx_dispenser_detail` type 4, see wait segments) stay here until sent home (≈ 30–50 visits at the end of a day); the bucket rule is unchanged. |
-| 5 | `screening` | รอซักประวัติ/คัดกรอง | the board's `waitingNow − waitingForDoctor` (not seen, ≤ 480 min, not screened, not at the clinic room) |
-| 5 | `doctor` | รอพบแพทย์ | the board's `waitingForDoctor` (also those at lab / X-ray before the doctor) |
-| 6 | `lab` | ห้อง Lab / X-ray | `cur_dep` `007` / `006` (mostly lab-only visits, `main_dep = '007'`) |
-| 7 | `services` | ทันตกรรม / ตา / กายภาพ / คลินิกอื่น | `cur_dep` not an OPD point (dental, eye `018`, physio, Thai medicine, clinics without a doctor queue) |
-| 8 | `after_doctor` | พบแพทย์แล้ว รอขั้นตอนต่อ | doctor exam recorded, `cur_dep` still at an OPD point |
-| 9 | `other` | อื่นๆ / ค้างในระบบ | the rest: not seen at an OPD point but stale (> 480 min) or unrouted; empty `cur_dep` |
+| 3 | `offsite` | นอกสถานที่ | off-site visit (`at_hospital = 'N'`, db/013), whatever its `cur_dep` or exam. Hospital total only |
+| 4 | `done` | กลับบ้านแล้ว | `cur_dep = '999'` |
+| 5 | `pharmacy` | ห้องยา / การเงิน | `cur_dep` `013` pharmacy / `014` cashier. Patients who already got their drugs (`rx_dispenser_detail` type 4, see wait segments) stay here until sent home (≈ 30–50 visits at the end of a day); the bucket rule is unchanged. |
+| 6 | `screening` | รอซักประวัติ/คัดกรอง | the board's `waitingNow − waitingForDoctor` (not seen, ≤ 480 min, not screened, not at the clinic room) |
+| 6 | `doctor` | รอพบแพทย์ | the board's `waitingForDoctor` (also those at lab / X-ray before the doctor) |
+| 7 | `lab` | ห้อง Lab / X-ray | `cur_dep` `007` / `006` (mostly lab-only visits, `main_dep = '007'`) |
+| 8 | `services` | ทันตกรรม / ตา / กายภาพ / คลินิกอื่น | `cur_dep` not an OPD point (dental, eye `018`, physio, Thai medicine, clinics without a doctor queue) |
+| 9 | `after_doctor` | พบแพทย์แล้ว รอขั้นตอนต่อ | doctor exam recorded, `cur_dep` still at an OPD point |
+| 10 | `other` | อื่นๆ / ค้างในระบบ | the rest: not seen at an OPD point but stale (> 480 min) or unrouted; empty `cur_dep` |
 
 OPD point = a queue clinic (route target), a route source department
 (screening points `061`/`062`/`020`, PCU `030`/`032` …) or registration
@@ -561,7 +563,7 @@ memoised 10 s per process. All minute values are whole minutes (rounded).
   "date": "2026-11-26",
   "flow": {
     "total": 605, "asOf": "2026-11-26T04:20:05.000Z",
-    "buckets": [ { "key": "screening", "label": "รอซักประวัติ/คัดกรอง", "count": 11 }, "… 10 buckets" ]
+    "buckets": [ { "key": "screening", "label": "รอซักประวัติ/คัดกรอง", "count": 11 }, "… 11 buckets" ]
   },
   "clinics": [
     {
@@ -684,7 +686,8 @@ many rooms.
       "seen": 12,
       "regToScreen": { "avgMinutes": 31, "n": 12 },
       "screenToDoctor": { "avgMinutes": 46, "n": 11 },
-      "leftWithoutDoctor": 4 }
+      "leftWithoutDoctor": 4,
+      "offsite": 6 }
   ]
 }
 ```
@@ -702,6 +705,7 @@ many rooms.
 | `regToScreen` | registration → screening begin of the seen visits; rounded minutes < 0 or > 480 and visits without a screening time are left out of both `avgMinutes` and `n` |
 | `screenToDoctor` | the board's `screenToDoctor` (same limits) |
 | `leftWithoutDoctor` | non-ER visits of today that are not seen, not admitted and have `cur_dep` `013` / `014` / `999`, at the route of `main_dep` (no route = not counted). Not limited to 480 min. Not necessarily a problem: the exam record may be missing, or the service may not need one |
+| `offsite` | today's off-site visits, at the route of `main_dep` (no route = not counted), without ER or admitted visits: the visits of the flow bucket `offsite` that have a route. They are in **no** other figure of the row. An origin that has only these is returned too |
 
 Over all origins of a room in the same sync: `waitingScreen.count` =
 `waitingNow − waitingForDoctor`, `waitingDoctor.count` =
@@ -774,6 +778,16 @@ Same auth / rate limit / audit as the other `/api/v1` endpoints.
   "clinics": [ …ClinicWait ] }
 ```
 
+**Changed with db/013 (off-site visits):**
+- `flow.buckets` has a new key, **`offsite`** ("นอกสถานที่"), between
+  `admit` and `other`, so it now has 11 buckets. Their sum is still
+  `flow.total`, the `COUNT(*)` of `ovst`. Clients must accept the new
+  key, and should accept keys they do not know. It is the hospital total
+  only. Off-site visits used to be in other buckets.
+- `totals` and `clinics` no longer include off-site visits in any figure
+  (waiting, seen, averages, active doctors, estimates). They can be lower
+  than before for the same day. The field names did not change.
+
 ### Central API: `GET /api/v1/opd/daily?from=YYYY-MM-DD&to=YYYY-MM-DD`
 
 At most 92 days (same validation as `/api/v1/census`).
@@ -801,6 +815,17 @@ waits, not of the clinic medians). `finalized`: `false` = today (changes
 every 5 min) · `true` = recomputed for the whole day from HOSxP by the
 first OPD sync of a later day, never changes again (except the segment
 columns, which `scripts/sync-opd.mjs --resegment=N` recomputes for days
-finalized before db/009; `--resteps=N` changes nothing in this API). `screenToDoctor` / `doctorToRx` (`WaitSegment`,
+that are already finalized; `--resteps=N` changes nothing in this API). `screenToDoctor` / `doctorToRx` (`WaitSegment`,
 1 decimal) are `null` for days finalized before db/009 and not
 recomputed.
+
+**Changed with db/013 (off-site visits):** off-site visits are in no figure
+of today, of days finalized by this version or later, or of days that its
+backfill writes. Days that were finalized earlier keep their frozen figures
+(`visits`, `seen` and the registration → doctor statistics), which may
+include a few off-site visits that were seen, and `visits` can also
+include some that were not seen. A few screening → doctor values can be
+affected too. A later `--resegment` (which
+`server-upgrade.sh` runs for the last 30 days) leaves off-site visits out
+of the segments of the clinics that still have visits. Periods across the
+change are therefore not strictly comparable.

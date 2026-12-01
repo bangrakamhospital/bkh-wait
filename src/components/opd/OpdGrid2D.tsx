@@ -3,7 +3,7 @@ import type { ClinicWait, OpdFlow } from "@/lib/opd/types";
 import { fmtNum, waitTone } from "../format";
 import { Badge } from "../ui";
 
-/** Waiting points shown as areas in the 3D scene (Admit / home / other are counters only). */
+/** Waiting points shown as areas in the 3D scene (Admit / home / off-site / other are counters only). */
 const WAIT_KEYS = new Set(["screening", "doctor", "after_doctor", "lab", "services", "pharmacy", "er"]);
 
 /** 2D fallback for the OPD waiting-point scene when WebGL is unavailable: same areas and counts. */
@@ -25,8 +25,8 @@ export function OpdGrid2D({ flow, clinics }: { flow: OpdFlow | null; clinics: Cl
             ))}
           </div>
           <div className="flex flex-wrap gap-2 text-xs">
-            {(["done", "admit", "other"] as const)
-              .filter((k) => k !== "other" || count(k) > 0)
+            {(["done", "admit", "offsite", "other"] as const)
+              .filter((k) => (k !== "other" && k !== "offsite") || count(k) > 0)
               .map((k) => (
                 <span key={k} className="rounded-full px-2.5 py-0.5 font-semibold text-white" style={{ background: FLOW_COLOR[k].hex }}>
                   {FLOW_DEFS.find((d) => d.key === k)?.label} {fmtNum(count(k))}

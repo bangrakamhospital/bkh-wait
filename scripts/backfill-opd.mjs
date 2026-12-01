@@ -29,6 +29,8 @@
 //   steps (db/011) of all clinics together: n, base (seen), and the average
 //   minutes of each step and of the total (pooled over the visits). Of the
 //   origins (RESTRICTED, db/012) only the number of rows of each day.
+//   offsite = all visits marked as off-site (scripts/lib/hosxp-opd.mjs
+//   "Off-site"): part of ovst, but of no other figure.
 //
 // Clinics and routes of the time: chunks of 7 days counted from 2025-10-01
 // (not from --from, so split or resumed runs give the same result; the
@@ -43,6 +45,11 @@
 //   NO_VISITS / NO_CLINIC / NONE_SEEN on a weekday (holiday or bad read)
 // On a weekend NO_VISITS / NO_CLINIC are "empty", and NONE_SEEN is written,
 // as sync-opd does.
+// OFFSITE_ONLY: instead of a weekday CHECK when doctor exams were read but
+// all of them are of off-site visits (so the exams were readable; this
+// asks for as much as NONE_SEEN does: one exam), or when every visit is
+// off-site. Such a day is written with seen = 0, or is "empty" when no
+// clinic has a visit. Look at these days in the dry run.
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -119,11 +126,16 @@ export function chunkEnd(day, yesterday) {
   return end < yesterday ? end : yesterday;
 }
 
-/** -> { action: "write" | "empty" | "check", reason }. */
-export function judgeDay(day, visitsRead, ovstCount, rows) {
-  if (visitsRead !== ovstCount) return { action: "check", reason: "COUNT_MISMATCH" };
+/** visits: all visits read. -> { action: "write" | "empty" | "check", reason }. */
+export function judgeDay(day, visits, ovstCount, rows) {
+  if (visits.length !== ovstCount) return { action: "check", reason: "COUNT_MISMATCH" };
   const weekend = isWeekend(day);
-  if (visitsRead === 0) return { action: weekend ? "empty" : "check", reason: "NO_VISITS" };
+  if (visits.length === 0) return { action: weekend ? "empty" : "check", reason: "NO_VISITS" };
+  const offsiteOnly =
+    !weekend &&
+    rows.every((r) => r.seen === 0) &&
+    (visits.some((v) => v.offsite && v.docDep && !v.er) || visits.every((v) => v.offsite));
+  if (offsiteOnly) return { action: rows.length === 0 ? "empty" : "write", reason: "OFFSITE_ONLY" };
   if (rows.length === 0) return { action: weekend ? "empty" : "check", reason: "NO_CLINIC" };
   if (!weekend && rows.every((r) => r.seen === 0)) return { action: "check", reason: "NONE_SEEN" };
   return { action: "write", reason: null };
@@ -132,12 +144,13 @@ export function judgeDay(day, visitsRead, ovstCount, rows) {
 // --- aggregates for the log -------------------------------------------------
 
 const emptySeg = () => ({ n: 0, sum: 0, excluded: 0, base: 0 });
-const emptyTotals = () => ({ ovst: 0, visits: 0, seen: 0, reg: emptySeg(), screen: emptySeg(), rx: emptySeg(), steps: emptySteps() });
+const emptyTotals = () => ({ ovst: 0, offsite: 0, visits: 0, seen: 0, reg: emptySeg(), screen: emptySeg(), rx: emptySeg(), steps: emptySteps() });
 
 /** Hospital-wide totals of one day. */
-export function dayTotals(ovst, rows) {
+export function dayTotals(ovst, visits, rows) {
   const t = emptyTotals();
   t.ovst = ovst;
+  t.offsite = visits.filter((v) => v.offsite).length;
   const add = (seg, waits, excluded, base) => {
     seg.n += waits.length;
     seg.sum += waits.reduce((a, b) => a + b, 0);
@@ -156,7 +169,7 @@ export function dayTotals(ovst, rows) {
 }
 
 function addTotals(a, b) {
-  for (const k of ["ovst", "visits", "seen"]) a[k] += b[k];
+  for (const k of ["ovst", "offsite", "visits", "seen"]) a[k] += b[k];
   for (const s of ["reg", "screen", "rx"]) for (const k of Object.keys(b[s])) a[s][k] += b[s][k];
   addSteps(a.steps, b.steps);
 }
@@ -171,7 +184,7 @@ function stepsText(t) {
 }
 
 const totalsText = (t) =>
-  `ovst=${t.ovst} visits=${t.visits} seen=${t.seen}; ${segText("reg-doctor", t.reg)}; ` +
+  `ovst=${t.ovst} offsite=${t.offsite} visits=${t.visits} seen=${t.seen}; ${segText("reg-doctor", t.reg)}; ` +
   `${segText("screen-doctor", t.screen)}; ${segText("doctor-rx", t.rx)}; ${stepsText(t)}`;
 
 // --- PostgreSQL -------------------------------------------------------------
@@ -315,8 +328,8 @@ export async function run(argv, overrides = {}) {
       stage = "compute";
       const clinicSet = clinicSetOf(window.clinics, visits);
       const rows = dayRows(aggregateDay(visits, clinicSet, window.route, null), names);
-      const verdict = judgeDay(day, visits.length, ovstCount, rows);
-      const totals = dayTotals(ovstCount, rows);
+      const verdict = judgeDay(day, visits, ovstCount, rows);
+      const totals = dayTotals(ovstCount, visits, rows);
       // what writeOrigins inserts
       const originRows = rows.reduce((n, r) => n + r.origins.filter((o) => o.seen > 0).length, 0);
 

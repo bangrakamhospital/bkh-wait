@@ -1,4 +1,5 @@
 import { SERVICE_STEPS } from "@/lib/opd/history-types";
+import { OFFSITE_HISTORY_NOTE } from "./historyFormat";
 
 // Start -> end of each step, same order as SERVICE_STEPS.
 const RANGES = [
@@ -23,6 +24,7 @@ export function HistoryStepsDefinitions() {
       </ol>
       <ul className="mt-2 list-disc space-y-0.5 pl-5">
         <li>ใช้เวลาที่บันทึกในระบบ HOSxP ทั้งหมด</li>
+        <li>{OFFSITE_HISTORY_NOTE}</li>
         <li>นับเฉพาะผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง</li>
         <li>ไม่นับผู้ป่วยที่ไม่ได้รับยา และผู้ป่วยที่รับยาช้าเกิน 8 ชั่วโมงหลังตรวจ</li>
         <li>ขั้นที่ 1 รวมสิ่งที่เกิดก่อนซักประวัติ เช่น การเจาะเลือดหรือตรวจแล็บก่อน (ถ้ามี)</li>

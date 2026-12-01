@@ -36,6 +36,7 @@ interface LiveRow {
   screen_doctor_sum: number;
   screen_doctor_n: number;
   left_without_doctor: number;
+  offsite: number;
 }
 
 const average = (sum: number, n: number): OriginAverage => ({ avgMinutes: roundOrNull(n > 0 ? sum / n : null), n });
@@ -68,12 +69,12 @@ export async function getLiveOrigins(): Promise<LiveOrigins> {
                 o.screen_waiting, o.screen_over180, o.screen_longest,
                 o.doctor_waiting, o.doctor_over180, o.doctor_longest,
                 o.seen, o.reg_screen_sum, o.reg_screen_n, o.screen_doctor_sum, o.screen_doctor_n,
-                o.left_without_doctor
+                o.left_without_doctor, o.offsite
            FROM opd_state_origin o
            JOIN opd_state s ON s.clinic_code = o.clinic_code AND s.sync_run_id = o.sync_run_id
            JOIN opd_clinic_catalog c ON c.clinic_code = o.clinic_code
           WHERE o.sync_run_id = $1 AND c.visible
-            AND o.screen_waiting + o.doctor_waiting + o.seen + o.left_without_doctor > 0
+            AND o.screen_waiting + o.doctor_waiting + o.seen + o.left_without_doctor + o.offsite > 0
           ORDER BY c.sort_order, s.visits_today DESC, o.clinic_code, o.visits DESC, o.origin_code`,
         [run.id],
       );
@@ -89,6 +90,7 @@ export async function getLiveOrigins(): Promise<LiveOrigins> {
           regToScreen: average(r.reg_screen_sum, r.reg_screen_n),
           screenToDoctor: average(r.screen_doctor_sum, r.screen_doctor_n),
           leftWithoutDoctor: r.left_without_doctor,
+          offsite: r.offsite,
         })),
       };
     },

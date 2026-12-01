@@ -54,6 +54,12 @@ export type LiveOrigin = {
    * missing, or the service may not need an exam.
    */
   leftWithoutDoctor: number;
+  /**
+   * Today's visits marked in HOSxP as served outside the hospital
+   * (ovst.at_hospital = N), at the room their origin is routed to; not ER or
+   * admitted. They are in NO other figure of this row.
+   */
+  offsite: number;
 };
 
 /** Body of GET /api/opd/origins. Only visible clinics, in board order; origins by most visits. */
