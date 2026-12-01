@@ -50,7 +50,7 @@ export interface HistoryDayRow {
   has_steps: boolean;
 }
 
-const STEP_COLUMNS = {
+export const STEP_COLUMNS = {
   waitScreen: "step_wait_screen_sec",
   screen: "step_screen_sec",
   waitDoctor: "step_wait_doctor_sec",
@@ -376,7 +376,12 @@ export function roundSteps(seconds: readonly number[], n: number): { minutes: nu
  * were seen too, so base is then n. A hidden cell keeps its own base, which
  * would otherwise give n away.
  */
-function publishSteps({ n, base, seconds, hidden }: StepsCell): HistorySteps {
+export function publishSteps({
+  n,
+  base,
+  seconds,
+  hidden,
+}: Pick<StepsCell, "n" | "base" | "seconds" | "hidden">): HistorySteps {
   if (hidden) return { steps: null, totalMinutes: null, n: null, base, suppressed: true };
   if (n === 0) return { steps: null, totalMinutes: null, n: 0, base, suppressed: false };
   const { minutes, totalMinutes } = roundSteps(seconds, n);

@@ -16,7 +16,8 @@ patients wait from registration to the doctor (การรอคอยการ
   `.env.sync`, and by the one-time, hand-run `scripts/backfill-opd.mjs` (OPD
   history, same env file). The web app has no HOSxP credentials.
 - API contract: [`docs/api.md`](docs/api.md); shared types: `src/lib/beds/types.ts`,
-  `src/lib/opd/types.ts`, `src/lib/opd/waiter-types.ts` (restricted)
+  `src/lib/opd/types.ts`, `src/lib/opd/waiter-types.ts` and
+  `src/lib/opd/origin-types.ts` (both restricted)
 
 Only aggregate counts leave the server (refer-back requests carry a case
 reference of the sending hospital, 13-digit IDs are rejected). The ONLY
@@ -38,6 +39,14 @@ DEFINER` function, which writes an `audit_log` row for every view. Never
 in the public board, the central API, logs or browser storage. No VN, AN,
 names, CID, address or phone are stored anywhere.
 
+**OPD figures by origin department** (`ovst.main_dep`, db/012) are
+aggregates without HN, but they are restricted too: the groups can be very
+small, they are not suppressed, and an origin can reveal sensitive care.
+Only logged-in `staff` / `admin` get them (`GET /api/opd/origins`,
+`GET /api/opd/history/origins`), never the public pages, the board, the
+central API, shared caches or logs. These views are not audited
+([`docs/api.md`](docs/api.md) says why).
+
 ## Architecture
 
 ```
@@ -58,6 +67,8 @@ PostgreSQL bkh_wait.wait
    his_opd_clinic, opd_route      OPD clinics (kskdepartment) + department -> clinic routes
    opd_state, opd_hourly          OPD waits now / per hour (scripts/sync-opd.mjs, every 5 min)
    opd_daily                      one row per (date, clinic), finalized the next day
+   opd_state_origin               RESTRICTED: opd_state split by origin department
+   opd_daily_origin               RESTRICTED: the same for finalized days (seen, service steps)
    opd_clinic_config              staff overrides of clinic name / visible / order (SQL)
    ward_config, department        staff overrides (PUT /api/departments)
    ward_catalog (view)            HOSxP wards + overrides = the one definition
@@ -70,6 +81,7 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
    /opd         OPD board (stale after 15 min during 06:15-20:30)
    /api/opd/board
    /api/opd/waiters               HN of a clinic's OPD waiters, staff session only, audited
+   /api/opd/origins, /api/opd/history/origins   by origin department, staff session only
    /api/v1/census, /api/v1/beds/current, /api/v1/opd/current, /api/v1/opd/daily
                                           central API (Bearer key)
 ```
@@ -213,6 +225,64 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 012 (OPD figures by origin department, staff only):
+- Additive: tables `opd_state_origin` and `opd_daily_origin` (app role
+  SELECT only; sync role INSERT / DELETE, plus SELECT on the daily one) and
+  the column `opd_daily.origins_at`. No HOSxP query is added or changed.
+  **012 must be applied before the new OPD worker, backfill or web app
+  runs** (otherwise the worker stops with `PG_42P01`, nothing written), so
+  migrate first, as for 011. Deploy in this order, after 21:00 or on a day
+  off:
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/012_opd_origin.sql
+npm run db:migrate                # must print "applying 012_opd_origin.sql ... ok"
+# 2. new code: worker, build, restart
+bash scripts/server-upgrade.sh
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:84/api/opd/origins           # must be 401
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:84/api/opd/history/origins   # must be 401
+# 3. origins.check must be "OK": live, and for one past day (HOSxP only, no writes)
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run | grep '"check"'
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-11-30 | grep '"check"'
+# 4. steps and origins of the days that are already stored (2026-10-27 onwards)
+node --env-file=.env.sync scripts/sync-opd.mjs --resteps=92 2>&1 | tee -a logs/sync-opd.log
+```
+
+- Read the log line of step 4 as described in "Upgrade notes for 011":
+  `resteps N day(s)` must be all stored days, and for `resteps SKIPPED`
+  days run it again or check them. It reaches 2026-10-27 only until
+  **2027-01-27**. It recounts the steps too, from what HOSxP holds now, so
+  step figures can change a little (and old results of the page are shown
+  for about 10 s more). Then both of these must return no rows:
+
+```bash
+# finalized rows without valid origins (they must be computed WITH the steps)
+sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND origins_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1"
+# origins whose steps do not add up to their room
+sudo -u postgres psql -d bkh_wait -c "SELECT d.visit_date, d.clinic_code FROM wait.opd_daily d LEFT JOIN wait.opd_daily_origin o USING (visit_date, clinic_code) WHERE d.origins_at = d.steps_at GROUP BY d.visit_date, d.clinic_code HAVING coalesce(sum(o.steps_n), 0) <> d.steps_n OR coalesce(sum(o.step_wait_screen_sec + o.step_screen_sec + o.step_wait_doctor_sec + o.step_doctor_sec + o.step_wait_rx_sec), 0) <> d.step_wait_screen_sec + d.step_screen_sec + d.step_wait_doctor_sec + d.step_doctor_sec + d.step_wait_rx_sec"
+```
+
+- **Only then** run the FY2569 history ("OPD history backfill" below; it had
+  not run when 012 was written). It needs the migrations **and** the code of
+  both 011 and 012.
+- Rollback: go back to code `ddd1774` and **keep 012** (the old
+  `db:migrate` only warns that 012 has no file). The old worker and web app
+  do not use it:
+  - the live rows stay as they were, but the new code ignores rows that are
+    not from the latest sync;
+  - days finalized by the old code keep `origins_at` NULL, also those that
+    the new code had already synced (open days never have origins);
+  - the old `--resteps` changes `steps_at` but not `origins_at`, so the old
+    origins of these days no longer count as valid (`origins_at` must equal
+    `steps_at`). `--resegment` does not matter: origins hold no segments.
+
+  After returning to the new code, run `--resteps=N` (within 92 days) and
+  both checks again. Until then `/api/opd/history/origins` leaves these days
+  out and counts them (`daysWithOrigins`). Never run the backfill during a
+  rollback.
+
 Upgrade notes for 011 (service steps on `/opd/history`):
 - Additive: new columns of `opd_daily` only (the table grants of 005 cover
   them). **011 must be applied before the new OPD worker, backfill or web
@@ -233,7 +303,7 @@ bash scripts/server-upgrade.sh
 node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-11-30
 # 4. steps of the days that are already stored
 node --env-file=.env.sync scripts/sync-opd.mjs --resteps=92 2>&1 | tee -a logs/sync-opd.log
-# 5. only then the history: "OPD history backfill" below (backup, dry run, compare, real run)
+# 5. the history now needs 012 first: "Upgrade notes for 012"
 ```
 
 - Step 4 changes only the step columns of finalized days and also does a
@@ -251,9 +321,10 @@ sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_
 ```
 
 - Resteps comes before the backfill so that it reads only the days that are
-  already stored. The backfill writes the steps of its own days. **Never run
-  the backfill with older code:** its days would have no steps, it does not
-  write existing days again, and `--resteps` reaches only the last 92 days.
+  already stored. The backfill writes the steps and origins (012) of its own
+  days. **Never run the backfill with code from before 012:** its days would
+  have no origins (and before 011 no steps either), it does not write
+  existing days again, and `--resteps` reaches only the last 92 days.
 - Rollback: go back to the old code and **keep the columns**. The old worker
   and web app do not use them (the old `db:migrate` only warns that 011 has
   no file). Open days never have steps (they are written when the day is
@@ -309,25 +380,27 @@ OPD runs log `opd sync ok: run N, <date>, 14 clinic(s), waiting W, seen S ...`
 (own advisory lock, `sync_run.job = 'opd'`). The first run of a day finalizes
 the earlier open days of `opd_daily`; `--backfill=N` fills up to 92 past days
 that have no rows yet. `--resteps=N` (1-92) recomputes only the service
-steps of finalized days (db/011, "Upgrade notes for 011").
+steps (db/011) and origins (db/012) of finalized days ("Upgrade notes for
+011" and "012").
 
 ### OPD history backfill (one time, `scripts/backfill-opd.mjs`)
 
 Fills past days (from 2025-10-01) that have no `opd_daily` row yet. It
-**writes only `opd_daily` and `opd_hourly`** (no `sync_run`, so the "last
-sync" of the board does not change). It needs migration 011 **and the
-code that came with it**, see "Upgrade notes for 011". Days with any
+**writes only `opd_daily`, `opd_hourly` and `opd_daily_origin`** (no
+`sync_run`, so the "last sync" of the board does not change). It needs
+migrations 011 and 012 **and the code that came with 012** (or later), see
+"Upgrade notes for 012". Days with any
 `opd_daily` row are never touched. Each day is one short transaction that
 only tries the sync-opd lock. The cron can stay on, but do not run
 `sync-opd.mjs --backfill` at the same time: it lists the missing days
 before it takes the lock.
 
-1. Back up the two tables first (local `postgres` login, no password in the
+1. Back up the three tables first (local `postgres` login, no password in the
    command):
 
 ```bash
 cd /var/www/wait && umask 077
-sudo -u postgres pg_dump -d bkh_wait -Fc -t wait.opd_daily -t wait.opd_hourly > ~/opd-history-before.dump
+sudo -u postgres pg_dump -d bkh_wait -Fc -t wait.opd_daily -t wait.opd_hourly -t wait.opd_daily_origin > ~/opd-history-before.dump
 ```
 
 2. Dry run (HOSxP only, aggregates only, never opens PostgreSQL), then the
@@ -361,10 +434,12 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --from=2026-04-01 --to=YYYY-M
    and `--resteps` reaches only 92 days back. All these lines cover only the
    days written by that run (in a dry run: the days it would write). Days that
    already existed are extra in this query, but **not** in a dry run, which
-   never reads PostgreSQL. `complete` must be `t` in every month:
+   never reads PostgreSQL. `originRows=` is only the number of
+   `opd_daily_origin` rows of the day; the log has no figures by origin.
+   Run both checks of "Upgrade notes for 012" too. `complete` must be `t` in every month:
 
 ```bash
-sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL AND steps_at IS NOT NULL) AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
+sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL AND steps_at IS NOT NULL AND origins_at = steps_at) IS TRUE AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
 ```
 
 Clinics and routes come from the 28 days ending with each 7-day chunk

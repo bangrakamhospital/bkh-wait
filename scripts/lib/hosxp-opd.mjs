@@ -124,6 +124,39 @@
 // had a later one that ended before rx (about 56 min later on average),
 // and for those waitRx includes the time until then.
 //
+// Origins (RESTRICTED, db/012; contract: src/lib/opd/origin-types.ts):
+// aggregateDay also splits every clinic by ovst.main_dep, in the same pass
+// over the same visits (emptyOrigin), so the origins of a clinic add up to it.
+//   origin        main_dep as HOSxP holds it when the day is read. Whether
+//                 HOSxP changes it during or after a visit is unconfirmed:
+//                 a later read (next sync, finalizing, --resteps) can move
+//                 visits to another origin. '' = empty, or not 1-3 letters
+//                 / digits (the format of a depcode); any other value, e.g.
+//                 a malformed "05", stays as it is.
+//   waitingScreen / waitingDoctor (live)  the board's waitingNow, split into
+//                 not forDoctor / forDoctor (waitState), so stale visits
+//                 are in neither. Whole minutes, 0..480, as on the board
+//                 and in the waiter list (rounded first, then compared):
+//                   screen  now - registration
+//                   doctor  now - scrMs (header "Wait segments"), a
+//                           negative value = 0; now - registration when
+//                           there is no scrMs, or when it is more than
+//                           STALE_WAIT_MINUTES ago (then it is before the
+//                           registration: not a screening of this visit)
+//                 over180 = more than LONG_WAIT_MINUTES: 180 is not over,
+//                 181 is. 480 min after registration a visit still waits,
+//                 at 481 it is stale.
+//   seen          the clinic's seen
+//   regToScreen   scrMs - registration of seen visits; screenToDoctor =
+//                 the board's. Rounded minutes; a visit without scrMs or
+//                 with a value < 0 or > SEGMENT_MAX_MINUTES is left out
+//                 (also of n).
+//   leftWithoutDoctor (live)  not ER, not seen, not admitted, cur_dep 013 /
+//                 014 / 999, at routeOf(main_dep); no route = not counted.
+//                 No time limit. Like everything on the board it needs a
+//                 registration time.
+//   steps         header "Service steps"
+//
 // Visit flow (classifyFlow, verified on HOSxP 2026-11-24 .. 2026-11-27):
 // EVERY ovst row of the day (ER included) = COUNT(*) FROM ovst WHERE
 // vstdate = d, the bkh-kpi "visit ผู้ป่วยนอก" number, goes into exactly ONE
@@ -159,6 +192,8 @@ export const STALE_WAIT_MINUTES = 480;
 export const MAX_WAIT_MINUTES = 720;
 /** Segment waits above this (or negative) are impossible / stale: excluded and counted. */
 export const SEGMENT_MAX_MINUTES = 480;
+/** Origins: waits above this are over180 (ORIGIN_LONG_WAIT_MINUTES in src/lib/opd/origin-types.ts). */
+export const LONG_WAIT_MINUTES = 180;
 /** Service steps in order (header "Service steps"; SERVICE_STEPS in src/lib/opd/history-types.ts). */
 export const STEP_KEYS = ["waitScreen", "screen", "waitDoctor", "doctor", "waitRx"];
 /** rx_dispenser_type_id of the pharmacist who handed the drugs over (ผู้จ่ายยา). */
@@ -416,6 +451,9 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
       e.hourly[bkkHour(v.regMs)].arrived += 1;
       const h = e.hourly[bkkHour(v.docMs)];
       h.seen += 1;
+      const o = originOf(e, v);
+      o.visits += 1;
+      o.seen += 1;
       const wait = Math.max(0, Math.round((v.docMs - v.regMs) / 60_000));
       if (wait <= MAX_WAIT_MINUTES) {
         e.waits.push(wait);
@@ -424,7 +462,9 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
       }
       // screening -> doctor exam start
       if (v.scrMs !== null) {
+        addWait(o.regToScreen, segmentMinutes(v.regMs, v.scrMs));
         const m = segmentMinutes(v.scrMs, v.docMs);
+        addWait(o.screenToDoctor, m);
         if (m === null) e.screenExcluded += 1;
         else {
           e.screenWaits.push(m);
@@ -442,9 +482,16 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
         }
       }
       const steps = serviceSteps(v);
-      if (steps) addSteps(e.steps, steps);
+      if (steps) {
+        addSteps(e.steps, steps);
+        addSteps(o.steps, steps);
+      }
       if (nowMs !== null && v.docMs >= nowMs - 3_600_000 && v.docMs <= nowMs + 60_000) e.seenLastHour += 1;
       continue;
+    }
+    if (nowMs !== null && !v.admitted && (v.curDep === HOME_DEP || PHARMACY_DEPS.has(v.curDep))) {
+      const room = r.routeOf(v.mainDep);
+      if (room) originOf(get(room), v).leftWithoutDoctor += 1;
     }
     // Not seen (yet). Live: where is the patient now; closed day: where they were headed.
     const clinic = nowMs !== null ? r.liveClinic(v) : r.routeOf(v.mainDep);
@@ -452,12 +499,16 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
     const e = get(clinic);
     e.visits += 1;
     e.hourly[bkkHour(v.regMs)].arrived += 1;
+    const o = originOf(e, v);
+    o.visits += 1;
     if (nowMs === null) continue;
     const w = waitState(v, clinic, nowMs);
     if (!w) continue;
     e.waitingNow += 1;
     if (w.forDoctor) e.waitingForDoctor += 1;
     e.longestWait = Math.max(e.longestWait, w.age);
+    if (w.forDoctor) addWaiting(o.waitingDoctor, doctorWaitMinutes(v, w.age, nowMs));
+    else addWaiting(o.waitingScreen, w.age);
     if (v.scrMs !== null) {
       const since = Math.round((nowMs - v.scrMs) / 60_000);
       if (since >= 0 && since <= STALE_WAIT_MINUTES) e.longestScreenWait = Math.max(e.longestScreenWait ?? 0, since);
@@ -477,7 +528,8 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
  * screenWaits / rxWaits (segments, sorted), screenExcluded / rxExcluded,
  * seenWithRx, steps (see emptySteps), longestScreenWait (null = nobody
  * screened is waiting),
- * hourly: 24 x { arrived, seen, waitSum, waitN, screenSum, screenN } }.
+ * hourly: 24 x { arrived, seen, waitSum, waitN, screenSum, screenN },
+ * origins: Map origin code -> emptyOrigin() (RESTRICTED) }.
  */
 export function emptyAgg() {
   return {
@@ -485,7 +537,52 @@ export function emptyAgg() {
     screenWaits: [], screenExcluded: 0, rxWaits: [], rxExcluded: 0, seenWithRx: 0, longestScreenWait: null,
     steps: emptySteps(),
     hourly: Array.from({ length: 24 }, () => ({ arrived: 0, seen: 0, waitSum: 0, waitN: 0, screenSum: 0, screenN: 0 })),
+    origins: new Map(),
   };
+}
+
+/** Empty aggregate of one origin of a clinic (header "Origins"); waits are whole minutes. */
+export function emptyOrigin() {
+  return {
+    visits: 0, seen: 0, leftWithoutDoctor: 0,
+    waitingScreen: { count: 0, over180: 0, longest: null },
+    waitingDoctor: { count: 0, over180: 0, longest: null },
+    regToScreen: { sum: 0, n: 0 },
+    screenToDoctor: { sum: 0, n: 0 },
+    steps: emptySteps(),
+  };
+}
+
+/** The origin aggregate of a visit within the aggregate `e` of its clinic. */
+function originOf(e, v) {
+  const origin = /^[0-9A-Za-z]{1,3}$/.test(v.mainDep) ? v.mainDep : "";
+  let o = e.origins.get(origin);
+  if (!o) {
+    o = emptyOrigin();
+    e.origins.set(origin, o);
+  }
+  return o;
+}
+
+/** Adds a completed wait; null (left out) changes nothing. */
+function addWait(total, minutes) {
+  if (minutes === null) return;
+  total.sum += minutes;
+  total.n += 1;
+}
+
+/** Adds a visit that is waiting now. */
+function addWaiting(stage, minutes) {
+  stage.count += 1;
+  if (minutes > LONG_WAIT_MINUTES) stage.over180 += 1;
+  stage.longest = Math.max(stage.longest ?? 0, minutes);
+}
+
+/** How long a visit has waited for the doctor (header "Origins"); age = minutes since registration. */
+function doctorWaitMinutes(v, age, nowMs) {
+  if (v.scrMs === null) return age;
+  const since = Math.max(0, Math.round((nowMs - v.scrMs) / 60_000));
+  return since > STALE_WAIT_MINUTES ? age : since;
 }
 
 /** Whole minutes from -> to, or null when negative or > SEGMENT_MAX_MINUTES. */

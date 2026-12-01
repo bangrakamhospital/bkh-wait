@@ -6,7 +6,9 @@ refer-back metadata and the public bed layout (bed numbers + occupied flag)
 cross the API — never patient names, CID or AN. The ONE exception is the
 HN per bed of `GET /api/beds/occupants` and the HN of a clinic's OPD
 waiters of `GET /api/opd/waiters`: logged-in `staff` only, every view
-written to the audit log (see "Bed occupants" and "OPD waiters").
+written to the audit log (see "Bed occupants" and "OPD waiters"). The OPD
+figures by origin department are aggregates without HN, also for
+logged-in `staff` only (see "OPD origins").
 
 ## Conventions
 
@@ -26,7 +28,7 @@ written to the audit log (see "Bed occupants" and "OPD waiters").
   | 503  | `AUTH_STORE_UNAVAILABLE`  | user store (PostgreSQL) unreadable — access refused (fail closed) |
   | 409  | `CONFLICT`                | admin change not allowed (own account, env admin, last admin, too many codes) |
   | 503  | `WAIT_DB_NOT_CONFIGURED`  | PostgreSQL (`WAIT_DATABASE_URL`) not set — refer/config features off |
-  | 429  | `RATE_LIMITED`            | central API: too many calls for this key / failed keys from this IP; bed occupants: too many calls for this user; `Retry-After` |
+  | 429  | `RATE_LIMITED`            | central API: too many calls for this key / failed keys from this IP; bed occupants, OPD waiters and OPD origins: too many calls for this user; `Retry-After` |
   | 503  | `SYNC_NOT_READY`          | no successful HOSxP sync yet (board has no data)                 |
   | 503  | `API_NOT_CONFIGURED`      | central API: `WAIT_API_KEYS` not set                             |
   | 500  | `INTERNAL`                | anything else                                                    |
@@ -51,8 +53,8 @@ Sign-in uses Auth.js (next-auth v5), the same design as bkh-kpi (:82):
 | role      | can                                                                 |
 | --------- | ------------------------------------------------------------------- |
 | `admin`   | everything `staff` can + `/admin/*`, `/api/admin/*`                 |
-| `staff`   | refer list, create, any status change, departments, bed HN (audited) |
-| `partner` | boards; list / create own requests, cancel only its own; **never HN** (`/api/beds/occupants` -> 403) |
+| `staff`   | refer list, create, any status change, departments, bed and OPD waiter HN (audited), OPD origins |
+| `partner` | boards; list / create own requests, cancel only its own; **never HN** or OPD origins (403) |
 
 - Session: encrypted cookie `__Secure-bkh-wait.session-token` (no prefix when
   cookies are insecure), absolute lifetime 8 h. Role and validity are
@@ -437,7 +439,9 @@ sync worker `scripts/sync-opd.mjs` (cron every 5 min, 06:00–20:55
 Asia/Bangkok). The web app never queries HOSxP. Aggregates only — no HN,
 VN, names, queue numbers or doctor codes are stored or sent — except the
 restricted waiter list (`wait.opd_waiter`, below "OPD waiters"), which
-only logged-in staff can read, audited, through its own endpoint.
+only logged-in staff can read, audited, through its own endpoint. The
+figures by origin department (below "OPD origins") are aggregates that
+only logged-in staff can read.
 
 ### Definitions (HOSxP, `scripts/lib/hosxp-opd.mjs`)
 
@@ -492,8 +496,8 @@ visits with a drug item. Hospital medians: screening → doctor 54–82 min
 
 The hospital's six-line form: five steps that add up to the total. They
 are stored per clinic and day in `wait.opd_daily` as a visit count and
-sums of whole seconds. **No API returns them:** the output of the public
-and central APIs, including `/api/v1/opd/current` and
+sums of whole seconds. **No public or central API returns them** (staff can
+read them by origin, see "OPD origins"): the output of these APIs, including `/api/v1/opd/current` and
 `/api/v1/opd/daily`, is unchanged.
 
 | step | from → to |
@@ -661,6 +665,103 @@ Privacy rules (same as "Bed occupants"):
   or `/api/v1/*`.
 - The worker's `--dry-run` prints waiter COUNTS per clinic next to the
   board numbers (`waiters.allMatch`), never an HN or VN.
+
+### OPD origins (staff only, aggregates): `GET /api/opd/origins`
+
+Each exam room split by **origin department** (`ovst.main_dep`, e.g.
+premium clinic `053`), today. Types: `src/lib/opd/origin-types.ts`
+(`LiveOrigins`). No parameters. A room has many origins and an origin has
+many rooms.
+
+200
+```json
+{
+  "asOf": "2026-12-01T06:55:04.120Z",
+  "origins": [
+    { "clinicCode": "001", "originCode": "053", "originName": "คลินิกพรีเมี่ยม",
+      "waitingScreen": { "count": 8, "over180": 5, "longestMinutes": 410 },
+      "waitingDoctor": { "count": 3, "over180": 0, "longestMinutes": 95 },
+      "seen": 12,
+      "regToScreen": { "avgMinutes": 31, "n": 12 },
+      "screenToDoctor": { "avgMinutes": 46, "n": 11 },
+      "leftWithoutDoctor": 4 }
+  ]
+}
+```
+(example numbers are made up)
+
+| field | definition (details: `scripts/lib/hosxp-opd.mjs` "Origins") |
+| --- | --- |
+| `asOf` | finish time of the latest successful OPD sync. `null` (and no rows) unless **that** sync wrote origin rows for today (Asia/Bangkok): before the first sync or the first visit of the day, or after a rollback of the worker |
+| `clinicCode` | the board's clinic rules. Visible clinics only, in board order; inside a room the origins with the most visits (the board's visits of today) come first. Origins whose counts are all 0 (e.g. only stale visits) are left out |
+| `originCode`, `originName` | `main_dep` **when the worker read it**: whether HOSxP changes it during or after a visit is unconfirmed, so a later sync can show another origin. Both are `""` when `main_dep` is empty or not 1–3 letters / digits. Other codes stay as they are (e.g. a malformed `05`); without a `kskdepartment` name the name is `แผนก <code>` |
+| `waitingScreen` | not screened and not at the room: minutes since **registration**. A visit opened long before the patient came also looks long |
+| `waitingDoctor` | the board's `waitingForDoctor`: minutes since the latest screening begin (in the future = 0). Since registration when there is no screening time, or when it is more than 480 min ago (it is then before the registration, so not a screening of this visit) |
+| `over180`, `longestMinutes` | whole minutes, rounded first: 180 is not over, 181 is. Both stages use the board's limit: 480 min after registration still waits, 481 is stale and in **neither** stage. `longestMinutes` is 0–480, `null` when nobody waits |
+| `seen` | the board's `seenToday` |
+| `regToScreen` | registration → screening begin of the seen visits; rounded minutes < 0 or > 480 and visits without a screening time are left out of both `avgMinutes` and `n` |
+| `screenToDoctor` | the board's `screenToDoctor` (same limits) |
+| `leftWithoutDoctor` | non-ER visits of today that are not seen, not admitted and have `cur_dep` `013` / `014` / `999`, at the route of `main_dep` (no route = not counted). Not limited to 480 min. Not necessarily a problem: the exam record may be missing, or the service may not need one |
+
+Over all origins of a room in the same sync: `waitingScreen.count` =
+`waitingNow − waitingForDoctor`, `waitingDoctor.count` =
+`waitingForDoctor`, `seen` = `seenToday`. The worker's `--dry-run` checks
+this (`origins.check`: `OK` / `MISMATCH`, and hospital totals only). The
+public board is cached for a short time, so compare results with the same
+`asOf`.
+
+### OPD origins of a period: `GET /api/opd/history/origins`
+
+The service steps per room and origin for the period of `/opd/history`
+(`HistoryOrigins`). Parameters as on that page: `mode` with `date`,
+`from` + `to`, `month` or `y` (none = the month of the latest finalized
+day). A repeated parameter is refused if the mode uses it; other parameters
+(also `clinic`) are ignored.
+
+200
+```json
+{
+  "status": "ok",
+  "period": { "from": "2026-11-01", "to": "2026-11-30", "label": "พฤศจิกายน 2569" },
+  "daysWithSteps": 30, "daysWithOrigins": 28,
+  "origins": [
+    { "clinicCode": "001", "originCode": "053", "originName": "คลินิกพรีเมี่ยม",
+      "steps": { "steps": { "waitScreen": 40, "screen": 4, "waitDoctor": 60, "doctor": 3, "waitRx": 50 },
+                 "totalMinutes": 157, "n": 21, "base": 48, "suppressed": false } }
+  ]
+}
+```
+- A bad period (`"invalid"`) or a database without finalized days
+  (`"empty"`) also answers **200**, with `{ "status", "message" }` (Thai,
+  safe to show).
+- Pooled over the days, rounded like the six-line summary, **never
+  suppressed**. Days, names and how the figures compare with the public
+  summary: [`opd-history.md`](opd-history.md) "แยกตามแผนกต้นทาง".
+
+Both endpoints:
+
+| status | when |
+| ------ | ---- |
+| 401 `UNAUTHENTICATED` | no / expired session |
+| 403 `FORBIDDEN` | role `partner`, or a cross-site request |
+| 429 `RATE_LIMITED` | more than 30 calls per minute for this user (counted separately for each endpoint); `Retry-After` |
+| 503 | `AUTH_STORE_UNAVAILABLE` / `WAIT_DB_NOT_CONFIGURED` |
+
+Privacy rules:
+- Staff only and **not suppressed**: groups can be one visit, and an origin
+  can reveal sensitive care (e.g. rehab). So origins must never reach the
+  public pages (also not their server-rendered data), `/api/opd/board`,
+  `/api/v1/*`, shared caches, logs, URLs or browser storage.
+- `Cache-Control: private, no-store`, and `Vary: Cookie` on 200. Results
+  are never memoised. The history shares only the limit of 2 computations
+  at once with the public page, no results.
+- **No audit row:** unlike the HN endpoints they return aggregates only,
+  with no identifier and no row per visit, so there is no patient whose
+  access could be recorded. The staff session, the same-origin check and
+  the rate limit still apply.
+- Stored in `wait.opd_state_origin` and `wait.opd_daily_origin` (db/012):
+  written only by the worker and the backfill (`bkh_wait_sync`), SELECT
+  only for the web app. No HN or VN.
 
 ### Central API: `GET /api/v1/opd/current`
 
