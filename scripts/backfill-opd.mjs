@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// One-time historical backfill of wait.opd_daily / wait.opd_hourly from
-// HOSxP (from 2025-10-01). Run by hand, outside office hours.
+// One-time historical backfill of wait.opd_daily / wait.opd_hourly /
+// wait.opd_daily_origin from HOSxP (from 2025-10-01). Run by hand, outside
+// office hours.
 //
 //   node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD
 //        [--dry-run] [--allow-office-hours]
@@ -9,9 +10,10 @@
 // PostgreSQL).
 //
 // Safety:
-// - Writes ONLY opd_daily and opd_hourly (writeDay, scripts/lib/opd-write.mjs).
-//   No sync_run row: the board and the central API take the newest
-//   ok 'opd' run as "last sync", so one from here would hide a stale board.
+// - Writes ONLY opd_daily, opd_hourly and opd_daily_origin (writeDay,
+//   scripts/lib/opd-write.mjs). No sync_run row: the board and the central
+//   API take the newest ok 'opd' run as "last sync", so one from here would
+//   hide a stale board.
 // - A day with ANY opd_daily row (finalized or open) is never touched: it is
 //   checked before the HOSxP read, and again in the write transaction once
 //   the sync-opd advisory lock is held.
@@ -25,7 +27,8 @@
 // - Logs aggregates only: no HN, VN or clinic-level wait statistics. The
 //   line of each day, each month and the whole run includes the service
 //   steps (db/011) of all clinics together: n, base (seen), and the average
-//   minutes of each step and of the total (pooled over the visits).
+//   minutes of each step and of the total (pooled over the visits). Of the
+//   origins (RESTRICTED, db/012) only the number of rows of each day.
 //
 // Clinics and routes of the time: chunks of 7 days counted from 2025-10-01
 // (not from --from, so split or resumed runs give the same result; the
@@ -314,6 +317,8 @@ export async function run(argv, overrides = {}) {
       const rows = dayRows(aggregateDay(visits, clinicSet, window.route, null), names);
       const verdict = judgeDay(day, visits.length, ovstCount, rows);
       const totals = dayTotals(ovstCount, rows);
+      // what writeOrigins inserts
+      const originRows = rows.reduce((n, r) => n + r.origins.filter((o) => o.seen > 0).length, 0);
 
       let result = verdict.action;
       if (result === "write") {
@@ -327,7 +332,7 @@ export async function run(argv, overrides = {}) {
         count.skipped += 1;
         deps.log(`${day} exists: skipped`);
       } else {
-        deps.log(`${day} ${result}${verdict.reason ? ` (${verdict.reason})` : ""}: clinics=${rows.length} ${totalsText(totals)}`);
+        deps.log(`${day} ${result}${verdict.reason ? ` (${verdict.reason})` : ""}: clinics=${rows.length} originRows=${originRows} ${totalsText(totals)}`);
         if (result === "empty") count.empty += 1;
         else if (result === "check") checks.push(`${day} ${verdict.reason} (read=${visits.length} ovst=${ovstCount})`);
         else {

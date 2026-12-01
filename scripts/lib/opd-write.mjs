@@ -1,7 +1,8 @@
 // Per-day OPD aggregation rows and their PostgreSQL write, shared by
 // scripts/sync-opd.mjs (live, every 5 min) and scripts/backfill-opd.mjs
-// (one-time history). writeDay touches ONLY opd_hourly and opd_daily and
-// must run inside a transaction that holds the advisory lock LOCK_KEY.
+// (one-time history). writeDay touches ONLY opd_hourly, opd_daily and
+// opd_daily_origin, and must run inside a transaction that holds the
+// advisory lock LOCK_KEY.
 
 import { emptySteps, waitStats } from "./hosxp-opd.mjs";
 
@@ -27,15 +28,58 @@ export function dayRows(agg, names) {
       ...s,
       hourly: e.hourly,
       e,
+      // RESTRICTED (db/012): never log or print them
+      origins: [...e.origins].map(([code, o]) => ({ code, name: originName(code, names), ...o })),
     };
   });
 }
 
+const originName = (code, names) => (code === "" ? "" : (names.get(code) ?? `แผนก ${code}`).slice(0, 120));
+
+/**
+ * Replaces the origins (db/012) of some clinics of a finalized day.
+ * `clinics` must be exactly those whose opd_daily row this transaction set
+ * steps_at and origins_at = now() in, with the steps of the same `rows`.
+ */
+export async function writeOrigins(client, day, rows, clinics) {
+  await client.query("DELETE FROM opd_daily_origin WHERE visit_date = $1::date AND clinic_code = ANY($2::text[])", [
+    day,
+    clinics,
+  ]);
+  const o = rows
+    .filter((r) => clinics.includes(r.clinic))
+    .flatMap((r) => r.origins.filter((x) => x.seen > 0).map((x) => ({ clinic: r.clinic, ...x })));
+  await client.query(
+    `INSERT INTO opd_daily_origin (visit_date, clinic_code, origin_code, origin_name, seen, steps_n,
+                                   step_wait_screen_sec, step_screen_sec, step_wait_doctor_sec, step_doctor_sec,
+                                   step_wait_rx_sec)
+     SELECT $1::date, x.c, x.o, x.name, x.s, x.sn, x.s1, x.s2, x.s3, x.s4, x.s5
+       FROM unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::int[], $7::bigint[], $8::bigint[],
+                   $9::bigint[], $10::bigint[], $11::bigint[])
+            AS x(c, o, name, s, sn, s1, s2, s3, s4, s5)`,
+    [
+      day,
+      o.map((x) => x.clinic),
+      o.map((x) => x.code),
+      o.map((x) => x.name),
+      o.map((x) => x.seen),
+      o.map((x) => x.steps.n),
+      o.map((x) => x.steps.waitScreen),
+      o.map((x) => x.steps.screen),
+      o.map((x) => x.steps.waitDoctor),
+      o.map((x) => x.steps.doctor),
+      o.map((x) => x.steps.waitRx),
+    ],
+  );
+}
+
 /**
  * Replaces the rows of an open day; `finalize` closes it. The service
- * steps (db/011) are written only then (before: 0 and steps_at NULL).
- * Otherwise code from before db/011 (a rollback) could finalize the day
- * with steps_at set and the steps of only a part of the day.
+ * steps (db/011) and the origins (db/012) are written only then (before:
+ * steps 0, no origin rows, steps_at and origins_at NULL). Otherwise older
+ * code (a rollback) could finalize the day with steps_at or origins_at set
+ * and the figures of only a part of the day. A row that is already
+ * finalized keeps its steps and its origins.
  */
 export async function writeDay(client, day, rows, finalize) {
   await client.query("DELETE FROM opd_hourly WHERE visit_date = $1", [day]);
@@ -56,18 +100,19 @@ export async function writeDay(client, day, rows, finalize) {
   );
   const d = rows.filter((r) => r.visits > 0);
   const steps = d.map((r) => (finalize ? r.e.steps : emptySteps()));
-  await client.query(
+  const written = await client.query(
     `INSERT INTO opd_daily (visit_date, clinic_code, clinic_name, visits, seen, avg_wait, median_wait, p90_wait,
                             within60_pct, wait_minutes, finalized_at, updated_at,
                             screen_wait_minutes, screen_excluded, rx_wait_minutes, rx_excluded, seen_with_rx, segments_at,
                             steps_n, step_wait_screen_sec, step_screen_sec, step_wait_doctor_sec, step_doctor_sec,
-                            step_wait_rx_sec, steps_at)
+                            step_wait_rx_sec, steps_at, origins_at)
      SELECT $1::date, x.c, x.name, x.v, x.s, x.avg, x.med, x.p90, x.w60,
             CASE WHEN x.waits = '' THEN '{}'::int[] ELSE string_to_array(x.waits, ',')::int[] END,
             CASE WHEN $2::boolean THEN now() END, now(),
             CASE WHEN x.sw = '' THEN '{}'::int[] ELSE string_to_array(x.sw, ',')::int[] END, x.sx,
             CASE WHEN x.rw = '' THEN '{}'::int[] ELSE string_to_array(x.rw, ',')::int[] END, x.rx, x.swr, now(),
-            x.sn, x.s1, x.s2, x.s3, x.s4, x.s5, CASE WHEN $2::boolean THEN now() END
+            x.sn, x.s1, x.s2, x.s3, x.s4, x.s5, CASE WHEN $2::boolean THEN now() END,
+            CASE WHEN $2::boolean THEN now() END
        FROM unnest($3::text[], $4::text[], $5::int[], $6::int[], $7::numeric[], $8::numeric[], $9::numeric[],
                    $10::numeric[], $11::text[], $12::text[], $13::int[], $14::text[], $15::int[], $16::int[],
                    $17::int[], $18::bigint[], $19::bigint[], $20::bigint[], $21::bigint[], $22::bigint[])
@@ -82,9 +127,10 @@ export async function writeDay(client, day, rows, finalize) {
            steps_n = EXCLUDED.steps_n, step_wait_screen_sec = EXCLUDED.step_wait_screen_sec,
            step_screen_sec = EXCLUDED.step_screen_sec, step_wait_doctor_sec = EXCLUDED.step_wait_doctor_sec,
            step_doctor_sec = EXCLUDED.step_doctor_sec, step_wait_rx_sec = EXCLUDED.step_wait_rx_sec,
-           steps_at = EXCLUDED.steps_at,
+           steps_at = EXCLUDED.steps_at, origins_at = EXCLUDED.origins_at,
            finalized_at = EXCLUDED.finalized_at, updated_at = now()
-       WHERE opd_daily.finalized_at IS NULL`,
+       WHERE opd_daily.finalized_at IS NULL
+     RETURNING clinic_code`,
     [
       day,
       finalize,
@@ -112,16 +158,18 @@ export async function writeDay(client, day, rows, finalize) {
   );
   if (finalize) {
     // clinics with a row from an earlier run but no visit in the recount
-    await client.query(
+    const emptied = await client.query(
       `UPDATE opd_daily SET visits = 0, seen = 0, avg_wait = NULL, median_wait = NULL, p90_wait = NULL,
               within60_pct = NULL, wait_minutes = '{}', screen_wait_minutes = '{}', screen_excluded = 0,
               rx_wait_minutes = '{}', rx_excluded = 0, seen_with_rx = 0, segments_at = now(),
               steps_n = 0, step_wait_screen_sec = 0, step_screen_sec = 0, step_wait_doctor_sec = 0,
               step_doctor_sec = 0, step_wait_rx_sec = 0, steps_at = now(),
-              finalized_at = now(), updated_at = now()
-        WHERE visit_date = $1 AND finalized_at IS NULL`,
+              origins_at = now(), finalized_at = now(), updated_at = now()
+        WHERE visit_date = $1 AND finalized_at IS NULL
+        RETURNING clinic_code`,
       [day],
     );
+    await writeOrigins(client, day, rows, [...written.rows, ...emptied.rows].map((r) => r.clinic_code));
   } else {
     await client.query(
       "DELETE FROM opd_daily WHERE visit_date = $1 AND finalized_at IS NULL AND NOT (clinic_code = ANY($2::text[]))",

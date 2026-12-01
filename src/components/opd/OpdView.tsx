@@ -4,6 +4,7 @@ import { Card, StatTile } from "../ui";
 import { OpdClinicTable } from "./OpdClinicTable";
 import { OpdFlowSection } from "./OpdFlowSection";
 import { OpdHourlyChart } from "./OpdHourlyChart";
+import { OpdOriginsSection } from "./OpdOriginsSection";
 import { OpdSceneLoader } from "./OpdSceneLoader";
 
 const minutes = (n: number | null): string => (n === null ? "-" : fmtNum(Math.round(n)));
@@ -49,6 +50,11 @@ export function OpdView({ board }: { board: OpdBoard }) {
       </div>
 
       <OpdClinicTable clinics={board.clinics} totals={t} />
+
+      <OpdOriginsSection
+        asOf={board.asOf}
+        clinics={board.clinics.map((c) => ({ clinicCode: c.clinicCode, clinicName: c.clinicName }))}
+      />
 
       <Card title="จุดที่ผู้ป่วยนั่งรอ (แบบ 3 มิติ)">
         <OpdSceneLoader flow={board.flow} clinics={board.clinics} />

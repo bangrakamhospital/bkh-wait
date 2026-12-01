@@ -77,7 +77,7 @@ const store: HistoryStore = (globalStore.__waitOpdHistory ??= {
  * It uses the whole opd_clinic_config content, not its max(updated_at),
  * because staff edit it by SQL and hiding a clinic must always take effect.
  */
-async function readMeta(db: Queryable): Promise<Meta> {
+export async function readMeta(db: Queryable): Promise<Meta> {
   const [row] = await db.query<{
     min_date: string | null;
     max_date: string | null;
@@ -113,13 +113,24 @@ async function readMeta(db: Queryable): Promise<Meta> {
   };
 }
 
+/**
+ * opd_daily rows (d) of visible clinics (config: c), days $1..$2, only days
+ * where every row is finalized. opd_daily_open_idx (db/005) covers the NOT EXISTS.
+ */
+export const FINALIZED_ROWS = `
+       FROM opd_daily d
+       LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
+      WHERE d.visit_date BETWEEN $1::date AND $2::date
+        AND coalesce(c.visible, true)
+        AND NOT EXISTS (SELECT 1 FROM opd_daily o
+                         WHERE o.visit_date = d.visit_date AND o.finalized_at IS NULL)`;
+
 /** Loads one period (within the limits, so never today) and groups it into cells. */
 async function loadPeriod(
   tx: Queryable,
   { from, to }: DateRange,
   granularity: OpdHistory["granularity"],
 ): Promise<PeriodCells> {
-  // opd_daily_open_idx (db/005) covers the NOT EXISTS.
   const rows = await tx.query<HistoryDayRow>(
     `SELECT d.visit_date, d.clinic_code,
             coalesce(nullif(btrim(c.display_name), ''), d.clinic_name) AS clinic_name,
@@ -127,13 +138,7 @@ async function loadPeriod(
             d.seen, d.seen_with_rx, d.screen_wait_minutes, d.screen_excluded,
             d.rx_wait_minutes, d.rx_excluded, d.segments_at IS NOT NULL AS has_segments,
             d.steps_n, d.step_wait_screen_sec, d.step_screen_sec, d.step_wait_doctor_sec, d.step_doctor_sec,
-            d.step_wait_rx_sec, d.steps_at IS NOT NULL AS has_steps
-       FROM opd_daily d
-       LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
-      WHERE d.visit_date BETWEEN $1::date AND $2::date
-        AND coalesce(c.visible, true)
-        AND NOT EXISTS (SELECT 1 FROM opd_daily o
-                         WHERE o.visit_date = d.visit_date AND o.finalized_at IS NULL)`,
+            d.step_wait_rx_sec, d.steps_at IS NOT NULL AS has_steps${FINALIZED_ROWS}`,
     [from, to],
   );
   const hours = await tx.query<HistoryHourRow>(
@@ -192,8 +197,8 @@ function compute(request: HistoryRequest, clinicCode: string | null): Promise<Op
   );
 }
 
-const emptyResult = (): OpdHistoryResult => ({
-  status: "empty",
+export const emptyResult = () => ({
+  status: "empty" as const,
   message: "ยังไม่มีข้อมูลย้อนหลังที่ปิดยอดแล้ว",
 });
 
@@ -220,8 +225,11 @@ function getMeta(): Promise<Meta> {
   return value;
 }
 
-/** Runs at most MAX_COMPUTING tasks at once, the others wait in order. */
-async function withComputeSlot<T>(task: () => Promise<T>): Promise<T> {
+/**
+ * Runs at most MAX_COMPUTING tasks at once, the others wait in order.
+ * Shared with the staff-only origins (origins.ts); it keeps no results.
+ */
+export async function withComputeSlot<T>(task: () => Promise<T>): Promise<T> {
   if (store.running < MAX_COMPUTING) store.running++;
   else await new Promise<void>((resolve) => store.waiting.push(resolve)); // takes over a finished task's slot
   try {

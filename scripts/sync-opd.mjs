@@ -22,12 +22,13 @@
 //      visits of every open earlier day (to finalize it)
 //   3. PostgreSQL, ONE transaction (advisory lock): his_opd_clinic,
 //      opd_route (when refreshed), sync_run (job 'opd'), opd_state
-//      (replaced), opd_hourly + opd_daily of today (replaced / upserted),
+//      (replaced), opd_state_origin (RESTRICTED, replaced: opd_state split
+//      by origin department, from the same visits, db/012), opd_hourly + opd_daily of today (replaced / upserted),
 //      opd_flow of today (replaced: where every visit of the day is now,
 //      the buckets sum to COUNT(*) FROM ovst), opd_waiter (RESTRICTED,
 //      replaced: HN + queue number of the visits waiting now, db/010 —
 //      write-only for this role, never printed or logged), earlier open
-//      days recomputed and finalized
+//      days recomputed and finalized (with their opd_daily_origin)
 //   4. on failure: rollback, a sync_run row (job 'opd', ok = false, short
 //      error code only), exit code 1
 // Re-running is safe: every write is an upsert / replace.
@@ -35,7 +36,8 @@
 // --dry-run: steps 1-2 without PostgreSQL (routes always read from HOSxP);
 //   prints what would be written, plus an independent COUNT(*) of ovst to
 //   cross-check the flow total and the waiter COUNTS per clinic against the
-//   board (never an HN). --date=YYYY-MM-DD: report that day as a
+//   board (never an HN), and whether the origins add up to their clinics
+//   (OK / MISMATCH and hospital totals only). --date=YYYY-MM-DD: report that day as a
 //   closed day instead of today (verification; its flow = where that day's
 //   visits are now, by HOSxP's current cur_dep).
 // --backfill=N (1-92): also write finalized rows for the N days before
@@ -44,16 +46,19 @@
 //   screening -> doctor, doctor -> medicine) of the finalized days among
 //   the N days before today (days finalized before db/009). Nothing else
 //   of a finalized day changes.
-// --resteps=N (1-92): recompute ONLY the service-step columns (db/011) of
-//   the finalized days among the N days before today, from what HOSxP holds
-//   now. visits, seen, segments, opd_hourly, finalized_at and updated_at
-//   stay as they are, so steps_n can be higher than the frozen seen.
+// --resteps=N (1-92): recompute ONLY the service-step columns (db/011) and
+//   the origins (db/012) of the finalized days among the N days before
+//   today, both from the SAME recount of what HOSxP holds now and in the
+//   same transaction. visits, seen, segments, opd_hourly, finalized_at and
+//   updated_at stay as they are, so steps_n can be higher than the frozen
+//   seen, and the origins' seen (of the recount) can differ from it.
 //   - Every row of the day is updated: a clinic without qualifying visits
-//     in the recount gets 0 and steps_at too, so no day is left half
-//     recomputed. No row is added: qualifying visits of a clinic without a
-//     row are left out, and the log counts them.
-//   - A day that may be a bad HOSxP read is skipped (its step columns do
-//     not change) and logged: COUNT_MISMATCH (the visits read differ from
+//     in the recount gets 0, steps_at and origins_at too, so no day is
+//     left half recomputed. No row is added: visits of a clinic without a
+//     row are left out of the steps and the origins, and the log counts
+//     those that qualify for the steps.
+//   - A day that may be a bad HOSxP read is skipped (its steps and origins
+//     do not change) and logged: COUNT_MISMATCH (the visits read differ from
 //     COUNT(*) FROM ovst), NO_VISITS, or NONE_SEEN (nobody seen, but the
 //     stored day has visits seen).
 // --resegment / --resteps are extra steps of a normal run (today is synced
@@ -80,7 +85,7 @@ import {
   stepStats,
   waitStats,
 } from "./lib/hosxp-opd.mjs";
-import { clinicSetOf, dayRows, LOCK_KEY, writeDay } from "./lib/opd-write.mjs";
+import { clinicSetOf, dayRows, LOCK_KEY, writeDay, writeOrigins } from "./lib/opd-write.mjs";
 import { openPg, pgCode } from "./lib/pg-sync.mjs";
 
 const ROUTE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -265,6 +270,29 @@ function waiterReport(s, rows) {
   };
 }
 
+const ORIGIN_COUNTS = {
+  visits: [(o) => o.visits, (r) => r.visits],
+  seen: [(o) => o.seen, (r) => r.seen],
+  waitingScreen: [(o) => o.waitingScreen.count, (r) => r.e.waitingNow - r.e.waitingForDoctor],
+  waitingDoctor: [(o) => o.waitingDoctor.count, (r) => r.e.waitingForDoctor],
+  ...Object.fromEntries(Object.keys(emptySteps()).map((k) => [`steps.${k}`, [(o) => o.steps[k], (r) => r.e.steps[k]]])),
+};
+
+/** RESTRICTED origins vs their clinics (dry run): OK / MISMATCH and hospital totals, nothing per clinic or origin. */
+function originReport(s) {
+  const sum = (list, f) => list.reduce((n, x) => n + f(x), 0);
+  const checks = Object.values(ORIGIN_COUNTS);
+  const match = s.today.every((r) => checks.every(([ofOrigin, ofClinic]) => sum(r.origins, ofOrigin) === ofClinic(r)));
+  const all = s.today.flatMap((r) => r.origins);
+  return {
+    check: match ? "OK" : "MISMATCH",
+    totals: {
+      ...Object.fromEntries(Object.entries(ORIGIN_COUNTS).map(([k, [ofOrigin]]) => [k, sum(all, ofOrigin)])),
+      leftWithoutDoctor: sum(all, (o) => o.leftWithoutDoctor),
+    },
+  };
+}
+
 function dryRunReport(h, s) {
   const all = s.today.flatMap((r) => r.waits).sort((a, b) => a - b);
   const sum = (k) => s.today.reduce((n, r) => n + r.e[k], 0);
@@ -326,6 +354,7 @@ function dryRunReport(h, s) {
       boardWaitingForDoctor: sum("waitingForDoctor"),
     },
     waiters: waiterReport(s, h.waiterRows),
+    origins: originReport(s),
     hourly: Array.from({ length: 24 }, (_, hour) => {
       let arrived = 0, seen = 0, ws = 0, wn = 0, ss = 0, sn = 0;
       for (const r of s.today) {
@@ -439,7 +468,8 @@ async function writeSegments(client, day, rows) {
 
 /**
  * --resteps: write ONLY the service-step columns (db/011) of a finalized
- * day, in EVERY row of it (header).
+ * day, in EVERY row of it, and the origins (db/012) of those rows, from the
+ * same recount (header).
  * -> number of qualifying visits left out (their clinic has no row)
  */
 async function writeSteps(client, day, rows) {
@@ -448,13 +478,13 @@ async function writeSteps(client, day, rows) {
     `UPDATE opd_daily o
         SET steps_n = coalesce(x.n, 0), step_wait_screen_sec = coalesce(x.s1, 0), step_screen_sec = coalesce(x.s2, 0),
             step_wait_doctor_sec = coalesce(x.s3, 0), step_doctor_sec = coalesce(x.s4, 0),
-            step_wait_rx_sec = coalesce(x.s5, 0), steps_at = now()
+            step_wait_rx_sec = coalesce(x.s5, 0), steps_at = now(), origins_at = now()
        FROM opd_daily k
        LEFT JOIN unnest($2::text[], $3::int[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[])
               AS x(c, n, s1, s2, s3, s4, s5) ON x.c = k.clinic_code
       WHERE k.visit_date = $1::date AND k.finalized_at IS NOT NULL
         AND o.visit_date = k.visit_date AND o.clinic_code = k.clinic_code
-      RETURNING o.steps_n`,
+      RETURNING o.clinic_code, o.steps_n`,
     [
       day,
       d.map((r) => r.clinic),
@@ -466,6 +496,7 @@ async function writeSteps(client, day, rows) {
       d.map((r) => r.e.steps.waitRx),
     ],
   );
+  await writeOrigins(client, day, rows, res.rows.map((r) => r.clinic_code));
   return d.reduce((n, r) => n + r.e.steps.n, 0) - res.rows.reduce((n, r) => n + r.steps_n, 0);
 }
 
@@ -532,6 +563,42 @@ async function writePg(client, h, s, startedAt) {
       t.map((r) => r.e.rxExcluded),
       t.map((r) => r.e.seenWithRx),
       t.map((r) => r.e.longestScreenWait),
+    ],
+  );
+
+  // RESTRICTED (db/012): replace the origins (earlier days go too).
+  await client.query("DELETE FROM opd_state_origin");
+  const o = t.flatMap((r) => r.origins.map((x) => ({ clinic: r.clinic, ...x })));
+  await client.query(
+    `INSERT INTO opd_state_origin (clinic_code, origin_code, origin_name, sync_run_id, visit_date, visits,
+                                   screen_waiting, screen_over180, screen_longest,
+                                   doctor_waiting, doctor_over180, doctor_longest,
+                                   seen, reg_screen_sum, reg_screen_n, screen_doctor_sum, screen_doctor_n,
+                                   left_without_doctor)
+     SELECT x.c, x.o, x.name, $1::bigint, $2::date, x.v, x.sw, x.so, x.sl, x.dw, x.dov, x.dl,
+            x.s, x.rs, x.rn, x.ds, x.dn, x.lwd
+       FROM unnest($3::text[], $4::text[], $5::text[], $6::int[], $7::int[], $8::int[], $9::int[], $10::int[],
+                   $11::int[], $12::int[], $13::int[], $14::int[], $15::int[], $16::int[], $17::int[], $18::int[])
+            AS x(c, o, name, v, sw, so, sl, dw, dov, dl, s, rs, rn, ds, dn, lwd)`,
+    [
+      run.id,
+      h.today,
+      o.map((x) => x.clinic),
+      o.map((x) => x.code),
+      o.map((x) => x.name),
+      o.map((x) => x.visits),
+      o.map((x) => x.waitingScreen.count),
+      o.map((x) => x.waitingScreen.over180),
+      o.map((x) => x.waitingScreen.longest),
+      o.map((x) => x.waitingDoctor.count),
+      o.map((x) => x.waitingDoctor.over180),
+      o.map((x) => x.waitingDoctor.longest),
+      o.map((x) => x.seen),
+      o.map((x) => x.regToScreen.sum),
+      o.map((x) => x.regToScreen.n),
+      o.map((x) => x.screenToDoctor.sum),
+      o.map((x) => x.screenToDoctor.n),
+      o.map((x) => x.leftWithoutDoctor),
     ],
   );
 
