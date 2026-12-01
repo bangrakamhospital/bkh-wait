@@ -1,12 +1,14 @@
 import { SERVICE_STEPS, SERVICE_TOTAL_LABEL, type OpdHistory } from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
 import { Card } from "../../ui";
-import { SUPPRESSED_NOTE, SUPPRESSED_TEXT, hoursMinutesText, stepsState } from "./historyFormat";
+import { LowShareBadge } from "./HistoryStepsCount";
+import { LOW_SHARE_NOTE, SUPPRESSED_NOTE, SUPPRESSED_TEXT, hoursMinutesText, stepsShare, stepsState } from "./historyFormat";
 
 /** The hospital's paper form for all clinics: five steps and the total, average minutes. */
 export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
   const s = data.totals.serviceSteps;
   const state = stepsState(s, data.daysWithoutSteps);
+  const share = stepsShare(s);
   const steps = s.steps;
   const total = s.totalMinutes;
   const long = total !== null ? hoursMinutesText(total) : null;
@@ -24,7 +26,7 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
                   ขั้นตอนการบริการ
                 </th>
                 <th scope="col" className="py-2 text-right font-semibold">
-                  เวลาเฉลี่ย
+                  เวลาเฉลี่ย (นาที)
                 </th>
               </tr>
             </thead>
@@ -53,8 +55,12 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
             </tfoot>
           </table>
           <p className="mt-3 text-sm text-slate-700">
-            คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน {fmtNum(s.n ?? 0)} ราย จากผู้ป่วยที่พบแพทย์ {fmtNum(s.base)} ราย
+            คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน {fmtNum(s.n ?? 0)} จาก {fmtNum(s.base)} ราย
+            {!share.suppressed && share.percentText ? ` (${share.percentText} ของผู้ป่วยที่พบแพทย์)` : null}
+            {!share.suppressed && share.low ? <LowShareBadge /> : null}
           </p>
+          <p className="mt-1 text-xs text-slate-600">นับเป็นครั้งที่มารับบริการ มาหลายครั้งนับหลายครั้ง</p>
+          {!share.suppressed && share.low ? <p className="mt-1 text-xs text-slate-700">{LOW_SHARE_NOTE}</p> : null}
         </>
       ) : state === "suppressed" ? (
         <div className="space-y-1">

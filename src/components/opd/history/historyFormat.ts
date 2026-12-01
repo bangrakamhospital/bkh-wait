@@ -167,7 +167,22 @@ export function stepsState(s: HistorySteps, daysWithoutSteps: number): StepsStat
   return s.base === 0 && daysWithoutSteps > 0 ? "notCalculated" : "noComplete";
 }
 
-/** "n/base" of the six-line summary. */
-export function stepsNOfBase(s: HistorySteps): string {
-  return s.suppressed || s.n === null ? `ปกปิด (จาก ${fmtNum(s.base)})` : `${fmtNum(s.n)}/${fmtNum(s.base)}`;
+/** Below this whole percentage of seen patients, the six-line average is marked "ข้อมูลน้อย". Page rule, not official. */
+export const LOW_SHARE_PERCENT = 30;
+
+export type StepsShare =
+  | { suppressed: true; base: number }
+  | { suppressed: false; n: number; base: number; percent: number | null; percentText: string | null; low: boolean };
+
+/** Count and share of the six-line summary. Suppressed: no percentage, no badge (they would reveal n). */
+export function stepsShare(s: HistorySteps): StepsShare {
+  if (s.suppressed || s.n === null) return { suppressed: true, base: s.base };
+  const percent = s.base > 0 ? Math.round((s.n / s.base) * 100) : null;
+  const percentText = percent === null ? null : s.n > 0 && percent === 0 ? "น้อยกว่า 1%" : `${fmtNum(percent)}%`;
+  return { suppressed: false, n: s.n, base: s.base, percent, percentText, low: percent !== null && percent < LOW_SHARE_PERCENT };
 }
+
+export const LOW_SHARE_LABEL = "ข้อมูลน้อย";
+export const LOW_SHARE_NOTE = `${LOW_SHARE_LABEL} = ใช้คิดเวลาเฉลี่ยได้ไม่ถึง ${LOW_SHARE_PERCENT}% ของผู้ป่วยที่พบแพทย์ จึงไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (${LOW_SHARE_PERCENT}% เป็นเกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)`;
+export const COUNT_COLUMN_LABEL = "ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย";
+export const COUNT_EXPLAIN = `ช่อง “${COUNT_COLUMN_LABEL}” บอกว่าเวลาเฉลี่ยคิดจากผู้ป่วยกี่ราย จากผู้ป่วยที่พบแพทย์ทั้งหมด (นับเป็นครั้งที่มารับบริการ) ผู้ป่วยที่มีเวลาไม่ครบทุกขั้นตอนจะไม่อยู่ในค่าเฉลี่ย`;
