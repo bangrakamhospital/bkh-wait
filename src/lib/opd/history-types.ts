@@ -1,0 +1,138 @@
+// Shared contract of the OPD history page (/opd/history), between the data
+// layer (src/lib/opd/history.ts, history-range.ts) and the UI
+// (src/components/opd/history/*, src/app/opd/history/*). Client-safe.
+// Audience: nurses and staff who use it to improve waiting times, so the
+// AVERAGE is the headline figure; median and P90 support it.
+// Aggregates only: never HN, VN, names, or the minutes arrays of opd_daily.
+
+/** Cells with fewer measured visits than this show no wait statistics. */
+export const HISTORY_MIN_N = 5;
+
+/** First day the history page accepts (start of fiscal year 2569). */
+export const HISTORY_MIN_DATE = "2025-10-01";
+
+/** day = one day, range = from..to, fy = fiscal year (1 Oct - 30 Sep), year = calendar year. */
+export type HistoryMode = "day" | "range" | "month" | "fy" | "year";
+
+/**
+ * Validated period. URL parameters (all optional; none = the default):
+ *   mode=day&date=YYYY-MM-DD
+ *   mode=range&from=YYYY-MM-DD&to=YYYY-MM-DD   (at most 366 days)
+ *   mode=month&month=YYYY-MM                   (Gregorian)
+ *   mode=fy&y=2569 | mode=year&y=2569          (Buddhist era)
+ *   clinic=<clinic code>                       (filters trend, weekdays and hours)
+ * Default: the month of the latest finalized day.
+ */
+export type HistoryPeriod = {
+  mode: HistoryMode;
+  /** Inclusive "YYYY-MM-DD" (Asia/Bangkok), clamped to [minDate, maxDate]. */
+  from: string;
+  to: string;
+  /** Thai label of the requested period, e.g. "พฤศจิกายน 2569". */
+  label: string;
+  /** True when the requested period was cut to the available dates. */
+  clamped: boolean;
+};
+
+/**
+ * Statistics over ALL measured visits of the cell (never an average of
+ * daily figures), whole minutes. Suppressed on the server: when
+ * `suppressed` is true every number except `base` is null. That can also
+ * happen with n >= HISTORY_MIN_N (secondary suppression), so never show it
+ * as "fewer than 5".
+ */
+export type HistorySegment = {
+  avgMinutes: number | null;
+  medianMinutes: number | null;
+  p90Minutes: number | null;
+  /** Measured visits; null when suppressed. */
+  n: number | null;
+  /** Negative or > 480 min, left out; null when suppressed. */
+  excluded: number | null;
+  /** Visits that should have both times (seen, or seen with a drug item), counted only on days with segment data. */
+  base: number;
+  suppressed: boolean;
+};
+
+/** Same cell in the previous period; change = current - previous (negative = faster). */
+export type HistoryChange = {
+  previousAvgMinutes: number | null;
+  /** Whole minutes; null when either average is null (missing or suppressed). */
+  changeMinutes: number | null;
+};
+
+export type HistoryClinic = {
+  clinicCode: string;
+  clinicName: string;
+  /** Visits seen by a doctor. */
+  seen: number;
+  screenToDoctor: HistorySegment;
+  doctorToRx: HistorySegment;
+  /** null when OpdHistory.previous is null. */
+  screenToDoctorChange: HistoryChange | null;
+  doctorToRxChange: HistoryChange | null;
+};
+
+/** ISO weekday: 1 = Monday ... 7 = Sunday. Days with data only. */
+export type HistoryWeekday = {
+  weekday: number;
+  /** Days with finalized data on this weekday (for the selected clinic when set). */
+  days: number;
+  seen: number;
+  screenToDoctor: HistorySegment;
+  doctorToRx: HistorySegment;
+};
+
+/** Screening -> doctor by the hour the doctor exam STARTED (wait.opd_hourly sums). */
+export type HistoryHour = {
+  hour: number;
+  seen: number;
+  avgMinutes: number | null;
+  n: number | null;
+  suppressed: boolean;
+};
+
+export type HistoryTrendPoint = {
+  /** "YYYY-MM-DD" (granularity day) or "YYYY-MM" (month). */
+  key: string;
+  seen: number;
+  screenToDoctor: HistorySegment;
+  doctorToRx: HistorySegment;
+};
+
+export type OpdHistory = {
+  period: HistoryPeriod;
+  /** First / last finalized day available (page limits). */
+  minDate: string;
+  maxDate: string;
+  /** Calendar days in the period, and those with finalized data (clinics may be closed on the others). */
+  daysInPeriod: number;
+  daysWithData: number;
+  /** Days with data but without segment times (finalized before db/009, not recomputed). */
+  daysWithoutSegments: number;
+  totals: Omit<HistoryClinic, "clinicCode" | "clinicName">;
+  /** Visible clinics with at least one visit seen, in display order. */
+  clinics: HistoryClinic[];
+  /**
+   * Comparison period: the same kind just before this one (previous day /
+   * month / fiscal year / calendar year; range = the same number of days
+   * before it), cut to the same elapsed part when this one is incomplete.
+   * null when it is not completely within the available dates.
+   */
+  previous: { from: string; to: string; label: string; daysWithData: number; daysWithoutSegments: number } | null;
+  /** "day" up to 62 days, else "month". One point = no chart. */
+  granularity: "day" | "month";
+  /** Clinic of trend / weekdays / hours; null = all visible clinics; set when ?clinic= is a clinic of the period. */
+  trendClinicCode: string | null;
+  trend: HistoryTrendPoint[];
+  weekdays: HistoryWeekday[];
+  hours: HistoryHour[];
+};
+
+/** Result of getOpdHistory(); messages are Thai and safe to show. */
+export type OpdHistoryResult =
+  | { status: "ok"; data: OpdHistory }
+  /** Bad parameters. Limits are null when the database has no data. */
+  | { status: "invalid"; message: string; minDate: string | null; maxDate: string | null }
+  /** No finalized day at all. */
+  | { status: "empty"; message: string };

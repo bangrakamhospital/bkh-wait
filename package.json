@@ -16,6 +16,7 @@
   "dependencies": {
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
+    "exceljs": "^4.4.0",
     "lucide-react": "^1.80.0",
     "mysql2": "^3.24.6",
     "next": "^16.4.5",

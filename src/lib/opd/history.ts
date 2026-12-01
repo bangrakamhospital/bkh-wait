@@ -1,0 +1,283 @@
+import "server-only";
+
+import { isWaitDbConfigured, pgQuery, WaitDbConfigError, withPgTransaction, type Queryable } from "@/lib/db/pg";
+
+import {
+  countDays,
+  defaultRequest,
+  parseHistoryParams,
+  resolvePeriod,
+  singleParam,
+  type DateRange,
+  type HistoryLimits,
+  type HistoryParams,
+  type HistoryRequest,
+} from "./history-range";
+import {
+  buildPeriod,
+  publishHistory,
+  type HistoryDayRow,
+  type HistoryHourRow,
+  type PeriodCells,
+} from "./history-stats";
+import { HISTORY_MIN_DATE, type OpdHistory, type OpdHistoryResult } from "./history-types";
+
+/**
+ * OPD waiting-time history (/opd/history, public), read ONLY from PostgreSQL
+ * (wait.opd_daily / opd_hourly / opd_clinic_config). Contract:
+ * history-types.ts; definitions and suppression: docs/opd-history.md.
+ *
+ * - Only days where every opd_daily row is finalized (hidden clinics too),
+ *   never today. Hidden clinics appear nowhere else; clinics that closed
+ *   since then are kept (his_opd_clinic is not read).
+ * - Results are suppressed before they are cached or returned.
+ * - Public page: results are cached, identical requests share one
+ *   computation, and at most MAX_COMPUTING run at once. The others wait
+ *   WITHOUT a database connection, so the pool (max 8) stays free for the
+ *   live board and the wait does not count against the 15 s statement timeout.
+ */
+
+const META_TTL_MS = 10_000;
+const RESULT_TTL_MS = 10 * 60 * 1000;
+const MAX_RESULTS = 50;
+const MAX_COMPUTING = 2;
+
+interface Meta {
+  /** null = no finalized day. */
+  limits: HistoryLimits | null;
+  /** Changes whenever finalized days or opd_clinic_config change. */
+  version: string;
+  /** Visible clinics with any row (an unknown ?clinic= is ignored). */
+  clinicCodes: string[];
+}
+
+interface HistoryStore {
+  meta?: { at: number; value: Promise<Meta> };
+  /** Finished results by key, least recently used first. */
+  results: Map<string, { at: number; value: OpdHistoryResult }>;
+  computing: Map<string, Promise<OpdHistoryResult>>;
+  running: number;
+  waiting: (() => void)[];
+}
+
+const globalStore = globalThis as unknown as { __waitOpdHistory?: HistoryStore };
+const store: HistoryStore = (globalStore.__waitOpdHistory ??= {
+  results: new Map(),
+  computing: new Map(),
+  running: 0,
+  waiting: [],
+});
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+/**
+ * The version covers finalized days only: today's rows change every 5 min.
+ * It uses the whole opd_clinic_config content, not its max(updated_at),
+ * because staff edit it by SQL and hiding a clinic must always take effect.
+ */
+async function readMeta(db: Queryable): Promise<Meta> {
+  const [row] = await db.query<{
+    min_date: string | null;
+    max_date: string | null;
+    version: string;
+    clinic_codes: string[];
+  }>(
+    `WITH day AS (
+       SELECT visit_date, count(*) AS row_count, max(finalized_at) AS finalized_at,
+              max(updated_at) AS updated_at, max(segments_at) AS segments_at
+         FROM opd_daily
+        WHERE visit_date >= $1::date AND visit_date < (now() AT TIME ZONE 'Asia/Bangkok')::date
+        GROUP BY visit_date
+       HAVING bool_and(finalized_at IS NOT NULL)
+     )
+     SELECT min(visit_date) AS min_date, max(visit_date) AS max_date,
+            concat_ws('|', count(*), sum(row_count), max(finalized_at), max(updated_at), max(segments_at),
+                      (SELECT md5(coalesce(string_agg(c::text, ',' ORDER BY c.clinic_code), ''))
+                         FROM opd_clinic_config c)) AS version,
+            ARRAY(SELECT DISTINCT d.clinic_code
+                    FROM opd_daily d
+                    LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
+                   WHERE d.visit_date >= $1::date AND coalesce(c.visible, true)) AS clinic_codes
+       FROM day`,
+    [HISTORY_MIN_DATE],
+  );
+  const { min_date: minDate, max_date: maxDate } = row;
+  return {
+    limits: minDate && maxDate ? { minDate, maxDate } : null,
+    version: row.version,
+    clinicCodes: row.clinic_codes,
+  };
+}
+
+/** Loads one period (within the limits, so never today) and groups it into cells. */
+async function loadPeriod(
+  tx: Queryable,
+  { from, to }: DateRange,
+  granularity: OpdHistory["granularity"],
+): Promise<PeriodCells> {
+  // opd_daily_open_idx (db/005) covers the NOT EXISTS.
+  const rows = await tx.query<HistoryDayRow>(
+    `SELECT d.visit_date, d.clinic_code,
+            coalesce(nullif(btrim(c.display_name), ''), d.clinic_name) AS clinic_name,
+            coalesce(c.sort_order, 1000) AS sort_order,
+            d.seen, d.seen_with_rx, d.screen_wait_minutes, d.screen_excluded,
+            d.rx_wait_minutes, d.rx_excluded, d.segments_at IS NOT NULL AS has_segments
+       FROM opd_daily d
+       LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
+      WHERE d.visit_date BETWEEN $1::date AND $2::date
+        AND coalesce(c.visible, true)
+        AND NOT EXISTS (SELECT 1 FROM opd_daily o
+                         WHERE o.visit_date = d.visit_date AND o.finalized_at IS NULL)`,
+    [from, to],
+  );
+  const hours = await tx.query<HistoryHourRow>(
+    `SELECT h.clinic_code, h.hour, sum(h.seen) AS seen,
+            coalesce(sum(h.screen_wait_sum) FILTER (WHERE d.segments_at IS NOT NULL), 0) AS screen_wait_sum,
+            coalesce(sum(h.screen_wait_n) FILTER (WHERE d.segments_at IS NOT NULL), 0) AS screen_wait_n
+       FROM opd_hourly h
+       JOIN opd_daily d ON d.visit_date = h.visit_date AND d.clinic_code = h.clinic_code
+       LEFT JOIN opd_clinic_config c ON c.clinic_code = h.clinic_code
+      WHERE h.visit_date BETWEEN $1::date AND $2::date
+        AND coalesce(c.visible, true)
+        AND NOT EXISTS (SELECT 1 FROM opd_daily o
+                         WHERE o.visit_date = h.visit_date AND o.finalized_at IS NULL)
+      GROUP BY h.clinic_code, h.hour`,
+    [from, to],
+  );
+  return buildPeriod(rows, hours, granularity);
+}
+
+const granularityOf = ({ from, to }: DateRange): OpdHistory["granularity"] =>
+  countDays(from, to) <= 62 ? "day" : "month";
+
+/**
+ * Computes one result. Reads the limits again inside the snapshot, so
+ * limits, period and rows agree even when a day is finalized meanwhile.
+ */
+function compute(request: HistoryRequest, clinicCode: string | null): Promise<OpdHistoryResult> {
+  return withPgTransaction(
+    async (tx): Promise<OpdHistoryResult> => {
+      const { limits } = await readMeta(tx);
+      if (!limits) return emptyResult();
+      const resolved = resolvePeriod(request, limits);
+      if (!resolved.ok) return invalidResult(resolved.message, limits);
+
+      const { period, previous } = resolved;
+      const granularity = granularityOf(period);
+      const current = await loadPeriod(tx, period, granularity);
+      const before = previous && (await loadPeriod(tx, previous, granularityOf(previous)));
+      return {
+        status: "ok",
+        data: {
+          period,
+          ...limits,
+          daysInPeriod: countDays(period.from, period.to),
+          previous: previous && before && {
+            ...previous,
+            daysWithData: before.all.total.days.size,
+            daysWithoutSegments: before.daysWithoutSegments,
+          },
+          granularity,
+          ...publishHistory(current, before, clinicCode),
+        },
+      };
+    },
+    { snapshot: true },
+  );
+}
+
+const emptyResult = (): OpdHistoryResult => ({
+  status: "empty",
+  message: "ยังไม่มีข้อมูลย้อนหลังที่ปิดยอดแล้ว",
+});
+
+const invalidResult = (message: string, limits: HistoryLimits | null): OpdHistoryResult => ({
+  status: "invalid",
+  message,
+  minDate: limits?.minDate ?? null,
+  maxDate: limits?.maxDate ?? null,
+});
+
+// ---------------------------------------------------------------------------
+// Caching and load limits
+// ---------------------------------------------------------------------------
+
+/** Limits and data version, memoised for 10 s (new data or a newly hidden clinic shows after that). */
+function getMeta(): Promise<Meta> {
+  const now = Date.now();
+  if (store.meta && now - store.meta.at < META_TTL_MS) return store.meta.value;
+  const value = readMeta({ query: pgQuery });
+  store.meta = { at: now, value };
+  value.catch(() => {
+    if (store.meta?.value === value) store.meta = undefined;
+  });
+  return value;
+}
+
+/** Runs at most MAX_COMPUTING tasks at once, the others wait in order. */
+async function withComputeSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (store.running < MAX_COMPUTING) store.running++;
+  else await new Promise<void>((resolve) => store.waiting.push(resolve)); // takes over a finished task's slot
+  try {
+    return await task();
+  } finally {
+    const next = store.waiting.shift();
+    if (next) next();
+    else store.running--;
+  }
+}
+
+function saveResult(key: string, value: OpdHistoryResult): void {
+  store.results.delete(key);
+  store.results.set(key, { at: Date.now(), value });
+  for (const oldest of store.results.keys()) {
+    if (store.results.size <= MAX_RESULTS) break;
+    store.results.delete(oldest);
+  }
+}
+
+/** Cached result, or one shared computation (a failed one is not kept). */
+async function cached(key: string, task: () => Promise<OpdHistoryResult>): Promise<OpdHistoryResult> {
+  const hit = store.results.get(key);
+  if (hit && Date.now() - hit.at < RESULT_TTL_MS) {
+    store.results.delete(key); // move to the end: most recently used
+    store.results.set(key, hit);
+    return hit.value;
+  }
+  let pending = store.computing.get(key);
+  if (!pending) {
+    pending = withComputeSlot(task)
+      .then((value) => {
+        saveResult(key, value);
+        return value;
+      })
+      .finally(() => store.computing.delete(key));
+    store.computing.set(key, pending);
+  }
+  return pending;
+}
+
+/**
+ * History for the URL parameters of /opd/history. Bad parameters give
+ * "invalid" and no data "empty"; throws only on database or configuration
+ * errors. The result is shared between requests: do not change it.
+ */
+export async function getOpdHistory(params: HistoryParams): Promise<OpdHistoryResult> {
+  if (!isWaitDbConfigured()) throw new WaitDbConfigError("wait database is not configured");
+  const parsed = parseHistoryParams(params);
+  const { limits, version, clinicCodes } = await getMeta();
+  if (!parsed.ok) return invalidResult(parsed.message, limits);
+  if (!limits) return emptyResult();
+
+  const request = parsed.request ?? defaultRequest(limits);
+  // Checked here too, so requests without data never take a cache entry.
+  const resolved = resolvePeriod(request, limits);
+  if (!resolved.ok) return invalidResult(resolved.message, limits);
+
+  const clinic = singleParam(params.clinic);
+  const clinicCode = clinic && clinicCodes.includes(clinic) ? clinic : null;
+  const key = [version, request.mode, request.from, request.to, clinicCode ?? ""].join(" ");
+  return cached(key, () => compute(request, clinicCode));
+}
