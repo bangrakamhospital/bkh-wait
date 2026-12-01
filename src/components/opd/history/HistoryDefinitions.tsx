@@ -1,5 +1,6 @@
 import { HISTORY_MIN_N } from "@/lib/opd/history-types";
 import { Card } from "../../ui";
+import { OFFSITE_HISTORY_NOTE } from "./historyFormat";
 
 /** Definitions and caveats of the figures. */
 export function HistoryDefinitions() {
@@ -11,6 +12,7 @@ export function HistoryDefinitions() {
           <li>ซักประวัติ → พบแพทย์ = เวลาตั้งแต่ซักประวัติเสร็จจนแพทย์เปิดตรวจที่ห้องตรวจ (นาที)</li>
           <li>พบแพทย์ → รับยา = เวลาตั้งแต่แพทย์เปิดตรวจจนรับยา คิดเฉพาะผู้ป่วยที่ได้รับรายการยา</li>
           <li>นับเฉพาะผู้ป่วยที่แพทย์เปิดตรวจที่ห้องตรวจ ไม่รวม ER และแสดงเฉพาะวันที่ปิดยอดแล้ว (ไม่รวมวันนี้)</li>
+          <li>{OFFSITE_HISTORY_NOTE}</li>
           <li>ค่าที่ติดลบหรือเกิน 480 นาที ไม่นำมาคำนวณ เพราะมักเกิดจากการบันทึกเวลาผิดปกติ</li>
           <li>
             ค่าเฉลี่ย มัธยฐาน และ P90 คำนวณจากผู้ป่วยทุกรายที่วัดเวลาได้ในช่วงที่เลือก ไม่ใช่การนำค่าเฉลี่ยรายวันมาเฉลี่ยซ้ำ

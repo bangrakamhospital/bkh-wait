@@ -182,6 +182,10 @@ export function stepsShare(s: HistorySteps): StepsShare {
   return { suppressed: false, n: s.n, base: s.base, percent, percentText, low: percent !== null && percent < LOW_SHARE_PERCENT };
 }
 
+/** visit counts of days closed before the off-site rule may still include a few such visits. */
+export const OFFSITE_HISTORY_NOTE =
+  "visit ที่บันทึกใน HOSxP ว่ารับบริการนอกโรงพยาบาล ไม่นำมาคิดเวลารอคอยและจำนวนผู้พบแพทย์ (วันที่ปิดยอดก่อนมีการปรับนี้ จำนวนผู้ป่วยและเวลารอในรายงานเดิมอาจรวมรายการเหล่านี้อยู่บ้าง)";
+
 export const LOW_SHARE_LABEL = "ข้อมูลน้อย";
 export const LOW_SHARE_NOTE = `${LOW_SHARE_LABEL} = ใช้คิดเวลาเฉลี่ยได้ไม่ถึง ${LOW_SHARE_PERCENT}% ของผู้ป่วยที่พบแพทย์ จึงไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (${LOW_SHARE_PERCENT}% เป็นเกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)`;
 export const COUNT_COLUMN_LABEL = "ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย";

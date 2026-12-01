@@ -15,6 +15,7 @@ import { buttonGhostClass } from "../../ui";
 import {
   COUNT_COLUMN_LABEL,
   LOW_SHARE_PERCENT,
+  OFFSITE_HISTORY_NOTE,
   SUPPRESSED_TEXT,
   WEEKDAY_NAMES,
   describeChange,
@@ -197,7 +198,7 @@ function addStepsSheet(wb: Workbook, data: OpdHistory): void {
   add(stepsRow("ภาพรวมทุกแผนก", data.totals.serviceSteps), true);
   data.clinics.forEach((c) => add(stepsRow(c.clinicName, c.serviceSteps), false));
   ws.addRow([]);
-  [STEPS_GROUP_NOTE, OTHER_SHEETS_NOTE].forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
+  [STEPS_GROUP_NOTE, OFFSITE_HISTORY_NOTE, OTHER_SHEETS_NOTE].forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
   ws.views = [{ state: "frozen", ySplit: head.number, xSplit: 1 }];
   columns.forEach((_, i) => {
     ws.getColumn(i + 1).width = i === 0 ? 26 : 18;

@@ -75,7 +75,7 @@ function weightedAverage(list: OriginAverage[]): OriginAverage {
   return { avgMinutes: used.reduce((s, a) => s + (a.avgMinutes ?? 0) * a.n, 0) / n, n };
 }
 
-export type LiveTotals = Pick<LiveOrigin, "waitingScreen" | "waitingDoctor" | "seen" | "regToScreen" | "screenToDoctor" | "leftWithoutDoctor">;
+export type LiveTotals = Pick<LiveOrigin, "waitingScreen" | "waitingDoctor" | "seen" | "regToScreen" | "screenToDoctor" | "leftWithoutDoctor" | "offsite">;
 
 /** One origin across several rooms: counts and over-limit summed, longest = maximum, averages weighted by n. */
 export function combineLive(rows: LiveOrigin[]): LiveTotals {
@@ -86,5 +86,6 @@ export function combineLive(rows: LiveOrigin[]): LiveTotals {
     regToScreen: weightedAverage(rows.map((r) => r.regToScreen)),
     screenToDoctor: weightedAverage(rows.map((r) => r.screenToDoctor)),
     leftWithoutDoctor: rows.reduce((s, r) => s + r.leftWithoutDoctor, 0),
+    offsite: rows.reduce((s, r) => s + (r.offsite ?? 0), 0),
   };
 }

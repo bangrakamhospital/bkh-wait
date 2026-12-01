@@ -124,6 +124,7 @@ function OriginCard({ row: { label, totals: t, approx } }: { row: LiveRow }) {
           <Average a={t.screenToDoctor} approx={approx} unit />
         </CardLine>
         <CardLine label="ออกจากคิวโดยไม่มีบันทึกพบแพทย์">{fmtNum(t.leftWithoutDoctor)} คน</CardLine>
+        <CardLine label="นอกสถานที่">{fmtNum(t.offsite ?? 0)} คน</CardLine>
       </dl>
     </li>
   );
@@ -153,7 +154,7 @@ function WaitCells({ w }: { w: OriginWaiting }) {
 function WideTable({ caption, groups }: { caption: string; groups: Groups }) {
   return (
     <div className="hidden max-w-full overflow-x-auto rounded-md border border-brand-100 lg:block">
-      <table className="w-full min-w-[68rem] border-collapse text-sm">
+      <table className="w-full min-w-[72rem] border-collapse text-sm">
         <caption className="sr-only">{caption}</caption>
         <thead className="bg-brand-50 text-slate-800">
           <tr className="border-b border-brand-100">
@@ -185,6 +186,10 @@ function WideTable({ caption, groups }: { caption: string; groups: Groups }) {
               <span className="inline-block">ไม่มีบันทึกพบแพทย์</span>
               <Unit>(คน)</Unit>
             </th>
+            <th scope="col" rowSpan={2} className={`${th} text-right`}>
+              <span className="whitespace-nowrap">นอกสถานที่</span>
+              <Unit>(คน)</Unit>
+            </th>
           </tr>
           <tr className="border-b-2 border-brand-200">
             {[0, 1].map((g) => (
@@ -195,7 +200,7 @@ function WideTable({ caption, groups }: { caption: string; groups: Groups }) {
         {groups.map((g) => (
           <tbody key={g.clinicCode} className="divide-y divide-brand-100">
             <tr>
-              <th scope="rowgroup" colSpan={11} className="bg-brand-50 px-2 py-2 text-left font-semibold">
+              <th scope="rowgroup" colSpan={12} className="bg-brand-50 px-2 py-2 text-left font-semibold">
                 {groupTitle(g)}
               </th>
             </tr>
@@ -214,6 +219,7 @@ function WideTable({ caption, groups }: { caption: string; groups: Groups }) {
                   <Average a={r.totals.screenToDoctor} approx={r.approx} />
                 </td>
                 <td className={num}>{fmtNum(r.totals.leftWithoutDoctor)}</td>
+                <td className={num}>{fmtNum(r.totals.offsite ?? 0)}</td>
               </tr>
             ))}
           </tbody>
@@ -234,7 +240,7 @@ function ThreeHeads() {
         เกิน {LONG_WAIT_HOURS} ชม.<Unit>(คน)</Unit>
       </th>
       <th scope="col" className={h}>
-        นานสุด<Unit>(นาที)</Unit>
+        <span className="whitespace-nowrap">นานสุด</span><Unit>(นาที)</Unit>
       </th>
     </>
   );

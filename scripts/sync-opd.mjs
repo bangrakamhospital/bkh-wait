@@ -37,7 +37,9 @@
 //   prints what would be written, plus an independent COUNT(*) of ovst to
 //   cross-check the flow total and the waiter COUNTS per clinic against the
 //   board (never an HN), and whether the origins add up to their clinics
-//   (OK / MISMATCH and hospital totals only). --date=YYYY-MM-DD: report that day as a
+//   (OK / MISMATCH and hospital totals only). offsiteVisits = all visits
+//   read that are marked as off-site; the flow bucket 'offsite' leaves out
+//   those that are ER or admitted. --date=YYYY-MM-DD: report that day as a
 //   closed day instead of today (verification; its flow = where that day's
 //   visits are now, by HOSxP's current cur_dep).
 // --backfill=N (1-92): also write finalized rows for the N days before
@@ -60,7 +62,10 @@
 //   - A day that may be a bad HOSxP read is skipped (its steps and origins
 //     do not change) and logged: COUNT_MISMATCH (the visits read differ from
 //     COUNT(*) FROM ovst), NO_VISITS, or NONE_SEEN (nobody seen, but the
-//     stored day has visits seen).
+//     stored day has visits seen). When the only doctor exams read are of
+//     off-site visits, "nobody seen" is accepted if there are at least as
+//     many of them as the stored seen (older code counted them): the read
+//     then explains the stored figure. Fewer still mean NONE_SEEN.
 // --resegment / --resteps are extra steps of a normal run (today is synced
 // too). They can be repeated and combined; --dry-run ignores them.
 
@@ -81,6 +86,7 @@ import {
   fetchWaiterDetails,
   FLOW_BUCKETS,
   hisMs,
+  isCounted,
   listWaiters,
   stepStats,
   waitStats,
@@ -133,7 +139,8 @@ function segReport(waits, excluded, base) {
 function restepsProblem(visits, ovstCount, storedSeen) {
   if (visits.length !== ovstCount) return "COUNT_MISMATCH";
   if (visits.length === 0) return "NO_VISITS";
-  if (storedSeen > 0 && !visits.some((v) => v.docDep && !v.er)) return "NONE_SEEN";
+  const exams = visits.filter((v) => v.docDep && !v.er); // off-site too
+  if (!exams.some(isCounted) && exams.length < storedSeen) return "NONE_SEEN";
   return null;
 }
 
@@ -289,6 +296,7 @@ function originReport(s) {
     totals: {
       ...Object.fromEntries(Object.entries(ORIGIN_COUNTS).map(([k, [ofOrigin]]) => [k, sum(all, ofOrigin)])),
       leftWithoutDoctor: sum(all, (o) => o.leftWithoutDoctor),
+      offsite: sum(all, (o) => o.offsite),
     },
   };
 }
@@ -304,6 +312,7 @@ function dryRunReport(h, s) {
     date: h.today,
     mode: s.nowMs === null ? "closed day" : "live",
     visitsRead: h.visits.length,
+    offsiteVisits: h.visits.filter((v) => v.offsite).length,
     clinics: s.today
       .filter((r) => r.visits > 0 || r.e.waitingNow > 0)
       .sort((a, b) => b.visits - a.visits)
@@ -427,7 +436,10 @@ async function readPgState(client) {
 
 /**
  * --resegment: write ONLY the wait-segment columns of a finalized day
- * (opd_daily rows that exist; opd_hourly screen sums of existing hours).
+ * (opd_daily rows that exist; opd_hourly screen sums of their existing
+ * hours, 0 for hours without a wait now, so that they still add up to the
+ * day). Clinics without any visit in the recount are left as they are: it
+ * has no guard against a bad read.
  * Visits / seen / registration waits of the finalized day stay untouched.
  */
 async function writeSegments(client, day, rows) {
@@ -451,9 +463,8 @@ async function writeSegments(client, day, rows) {
     ],
   );
   const hc = [], hh = [], hss = [], hsn = [];
-  for (const r of rows) {
+  for (const r of d) {
     r.hourly.forEach((x, hour) => {
-      if (!x.screenN) return;
       hc.push(r.clinic); hh.push(hour); hss.push(x.screenSum); hsn.push(x.screenN);
     });
   }
@@ -574,12 +585,13 @@ async function writePg(client, h, s, startedAt) {
                                    screen_waiting, screen_over180, screen_longest,
                                    doctor_waiting, doctor_over180, doctor_longest,
                                    seen, reg_screen_sum, reg_screen_n, screen_doctor_sum, screen_doctor_n,
-                                   left_without_doctor)
+                                   left_without_doctor, offsite)
      SELECT x.c, x.o, x.name, $1::bigint, $2::date, x.v, x.sw, x.so, x.sl, x.dw, x.dov, x.dl,
-            x.s, x.rs, x.rn, x.ds, x.dn, x.lwd
+            x.s, x.rs, x.rn, x.ds, x.dn, x.lwd, x.os
        FROM unnest($3::text[], $4::text[], $5::text[], $6::int[], $7::int[], $8::int[], $9::int[], $10::int[],
-                   $11::int[], $12::int[], $13::int[], $14::int[], $15::int[], $16::int[], $17::int[], $18::int[])
-            AS x(c, o, name, v, sw, so, sl, dw, dov, dl, s, rs, rn, ds, dn, lwd)`,
+                   $11::int[], $12::int[], $13::int[], $14::int[], $15::int[], $16::int[], $17::int[], $18::int[],
+                   $19::int[])
+            AS x(c, o, name, v, sw, so, sl, dw, dov, dl, s, rs, rn, ds, dn, lwd, os)`,
     [
       run.id,
       h.today,
@@ -599,6 +611,7 @@ async function writePg(client, h, s, startedAt) {
       o.map((x) => x.screenToDoctor.sum),
       o.map((x) => x.screenToDoctor.n),
       o.map((x) => x.leftWithoutDoctor),
+      o.map((x) => x.offsite),
     ],
   );
 

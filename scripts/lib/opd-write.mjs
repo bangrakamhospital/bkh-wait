@@ -4,14 +4,14 @@
 // opd_daily_origin, and must run inside a transaction that holds the
 // advisory lock LOCK_KEY.
 
-import { emptySteps, waitStats } from "./hosxp-opd.mjs";
+import { emptySteps, isCounted, waitStats } from "./hosxp-opd.mjs";
 
 export const LOCK_KEY = 72_517_086; // beds sync uses ...085, migrate ...084
 
-/** Clinic set = clinics of the last 28 days + any clinic with a doctor exam in `visits`. */
+/** Clinic set = clinics of the last 28 days + any clinic with a doctor exam (of a counted visit) in `visits`. */
 export function clinicSetOf(clinics28, ...visitLists) {
   const set = new Set(clinics28.keys());
-  for (const list of visitLists) for (const v of list) if (v.docDep && !v.er) set.add(v.docDep);
+  for (const list of visitLists) for (const v of list) if (v.docDep && isCounted(v)) set.add(v.docDep);
   return set;
 }
 

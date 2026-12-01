@@ -71,7 +71,7 @@ export type OpdHourPoint = {
   avgScreenWaitMinutes: number | null;
 };
 
-/** Visit-flow bucket keys (db/008 CHECK list, scripts/lib/hosxp-opd.mjs FLOW_BUCKETS). */
+/** Visit-flow bucket keys (db/013 CHECK list, scripts/lib/hosxp-opd.mjs FLOW_BUCKETS). */
 export type OpdFlowKey =
   | "screening"
   | "doctor"
@@ -82,6 +82,8 @@ export type OpdFlowKey =
   | "done"
   | "er"
   | "admit"
+  /** Marked in HOSxP as served outside the hospital (ovst.at_hospital = N): in no wait figure. */
+  | "offsite"
   | "other";
 
 export type OpdFlowBucket = { key: OpdFlowKey; label: string; count: number };
