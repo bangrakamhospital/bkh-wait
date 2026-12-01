@@ -13,7 +13,8 @@ patients wait from registration to the doctor (การรอคอยการ
 - **HOSxP** (MySQL, read-only) is read ONLY by the sync workers
   `scripts/sync-hosxp.mjs` (beds, cron every 15 min) and `scripts/sync-opd.mjs`
   (OPD waits, cron every 5 min 06:00-20:55), which have their own env file
-  `.env.sync`. The web app has no HOSxP credentials.
+  `.env.sync`, and by the one-time, hand-run `scripts/backfill-opd.mjs` (OPD
+  history, same env file). The web app has no HOSxP credentials.
 - API contract: [`docs/api.md`](docs/api.md); shared types: `src/lib/beds/types.ts`,
   `src/lib/opd/types.ts`, `src/lib/opd/waiter-types.ts` (restricted)
 
@@ -259,6 +260,61 @@ OPD runs log `opd sync ok: run N, <date>, 14 clinic(s), waiting W, seen S ...`
 (own advisory lock, `sync_run.job = 'opd'`). The first run of a day finalizes
 the earlier open days of `opd_daily`; `--backfill=N` fills up to 92 past days
 that have no rows yet.
+
+### OPD history backfill (one time, `scripts/backfill-opd.mjs`)
+
+Fills past days (from 2025-10-01) that have no `opd_daily` row yet. It
+**writes only `opd_daily` and `opd_hourly`** (no `sync_run`, so the "last
+sync" of the board does not change; no migration needed). Days with any
+`opd_daily` row are never touched. Each day is one short transaction that
+only tries the sync-opd lock. The cron can stay on, but do not run
+`sync-opd.mjs --backfill` at the same time: it lists the missing days
+before it takes the lock.
+
+1. Back up the two tables first (local `postgres` login, no password in the
+   command):
+
+```bash
+cd /var/www/wait && umask 077
+sudo -u postgres pg_dump -d bkh_wait -Fc -t wait.opd_daily -t wait.opd_hourly > ~/opd-history-before.dump
+```
+
+2. Dry run (HOSxP only, aggregates only, never opens PostgreSQL), then the
+   real run. At most 366 days per run, so a longer period takes two. Every
+   run, dry runs included, is refused Mon-Fri 07:00-17:00
+   (`--allow-office-hours` overrides this); a longer run stops by itself
+   before the first day after 07:00. Start in the evening, in `tmux` or
+   `screen`:
+
+```bash
+set -o pipefail   # otherwise `| tee` hides a failed run
+node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-10-01 --to=2025-10-07 --dry-run
+node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-10-01 --to=2026-03-31 2>&1 | tee -a logs/backfill-opd.log
+# second part: --to = yesterday at the latest
+node --env-file=.env.sync scripts/backfill-opd.mjs --from=2026-04-01 --to=YYYY-MM-DD 2>&1 | tee -a logs/backfill-opd.log
+```
+
+3. After a stop or an error (`backfill FAILED at <day>: <code>`), run the
+   **same command** again: finished days are skipped. `LOCK_BUSY` = the
+   sync-opd lock stayed busy for about 1 min. `CHECK` days were **not
+   written**: `NO_VISITS`, `NO_CLINIC` or `NONE_SEEN` on a weekday (a
+   holiday or a bad read), or `COUNT_MISMATCH` (the visits read differ from
+   `COUNT(*)` of `ovst`). Compare them with the holiday calendar; a rerun
+   tries them again. Weekend days without visits or clinics are `empty`
+   (no row).
+4. Check the result against the `month` lines of the log. They cover only
+   the days written by that run, so days that already existed are extra here:
+
+```bash
+sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL) AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
+```
+
+Clinics and routes come from the 28 days ending with each 7-day chunk
+(chunks count from 2025-10-01, so splitting a run does not change them),
+plus any clinic with a doctor exam that day, so clinics closed since then
+are kept. Not reconstructed: the live queue (`opd_state`, `opd_waiter`),
+`opd_flow`, and old department names (today's names are used). Values are
+what HOSxP holds now, including later edits.
 
 ## Migrations
 

@@ -1,6 +1,7 @@
 import type { OpdBoard } from "@/lib/opd/types";
 import { AutoRefresh } from "@/components/AutoRefresh";
 import { getOpdBoard } from "@/lib/opd/board";
+import { OpdTabs } from "@/components/opd/OpdTabs";
 import { OpdView } from "@/components/opd/OpdView";
 import { ErrorState } from "@/components/ui";
 
@@ -22,6 +23,7 @@ export default async function OpdPage() {
 
   return (
     <>
+      <OpdTabs active="today" />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-base font-semibold">
           การรอคอยการพบแพทย์แต่ละแผนก (ผู้ป่วยนอก)
