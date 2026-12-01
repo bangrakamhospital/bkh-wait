@@ -13,6 +13,8 @@ import {
 } from "@/lib/opd/history-types";
 import { buttonGhostClass } from "../../ui";
 import {
+  COUNT_COLUMN_LABEL,
+  LOW_SHARE_PERCENT,
   SUPPRESSED_TEXT,
   WEEKDAY_NAMES,
   describeChange,
@@ -20,6 +22,7 @@ import {
   fmtThaiDate,
   fmtThaiMonth,
   sortClinics,
+  stepsShare,
 } from "./historyFormat";
 
 type Cell = string | number | null;
@@ -140,15 +143,23 @@ const sanitize = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "");
 const OTHER_SHEETS_NOTE =
   "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
 const STEPS_GROUP_NOTE =
-  "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม";
+  "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม; จำนวนผู้ป่วยนับเป็นครั้งที่มารับบริการ (มาหลายครั้งนับหลายครั้ง); สัดส่วน = ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย / ผู้ป่วยที่พบแพทย์ ปัดเป็นเปอร์เซ็นต์เต็ม ถ้าต่ำกว่า " + LOW_SHARE_PERCENT + "% ถือว่าข้อมูลน้อย ไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (เกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)";
 const NO_DATA = "ไม่มีข้อมูล";
 
-/** One row of the six-line summary: label, five steps, total, n, base (numbers stay numbers). */
+/** Rounded whole percentage shown on the page: 0 for n = 0 and < 1%, blank when base = 0, "ปกปิด" when suppressed. */
+function shareCell(s: HistorySteps): Cell {
+  const sh = stepsShare(s);
+  return sh.suppressed ? SUPPRESSED_TEXT : sh.percent;
+}
+
+/** One row of the six-line summary: label, five steps, total, n, base, share (numbers stay numbers). */
 function stepsRow(name: string, s: HistorySteps): Cell[] {
-  if (s.suppressed) return [name, ...SERVICE_STEPS.map(() => SUPPRESSED_TEXT), SUPPRESSED_TEXT, SUPPRESSED_TEXT, s.base];
-  if (s.steps === null || s.totalMinutes === null) return [name, ...SERVICE_STEPS.map(() => NO_DATA), NO_DATA, s.n ?? 0, s.base];
+  if (s.suppressed) return [name, ...SERVICE_STEPS.map(() => SUPPRESSED_TEXT), SUPPRESSED_TEXT, SUPPRESSED_TEXT, s.base, shareCell(s)];
+  if (s.steps === null || s.totalMinutes === null) {
+    return [name, ...SERVICE_STEPS.map(() => NO_DATA), NO_DATA, s.n ?? 0, s.base, shareCell(s)];
+  }
   const steps = s.steps;
-  return [name, ...SERVICE_STEPS.map((x) => steps[x.key]), s.totalMinutes, s.n, s.base];
+  return [name, ...SERVICE_STEPS.map((x) => steps[x.key]), s.totalMinutes, s.n, s.base, shareCell(s)];
 }
 
 /** First sheet: the hospital's six-line summary, overall and per clinic. */
@@ -164,8 +175,9 @@ function addStepsSheet(wb: Workbook, data: OpdHistory): void {
     "แผนก",
     ...SERVICE_STEPS.map((s, i) => `${i + 1}. ${s.label} (นาที)`),
     `${SERVICE_TOTAL_LABEL} (นาที)`,
-    "จำนวนผู้ป่วยที่ใช้คำนวณ (ราย)",
+    `${COUNT_COLUMN_LABEL} (ราย)`,
     "ผู้ป่วยที่พบแพทย์ (ราย)",
+    "สัดส่วนที่ใช้คำนวณ (%)",
   ];
   const head = ws.addRow(columns);
   head.eachCell((c) => {
