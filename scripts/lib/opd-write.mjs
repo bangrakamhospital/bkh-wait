@@ -3,7 +3,7 @@
 // (one-time history). writeDay touches ONLY opd_hourly and opd_daily and
 // must run inside a transaction that holds the advisory lock LOCK_KEY.
 
-import { waitStats } from "./hosxp-opd.mjs";
+import { emptySteps, waitStats } from "./hosxp-opd.mjs";
 
 export const LOCK_KEY = 72_517_086; // beds sync uses ...085, migrate ...084
 
@@ -31,6 +31,12 @@ export function dayRows(agg, names) {
   });
 }
 
+/**
+ * Replaces the rows of an open day; `finalize` closes it. The service
+ * steps (db/011) are written only then (before: 0 and steps_at NULL).
+ * Otherwise code from before db/011 (a rollback) could finalize the day
+ * with steps_at set and the steps of only a part of the day.
+ */
 export async function writeDay(client, day, rows, finalize) {
   await client.query("DELETE FROM opd_hourly WHERE visit_date = $1", [day]);
   const hc = [], hh = [], ha = [], hs = [], hws = [], hwn = [], hss = [], hsn = [];
@@ -49,18 +55,23 @@ export async function writeDay(client, day, rows, finalize) {
     [day, hc, hh, ha, hs, hws, hwn, hss, hsn],
   );
   const d = rows.filter((r) => r.visits > 0);
+  const steps = d.map((r) => (finalize ? r.e.steps : emptySteps()));
   await client.query(
     `INSERT INTO opd_daily (visit_date, clinic_code, clinic_name, visits, seen, avg_wait, median_wait, p90_wait,
                             within60_pct, wait_minutes, finalized_at, updated_at,
-                            screen_wait_minutes, screen_excluded, rx_wait_minutes, rx_excluded, seen_with_rx, segments_at)
+                            screen_wait_minutes, screen_excluded, rx_wait_minutes, rx_excluded, seen_with_rx, segments_at,
+                            steps_n, step_wait_screen_sec, step_screen_sec, step_wait_doctor_sec, step_doctor_sec,
+                            step_wait_rx_sec, steps_at)
      SELECT $1::date, x.c, x.name, x.v, x.s, x.avg, x.med, x.p90, x.w60,
             CASE WHEN x.waits = '' THEN '{}'::int[] ELSE string_to_array(x.waits, ',')::int[] END,
             CASE WHEN $2::boolean THEN now() END, now(),
             CASE WHEN x.sw = '' THEN '{}'::int[] ELSE string_to_array(x.sw, ',')::int[] END, x.sx,
-            CASE WHEN x.rw = '' THEN '{}'::int[] ELSE string_to_array(x.rw, ',')::int[] END, x.rx, x.swr, now()
+            CASE WHEN x.rw = '' THEN '{}'::int[] ELSE string_to_array(x.rw, ',')::int[] END, x.rx, x.swr, now(),
+            x.sn, x.s1, x.s2, x.s3, x.s4, x.s5, CASE WHEN $2::boolean THEN now() END
        FROM unnest($3::text[], $4::text[], $5::int[], $6::int[], $7::numeric[], $8::numeric[], $9::numeric[],
-                   $10::numeric[], $11::text[], $12::text[], $13::int[], $14::text[], $15::int[], $16::int[])
-            AS x(c, name, v, s, avg, med, p90, w60, waits, sw, sx, rw, rx, swr)
+                   $10::numeric[], $11::text[], $12::text[], $13::int[], $14::text[], $15::int[], $16::int[],
+                   $17::int[], $18::bigint[], $19::bigint[], $20::bigint[], $21::bigint[], $22::bigint[])
+            AS x(c, name, v, s, avg, med, p90, w60, waits, sw, sx, rw, rx, swr, sn, s1, s2, s3, s4, s5)
      ON CONFLICT (visit_date, clinic_code) DO UPDATE
        SET clinic_name = EXCLUDED.clinic_name, visits = EXCLUDED.visits, seen = EXCLUDED.seen,
            avg_wait = EXCLUDED.avg_wait, median_wait = EXCLUDED.median_wait, p90_wait = EXCLUDED.p90_wait,
@@ -68,6 +79,10 @@ export async function writeDay(client, day, rows, finalize) {
            screen_wait_minutes = EXCLUDED.screen_wait_minutes, screen_excluded = EXCLUDED.screen_excluded,
            rx_wait_minutes = EXCLUDED.rx_wait_minutes, rx_excluded = EXCLUDED.rx_excluded,
            seen_with_rx = EXCLUDED.seen_with_rx, segments_at = EXCLUDED.segments_at,
+           steps_n = EXCLUDED.steps_n, step_wait_screen_sec = EXCLUDED.step_wait_screen_sec,
+           step_screen_sec = EXCLUDED.step_screen_sec, step_wait_doctor_sec = EXCLUDED.step_wait_doctor_sec,
+           step_doctor_sec = EXCLUDED.step_doctor_sec, step_wait_rx_sec = EXCLUDED.step_wait_rx_sec,
+           steps_at = EXCLUDED.steps_at,
            finalized_at = EXCLUDED.finalized_at, updated_at = now()
        WHERE opd_daily.finalized_at IS NULL`,
     [
@@ -87,6 +102,12 @@ export async function writeDay(client, day, rows, finalize) {
       d.map((r) => r.e.rxWaits.join(",")),
       d.map((r) => r.e.rxExcluded),
       d.map((r) => r.e.seenWithRx),
+      steps.map((s) => s.n),
+      steps.map((s) => s.waitScreen),
+      steps.map((s) => s.screen),
+      steps.map((s) => s.waitDoctor),
+      steps.map((s) => s.doctor),
+      steps.map((s) => s.waitRx),
     ],
   );
   if (finalize) {
@@ -95,6 +116,8 @@ export async function writeDay(client, day, rows, finalize) {
       `UPDATE opd_daily SET visits = 0, seen = 0, avg_wait = NULL, median_wait = NULL, p90_wait = NULL,
               within60_pct = NULL, wait_minutes = '{}', screen_wait_minutes = '{}', screen_excluded = 0,
               rx_wait_minutes = '{}', rx_excluded = 0, seen_with_rx = 0, segments_at = now(),
+              steps_n = 0, step_wait_screen_sec = 0, step_screen_sec = 0, step_wait_doctor_sec = 0,
+              step_doctor_sec = 0, step_wait_rx_sec = 0, steps_at = now(),
               finalized_at = now(), updated_at = now()
         WHERE visit_date = $1 AND finalized_at IS NULL`,
       [day],

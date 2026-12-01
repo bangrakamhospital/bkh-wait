@@ -22,7 +22,10 @@
 // - Refuses Mon-Fri 07:00-17:00 Asia/Bangkok, and re-checks before each day.
 // - An error stops the run (exit 1, short code only). Finished days stay;
 //   run the same command again to continue.
-// - Logs aggregates only: no HN, VN or clinic-level wait statistics.
+// - Logs aggregates only: no HN, VN or clinic-level wait statistics. The
+//   line of each day, each month and the whole run includes the service
+//   steps (db/011) of all clinics together: n, base (seen), and the average
+//   minutes of each step and of the total (pooled over the visits).
 //
 // Clinics and routes of the time: chunks of 7 days counted from 2025-10-01
 // (not from --from, so split or resumed runs give the same result; the
@@ -42,7 +45,18 @@ import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { errCode, fetchClock, openHis, SyncError } from "./lib/hosxp.mjs";
-import { addDays, aggregateDay, fetchDepartmentNames, fetchRoutes, fetchVisitCount, fetchVisits } from "./lib/hosxp-opd.mjs";
+import {
+  addDays,
+  addSteps,
+  aggregateDay,
+  emptySteps,
+  fetchDepartmentNames,
+  fetchRoutes,
+  fetchVisitCount,
+  fetchVisits,
+  STEP_KEYS,
+  stepStats,
+} from "./lib/hosxp-opd.mjs";
 import { clinicSetOf, dayRows, LOCK_KEY, writeDay } from "./lib/opd-write.mjs";
 import { openPg, pgCode } from "./lib/pg-sync.mjs";
 
@@ -115,7 +129,7 @@ export function judgeDay(day, visitsRead, ovstCount, rows) {
 // --- aggregates for the log -------------------------------------------------
 
 const emptySeg = () => ({ n: 0, sum: 0, excluded: 0, base: 0 });
-const emptyTotals = () => ({ ovst: 0, visits: 0, seen: 0, reg: emptySeg(), screen: emptySeg(), rx: emptySeg() });
+const emptyTotals = () => ({ ovst: 0, visits: 0, seen: 0, reg: emptySeg(), screen: emptySeg(), rx: emptySeg(), steps: emptySteps() });
 
 /** Hospital-wide totals of one day. */
 export function dayTotals(ovst, rows) {
@@ -133,6 +147,7 @@ export function dayTotals(ovst, rows) {
     add(t.reg, r.waits, r.seen - r.waits.length, r.seen);
     add(t.screen, r.e.screenWaits, r.e.screenExcluded, r.seen);
     add(t.rx, r.e.rxWaits, r.e.rxExcluded, r.e.seenWithRx);
+    addSteps(t.steps, r.e.steps);
   }
   return t;
 }
@@ -140,13 +155,21 @@ export function dayTotals(ovst, rows) {
 function addTotals(a, b) {
   for (const k of ["ovst", "visits", "seen"]) a[k] += b[k];
   for (const s of ["reg", "screen", "rx"]) for (const k of Object.keys(b[s])) a[s][k] += b[s][k];
+  addSteps(a.steps, b.steps);
 }
 
 const segText = (name, s) => `${name} n=${s.n} excluded=${s.excluded} base=${s.base} avg=${s.n ? (s.sum / s.n).toFixed(1) : "-"}`;
 
+/** e.g. "steps n=137 base=295 waitScreen=105.2 ... waitRx=109.1 total=296.7" */
+function stepsText(t) {
+  const s = stepStats(t.steps, t.seen);
+  const averages = [...STEP_KEYS, "total"].map((k) => `${k}=${s[k]?.toFixed(1) ?? "-"}`);
+  return `steps n=${s.n} base=${s.base} ${averages.join(" ")}`;
+}
+
 const totalsText = (t) =>
   `ovst=${t.ovst} visits=${t.visits} seen=${t.seen}; ${segText("reg-doctor", t.reg)}; ` +
-  `${segText("screen-doctor", t.screen)}; ${segText("doctor-rx", t.rx)}`;
+  `${segText("screen-doctor", t.screen)}; ${segText("doctor-rx", t.rx)}; ${stepsText(t)}`;
 
 // --- PostgreSQL -------------------------------------------------------------
 
@@ -226,7 +249,13 @@ export async function run(argv, overrides = {}) {
   let opts = null;
 
   const summary = () => {
-    for (const [m, t] of months) deps.log(`month ${m}: days=${t.days} ${totalsText(t)}`);
+    const all = { days: 0, ...emptyTotals() };
+    for (const [m, t] of months) {
+      deps.log(`month ${m}: days=${t.days} ${totalsText(t)}`);
+      all.days += t.days;
+      addTotals(all, t);
+    }
+    deps.log(`run: days=${all.days} ${totalsText(all)}`);
     for (const [c, v] of [...clinics].sort((a, b) => a[0].localeCompare(b[0]))) {
       deps.log(`clinic ${c} ${v.name}: seen=${v.seen}`);
     }
