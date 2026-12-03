@@ -97,10 +97,13 @@ import { openPg, pgCode, readMergeRules } from "./lib/pg-sync.mjs";
 export const MIN_DATE = "2025-10-01";
 export const MAX_DAYS = 366;
 export const DEFAULT_MAX_DAYS = 31;
-/** db/014: these clinics must be merged (from -> to) before any day is counted. */
+/** db/014 and db/016: these clinics must be merged (from -> to) before any day is counted. */
 export const REQUIRED_MERGES = [
   ["017", "001"],
   ["019", "001"],
+  ["009", "001"],
+  ["022", "001"],
+  ["035", "001"],
 ];
 export const STATEMENT_SECONDS = 10;
 /** Circuit breakers (the read succeeded but was slow: HOSxP is busy). */
@@ -275,7 +278,7 @@ async function readRules(client) {
     throw err;
   }
   const missing = REQUIRED_MERGES.filter(([from, to]) => !rules.some((r) => r.from === from && r.to === to));
-  if (missing.length > 0) throw new UsageError(`refused: ${missing.length} merge rule(s) of db/014 missing (opd_clinic_config.merge_into)`);
+  if (missing.length > 0) throw new UsageError(`refused: ${missing.length} merge rule(s) of db/014 / db/016 missing (opd_clinic_config.merge_into)`);
   return rules;
 }
 
@@ -397,7 +400,7 @@ export async function run(argv, overrides = {}) {
     const names = await fetchDepartmentNames(his);
     const { merge, ignored } = checkMergeRules(rules, names);
     if (REQUIRED_MERGES.some(([from, to]) => merge.get(from) !== to)) {
-      throw new UsageError("refused: a merge rule of db/014 is not valid (scripts/lib/hosxp-opd.mjs checkMergeRules)");
+      throw new UsageError("refused: a merge rule of db/014 / db/016 is not valid (scripts/lib/hosxp-opd.mjs checkMergeRules)");
     }
     deps.log(`merge rules: ${merge.size}${ignored ? ` (${ignored} ignored: MERGE_RULES_IGNORED)` : ""}`);
     /** Stops the run (nothing more read or written): exit 1. */
