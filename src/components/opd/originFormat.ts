@@ -4,7 +4,8 @@ import type { LiveOrigin, OriginAverage, OriginWaiting } from "@/lib/opd/origin-
 export const ALL = "__all__";
 const NO_ORIGIN = "__none__";
 
-export type ClinicRef = { clinicCode: string; clinicName: string };
+/** Shown under the room filter: staff rooms may be missing from the public pages. */
+export const ROOM_NOTE = "รายการนี้อาจมีห้องตรวจที่ไม่แสดงบนหน้าสาธารณะ จึงรวมได้ไม่เท่ากับยอดบนหน้าสาธารณะ";
 
 /** HOSxP may have no origin department ("" code and name). */
 export const originLabel = (name: string, code: string): string =>
@@ -23,13 +24,13 @@ export function originOptions(items: { originCode: string; originName: string }[
   return [{ value: ALL, label: allLabel }, ...rest];
 }
 
-/** Rooms that have rows, in the given (board) order; unknown room codes last, shown by code. */
-export function clinicOptions(items: { clinicCode: string }[], clinics: ClinicRef[], allLabel: string) {
-  const codes = new Set(items.map((i) => i.clinicCode));
-  const known = clinics.filter((c) => codes.has(c.clinicCode));
-  const knownCodes = new Set(known.map((c) => c.clinicCode));
-  const unknown = [...codes].filter((c) => !knownCodes.has(c)).map((c) => ({ clinicCode: c, clinicName: c }));
-  return [{ value: ALL, label: allLabel }, ...[...known, ...unknown].map((c) => ({ value: c.clinicCode, label: c.clinicName }))];
+/** Rooms that have rows, named and ordered as the API returned them (first appearance); the code stands in for a missing name. */
+export function clinicOptions(items: { clinicCode: string; clinicName?: string }[], allLabel: string) {
+  const rooms = new Map<string, string>();
+  for (const i of items) {
+    if (!rooms.has(i.clinicCode)) rooms.set(i.clinicCode, i.clinicName?.trim() || i.clinicCode);
+  }
+  return [{ value: ALL, label: allLabel }, ...[...rooms].map(([value, label]) => ({ value, label }))];
 }
 
 /** Keeps a filter value only while it is still one of the options. */

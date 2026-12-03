@@ -69,7 +69,9 @@ PostgreSQL bkh_wait.wait
    opd_daily                      one row per (date, clinic), finalized the next day
    opd_state_origin               RESTRICTED: opd_state split by origin department
    opd_daily_origin               RESTRICTED: the same for finalized days (seen, service steps)
-   opd_clinic_config              staff overrides of clinic name / visible / order (SQL)
+   opd_clinic_config              staff overrides of clinic name / visible / order /
+                                  merge_into (SQL)
+   his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
    ward_config, department        staff overrides (PUT /api/departments)
    ward_catalog (view)            HOSxP wards + overrides = the one definition
    │                              of name, capacity, virtual, department
@@ -120,6 +122,115 @@ ON CONFLICT (clinic_code) DO UPDATE SET display_name = EXCLUDED.display_name,
   visible = EXCLUDED.visible, sort_order = EXCLUDED.sort_order, updated_at = now();
 ```
 
+**Merge a clinic into another** (`merge_into`, db/014): the OPD worker
+and the backfill count the clinic's visits as visits of the target clinic
+(doctor exam clinic, current department, routes, waiting, hourly, wait
+segments, steps, waiter list; active doctors are added up), so the clinic
+has no room of its own anywhere (board, history, Excel, `/api/v1/*`, the
+staff figures by origin, the waiter list). As an **origin** (`main_dep`)
+it stays itself, inside the target room. `visible` is not changed by it.
+The value must be another clinic code (1–3 letters / digits, CHECK). The
+worker ignores a rule (and logs `MERGE_RULES_IGNORED`) whose target is not
+a HOSxP department, is a non-doctor point, or is itself merged. SQL only;
+no page or API changes it.
+
+```sql
+-- add (or change) a rule
+INSERT INTO wait.opd_clinic_config (clinic_code, merge_into, updated_by)
+VALUES ('0NN', '001', 'admin')
+ON CONFLICT (clinic_code) DO UPDATE SET merge_into = EXCLUDED.merge_into,
+  updated_by = EXCLUDED.updated_by, updated_at = now();
+-- remove a rule
+UPDATE wait.opd_clinic_config SET merge_into = NULL, updated_at = now() WHERE clinic_code = '0NN';
+```
+
+A rule changes only what is counted **after** it was set: the next OPD run
+(today and the days it finalizes) and later backfills. Days that are
+already finalized keep their stored figures. `--resteps=N` (within 92
+days) recounts their steps and origins with the rule; their `visits`,
+`seen` and wait segments do not change. The web app never shows the
+merged clinic's own stored rows and does not add them to the target when it
+reads (docs/api.md "Hidden and merged clinics"). The backfill refuses to
+start without the rules of db/014.
+
+## HOSxP query safety
+
+HOSxP is the hospital's live database. On 2026-12-01 a dry run of the
+history backfill hung: MariaDB chose a plan for the route query that
+materialised all OPD-DOCTOR rows of 28 days instead of looking them up per
+visit. The client gave up after 30 s, but **the query kept running on the
+server** for minutes (the server had no statement time limit), and killing
+our script did not stop it. What protects against this now
+(`scripts/lib/hosxp.mjs`, `hosxp-opd.mjs`, `plan-check.mjs`):
+
+- **Server-side limit (the only thing that stops a query on the server).**
+  Every HOSxP connection first sets `max_statement_time` for its session
+  (10 s for the workers and the backfill, at most 20 s), reads it back, and
+  refuses to work without it (`HIS_NO_STATEMENT_LIMIT`). The server then
+  ends a longer statement itself (`HIS_STATEMENT_TIMEOUT`). Whether this
+  also applies to prepared statements (`execute()`, which the workers use)
+  is checked on the real server by `sync-opd.mjs --check-his-limit`, which
+  `server-upgrade.sh` runs before anything else reads HOSxP.
+- Our code never sends `KILL` (the HOSxP account may only read). The
+  client timeout (30 s, also during prepare) and closing the socket only
+  protect our process: after a timeout, a lost connection or any error that
+  is not an ordinary server answer, the connection is destroyed and never
+  used again, and `close()` never waits.
+- **Query shapes.** No derived tables in the route and visit queries: each
+  visit looks up its own rows by `vn` (correlated subqueries), and the
+  route query covers 4 days per statement (7 pieces, added up in memory;
+  any error discards all of them). Results are the same as before.
+- **Plan check.** EXPLAIN (it reads no data) is checked against an
+  allow-list before the route pieces run (worker and backfill) and before
+  each day of the backfill: unknown shapes, DERIVED / MATERIALIZED tables,
+  full scans, lookups not by `vn` or too many estimated rows are refused
+  (`HIS_PLAN_*`).
+- **No retry storms (OPD worker, db/015 `his_guard`).** A run reads HOSxP
+  only after it took a lease (15 min); a killed run blocks others only until
+  its lease ends. After a heavy failure (timeout, killed query, lost
+  connection, budget used up) the next runs are skipped for 15, 30, then
+  60 min (`opd sync skipped: HOSxP back-off ...`, exit 0). A failed route
+  refresh is not repeated before 60 / 120 / 240 / 360 min; meanwhile the
+  stored routes are used for up to 7 days (`opd sync WARNING: ...`) and,
+  after a timeout, only today's board is read in that run. HOSxP time per
+  run: 60 s (cron) or 10 min (`--backfill`, `--resegment`, `--resteps`).
+  To let the worker try again at once after a fix:
+  `sudo -u postgres psql -d bkh_wait -c "UPDATE wait.his_guard SET not_before = now(), failures = 0"`.
+- **Backfill:** preflight, circuit breakers and `--max-days` ("OPD history
+  backfill" below).
+- The bed worker (`sync-hosxp.mjs`, small queries) has the same 10 s
+  limit and 60 s per run, and stops at its first failure; it has no
+  back-off. `fetchDominantSpclty` (every 6 h) reads 365 days of `ipt`:
+  check its EXPLAIN after an upgrade of HOSxP.
+
+### Emergency: one of our queries is still running on HOSxP
+
+For the HOSxP administrator. **Never restart the database server for this.**
+
+1. Stop our side first, so nothing starts the query again: comment out the
+   two cron lines (`crontab -e`), stop a running backfill (Ctrl-C), and
+   block the OPD worker:
+   `sudo -u postgres psql -d bkh_wait -c "UPDATE wait.his_guard SET not_before = now() + interval '1 day'"`.
+2. Find the query (read only):
+
+```sql
+SELECT id, user, host, db, command, time, state, LEFT(info, 80) AS info
+  FROM information_schema.PROCESSLIST
+ WHERE user = '<the HIS_USER of /var/www/wait/.env.sync>' AND command <> 'Sleep'
+ ORDER BY time DESC;
+```
+
+3. Before stopping it, check **all** of these: `user` is our account (it
+   is used by nothing else), `command` is `Execute` or `Query`, `info`
+   starts with `SELECT` (or `EXPLAIN`) and reads `ovst` /
+   `ovst_service_time` / `ipt`, and `time` is far above 10 s (our limit).
+   Then stop **only that statement**: `KILL QUERY <id>;` (the connection
+   stays; the worker treats it as a heavy failure and backs off). If the
+   list shows something else, do not kill it: ask the HOSxP vendor.
+4. Afterwards: undo step 1 (cron lines; `UPDATE wait.his_guard SET
+   not_before = now(), failures = 0`), and send us the time, `info` and the
+   EXPLAIN of that query.
+
 ## Development
 
 ```bash
@@ -128,7 +239,8 @@ cp .env.sync.example .env.sync  # HIS_* + WAIT_SYNC_DATABASE_URL (sync worker)
 npm ci
 npm run dev                     # http://localhost:3001
 npm run sync:dry                # read HOSxP, print what would be written (no PostgreSQL)
-npm run sync:opd:dry            # same for the OPD worker (add -- --date=YYYY-MM-DD for a past day)
+npm run sync:opd:dry            # same for the OPD worker (add -- --date=YYYY-MM-DD for a past day;
+                                #   reads the merge rules of db/014 from PostgreSQL, writes nothing)
 npx tsc --noEmit && npm run lint
 ```
 
@@ -227,6 +339,73 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 015 (HOSxP query safety) and 014 (merged clinics):
+- Deploy both together; **this version is the minimum code for the OPD
+  history backfill** (older code is not protected against slow queries and
+  does not merge clinics). Migrate first (014, then 015), then the code,
+  after 21:00 or on a day off. The new web app and worker both need 014
+  (without it: 500 `INTERNAL` / `PG_42703`); the old code runs on both.
+- 015 adds the table `his_guard` (sync role SELECT / INSERT / UPDATE; the
+  web app none). Without it the new OPD worker stops before it reads
+  HOSxP (`PG_42P01`). The old code ignores it.
+- 014 adds `opd_clinic_config.merge_into` (NULL = no merge; CHECKs: format
+  `^[0-9A-Za-z]{1,3}$`, not the clinic's own code), appends `merge_into`
+  to the view `opd_clinic_catalog`, and sets `merge_into = '001'` for the
+  clinics `017` and `019` (see "Merge a clinic into another" above). An
+  existing `display_name` / `sort_order` / `visible` is kept; it works
+  whether or not the clinics are in `his_opd_clinic`. Privileges do not
+  change. The rules are read at the start of every OPD run, dry runs and
+  backfills included (one read of `opd_clinic_config`); the ok line says
+  `merge rules 2`.
+- Stored days: the new web app hides rows of a merged clinic and does not
+  add them to `001` when it reads, so where such rows were stored before
+  the rule, those visits are in no room. A route stored before the rule is
+  merged when it is used. Today's open rows are replaced by the next run.
+  For finalized days, `--resteps` moves their steps and origins into
+  `001` (`visits`, `seen` and segments stay as they were).
+
+```bash
+# 1. migrations only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/014_opd_clinic_merge.sql db/015_his_guard.sql
+npm run db:migrate        # must print "applying 014_opd_clinic_merge.sql ... ok" and "applying 015_his_guard.sql ... ok"
+sudo -u postgres psql -d bkh_wait -c "SELECT clinic_code, visible, merge_into FROM wait.opd_clinic_config WHERE merge_into IS NOT NULL ORDER BY 1"
+# must list 017 and 019 with merge_into 001
+# 2. new code. Step 3/10 runs sync-opd.mjs --check-his-limit before anything else reads HOSxP
+bash scripts/server-upgrade.sh
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:84/api/opd/origins   # must be 401
+# 3. watch the next cron runs: "opd sync ok", and no "skipped" / "WARNING" / "FAILED"
+tail -n 5 logs/sync-opd.log; tail -n 3 logs/sync.log      # the OPD line ends with "merge rules 2, ... ms"
+```
+
+- **If `--check-his-limit` fails** (step 3/10 stops with "HOSxP statement
+  limit check"; the line says `NOT IN FORCE` or `check FAILED: <code>`):
+  the server does not stop our prepared statements. Roll back at once (below)
+  and report the line. The new worker is never less safe than the old one,
+  but the protection it was deployed for is missing. **Exit 3** (`plan
+  refused`): the server plans a query differently from the allow-list. Do
+  not run the backfill; the OPD worker keeps the stored routes for up to 7
+  days. Send the EXPLAIN of `scripts/lib/hosxp-opd.mjs` ROUTE_SQL /
+  VISITS_SQL for today to the developers.
+- Also check by hand once, read only (`db-cli` or the HOSxP admin):
+  `EXPLAIN` of `fetchDominantSpclty` (`scripts/lib/hosxp.mjs`, 365 days
+  of `ipt`): it must use an index on `regdate` or read a small table; if it
+  shows `ALL` on a large `ipt`, report it (the 10 s limit still stops it).
+- The route cache (`opd_route`, 6 h) is unaffected: the new route query
+  gives the same results.
+- Rollback: the previous code (`8b86150`), **keeping 014 and 015** (the old
+  `db:migrate` only warns that they have no file). The old code is **not
+  protected against slow queries** (no statement limit, no plan check, no
+  back-off): use it only for a short time, and **never run the backfill
+  with it**. It does not merge: its worker writes `017` / `019` as their
+  own rooms again, and its web app shows them. After returning to this
+  version those rows are hidden again (not added to `001`); `--resteps`
+  moves the steps and origins of the affected finalized days into `001`.
+- Not changed by any rule (since 008, true for every hidden clinic): the
+  public visit flow is the hospital total, see docs/api.md "Hidden and
+  merged clinics". Merged clinics do not add to this: their waiting visits
+  are on the board inside the target clinic.
+
 Upgrade notes for 013 (off-site visits out of the waiting times):
 - 013 allows the bucket `offsite` in `opd_flow` and adds
   `opd_state_origin.offsite` (default 0). Privileges do not change. The old
@@ -264,9 +443,10 @@ node --env-file=.env.sync scripts/sync-opd.mjs --resteps=92 2>&1 | tee -a logs/s
 - Then make a **new backup** of `opd_daily`, `opd_hourly` and
   `opd_daily_origin` ("OPD history backfill" below, step 1: use a new file
   name, an older backup is from before step 4). **Only then** run the FY2569
-  backfill. The minimum code for it is **the version that came with 013**:
-  older code counts off-site visits, and a written day is never written
-  again.
+  backfill. The minimum code for it is now **the version with 015**
+  ("Upgrade notes for 015"): older code counts off-site visits (before
+  013), is not protected against slow queries and does not merge clinics
+  (014), and a written day is never written again.
 - **Route cache:** `opd_route` and the active clinics are used for up to 6 h
   before the worker reads them again. Until then they come from the old
   code, where off-site visits without an exam lower a department's share
@@ -468,15 +648,37 @@ OPD runs log `opd sync ok: run N, <date>, 14 clinic(s), waiting W, seen S ...`
 the earlier open days of `opd_daily`; `--backfill=N` fills up to 92 past days
 that have no rows yet. `--resteps=N` (1-92) recomputes only the service
 steps (db/011) and origins (db/012) of finalized days ("Upgrade notes for
-011" and "012").
+011" and "012"). Other lines: `opd sync skipped: ...` (another run holds
+the HOSxP lease, or a back-off after a slow HOSxP; nothing written, the
+board turns stale after 15 min) and `opd sync WARNING: routes ...` (stored
+routes used): see "HOSxP query safety". `--check-his-limit` is the deploy
+check of the statement limit.
 
 ### OPD history backfill (one time, `scripts/backfill-opd.mjs`)
 
 Fills past days (from 2025-10-01) that have no `opd_daily` row yet. It
 **writes only `opd_daily`, `opd_hourly` and `opd_daily_origin`** (no
 `sync_run`, so the "last sync" of the board does not change). It needs
-migrations 011 to 013 **and the code that came with 013** (or later), see
-"Upgrade notes for 013". Days with any `opd_daily` row are never touched. Each day is one short transaction that
+migrations 011 to 015 **and the code that came with 015** (or later), see
+"Upgrade notes for 015". Every run, dry runs included, reads the merge
+rules of db/014 from PostgreSQL first and refuses to start (exit 2) unless
+`017` and `019` are merged into `001`; the log has only their number
+(`merge rules: 2`). Days with any `opd_daily` row are never touched.
+
+**HOSxP is the hospital's live server: every run needs the hospital's
+approval, and a run of more than 31 days (`--max-days=N`, up to 366),
+dry runs included, needs the hospital's explicit approval for that range.**
+Before the first day is read, a preflight runs EXPLAIN for every route
+window and every day of the run and stops (exit 1, `preflight REFUSED ...`,
+nothing read or written) unless all plans are allowed. The plans are
+checked again before each window and each day. The run stops by itself
+(`backfill STOPPED at <day>: ... took N ms`, exit 1, nothing more written)
+when the routes of a window take more than 5 s or the read of a day more
+than 3 s, also when they succeeded. The log has every duration
+(`routes ...: N ms`, `read=N ms` per day) and their maximum
+(`durations: ...`). Every statement is stopped by the server after 10 s.
+Procedure: the dry run of 7 days, compare it, then the real runs month by
+month (each a separate approval), checking the log of each. Each day is one short transaction that
 only tries the sync-opd lock. The cron can stay on, but do not run
 `sync-opd.mjs --backfill` at the same time: it lists the missing days
 before it takes the lock.
@@ -486,26 +688,31 @@ before it takes the lock.
 
 ```bash
 cd /var/www/wait && umask 077
-sudo -u postgres pg_dump -d bkh_wait -Fc -t wait.opd_daily -t wait.opd_hourly -t wait.opd_daily_origin > ~/opd-history-before.dump
+sudo -u postgres pg_dump -d bkh_wait -Fc -t wait.opd_daily -t wait.opd_hourly -t wait.opd_daily_origin > ~/opd-history-before-$(date +%F).dump
 ```
 
-2. Dry run (HOSxP only, aggregates only, never opens PostgreSQL), then the
-   real run. At most 366 days per run, so a longer period takes two. Every
-   run, dry runs included, is refused Mon-Fri 07:00-17:00
-   (`--allow-office-hours` overrides this); a longer run stops by itself
-   before the first day after 07:00. Start in the evening, in `tmux` or
-   `screen`:
+2. Dry run of 7 days (HOSxP, aggregates only; PostgreSQL only for the
+   merge rules), then the real runs, one month at a time. Every run, dry runs
+   included, is refused Mon-Fri 07:00-17:00 (`--allow-office-hours`
+   overrides this); a longer run stops by itself before the first day after
+   07:00. Start in the evening, in `tmux` or `screen`. The log files hold
+   clinic codes and counts: `umask 077` keeps them private:
 
 ```bash
-set -o pipefail   # otherwise `| tee` hides a failed run
-node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-10-01 --to=2025-10-07 --dry-run
-node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-10-01 --to=2026-03-31 2>&1 | tee -a logs/backfill-opd.log
-# second part: --to = yesterday at the latest
-node --env-file=.env.sync scripts/backfill-opd.mjs --from=2026-04-01 --to=YYYY-MM-DD 2>&1 | tee -a logs/backfill-opd.log
+cd /var/www/wait && umask 077 && set -o pipefail   # otherwise `| tee` hides a failed run
+node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-10-01 --to=2025-10-07 --dry-run 2>&1 | tee -a logs/backfill-opd.log
+# then month by month (each needs the hospital's approval):
+node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-10-01 --to=2025-10-31 2>&1 | tee -a logs/backfill-opd.log
+node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-11-01 --to=2025-11-30 2>&1 | tee -a logs/backfill-opd.log
+# ... the last month: --to = yesterday at the latest
 ```
 
-3. After a stop or an error (`backfill FAILED at <day>: <code>`), run the
-   **same command** again: finished days are skipped. `LOCK_BUSY` = the
+3. After a stop or an error (`backfill FAILED at <day>: <code>` or
+   `STOPPED`), run the **same command** again: finished days are skipped.
+   After `STOPPED` (slow HOSxP), `HIS_STATEMENT_TIMEOUT`,
+   `HIS_CLIENT_TIMEOUT` or `HIS_QUERY_KILLED`, wait and ask the hospital
+   before the next run. `preflight REFUSED`: do not run it; send the
+   lines to the developers. `LOCK_BUSY` = the
    sync-opd lock stayed busy for about 1 min. `CHECK` days were **not
    written**: `NO_VISITS`, `NO_CLINIC` or `NONE_SEEN` on a weekday (a
    holiday or a bad read), or `COUNT_MISMATCH` (the visits read differ from

@@ -3,9 +3,10 @@ import "server-only";
 import { isWaitDbConfigured, pgQuery, WaitDbConfigError } from "@/lib/db/pg";
 
 import { mean, median, mergeSorted, percentile, segment } from "./board";
+import { SHOWN_BY_CONFIG } from "./shown";
 import type { OpdDaily, WaitSegment } from "./types";
 
-/** Daily OPD waits per clinic (wait.opd_daily, written by scripts/sync-opd.mjs). Visible clinics only. */
+/** Daily OPD waits per clinic (wait.opd_daily, written by scripts/sync-opd.mjs). Shown clinics only (shown.ts). */
 
 export interface OpdDayTotal {
   date: string;
@@ -77,7 +78,7 @@ export async function getOpdDaily(from: string, to: string): Promise<{ rows: Opd
        FROM opd_daily d
        LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
       WHERE d.visit_date BETWEEN $1::date AND $2::date
-        AND coalesce(c.visible, true)
+        AND ${SHOWN_BY_CONFIG}
       ORDER BY d.visit_date, coalesce(c.sort_order, 1000), d.visits DESC, d.clinic_code`,
     [from, to],
   );

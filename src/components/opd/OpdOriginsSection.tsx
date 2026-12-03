@@ -16,7 +16,7 @@ import {
   originOptions,
   sortLive,
   validOr,
-  type ClinicRef,
+  ROOM_NOTE,
 } from "./originFormat";
 import { FilterSelect, InternalNotice, RefreshButton, StaffBody, StaffSection, useStaffFetch } from "./StaffData";
 
@@ -37,7 +37,7 @@ const toRow = (o: LiveOrigin): LiveRow => ({
   approx: false,
 });
 
-export function OpdOriginsSection({ asOf, clinics }: { asOf: string; clinics: ClinicRef[] }) {
+export function OpdOriginsSection({ asOf }: { asOf: string }) {
   const [open, setOpen] = useState(false);
   return (
     <StaffSection
@@ -46,12 +46,12 @@ export function OpdOriginsSection({ asOf, clinics }: { asOf: string; clinics: Cl
       open={open}
       onToggle={() => setOpen((v) => !v)}
     >
-      <OriginsPanel tick={asOf} clinics={clinics} />
+      <OriginsPanel tick={asOf} />
     </StaffSection>
   );
 }
 
-function OriginsPanel({ tick, clinics }: { tick: string; clinics: ClinicRef[] }) {
+function OriginsPanel({ tick }: { tick: string }) {
   const { result, refreshing, reload } = useStaffFetch("/api/opd/origins", tick, isLiveOrigins);
   return (
     <>
@@ -63,7 +63,7 @@ function OriginsPanel({ tick, clinics }: { tick: string; clinics: ClinicRef[] })
         loadingText="กำลังโหลดข้อมูลแยกตามแผนกต้นทาง..."
         errorText="โหลดข้อมูลแยกตามแผนกต้นทางไม่สำเร็จ กรุณาลองใหม่"
       >
-        {(data) => <OriginsContent data={data} clinics={clinics} refreshing={refreshing} onRefresh={reload} />}
+        {(data) => <OriginsContent data={data} refreshing={refreshing} onRefresh={reload} />}
       </StaffBody>
       {result !== null && result.kind !== "ready" ? (
         <div>
@@ -76,19 +76,17 @@ function OriginsPanel({ tick, clinics }: { tick: string; clinics: ClinicRef[] })
 
 function OriginsContent({
   data,
-  clinics,
   refreshing,
   onRefresh,
 }: {
   data: LiveOrigins;
-  clinics: ClinicRef[];
   refreshing: boolean;
   onRefresh: () => void;
 }) {
   const [clinicSel, setClinicSel] = useState(ALL);
   const [originSel, setOriginSel] = useState(ALL);
 
-  const rooms = clinicOptions(data.origins, clinics, "ทุกห้องตรวจ");
+  const rooms = clinicOptions(data.origins, "ทุกห้องตรวจ");
   const origins = originOptions(data.origins, "ทุกแผนกต้นทาง");
   const clinic = validOr(clinicSel, rooms);
   const origin = validOr(originSel, origins);
@@ -118,6 +116,7 @@ function OriginsContent({
         <FilterSelect label="แผนกต้นทาง" value={origin} onChange={setOriginSel} options={origins} />
         <RefreshButton onClick={onRefresh} busy={refreshing} />
       </div>
+      <p className="text-sm text-slate-700">{ROOM_NOTE}</p>
       <p className="text-sm text-slate-700">
         {data.asOf ? `ข้อมูล ณ ${fmtDateTime(data.asOf)} (ซิงก์จาก HOSxP) · อัปเดตเองเมื่อข้อมูลหลักของหน้านี้เปลี่ยน` : "ยังไม่มีข้อมูลที่ซิงก์วันนี้"}
       </p>

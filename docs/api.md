@@ -450,7 +450,7 @@ only logged-in staff can read.
 | visit | `ovst` row of the day (`vstdate`), registration time = `vstdate + vsttime`. Visits registered at the ER (`main_dep = '011'`) are left out of the per-clinic board (ER has its own triage, not an OPD queue); they are counted in the visit flow below. **Off-site visits** (next row) are in no figure except the flow bucket `offsite`, and for staff the `offsite` count of "OPD origins". Cancelled visits are deleted from `ovst` by HOSxP, so they never appear. |
 | off-site visit | `ovst.at_hospital = 'N'`: served outside the hospital. NULL and any other value = in the hospital (`n` too). Off-site visits are in no waiting, seen, visits, hourly, segment or step figure and not in the waiter list; their exams add no clinic, route or active doctor. A visit that was not marked cannot be told apart and is never guessed from its times, so staff should mark it when they open the visit. The worker uses the mark as it is at each read: see [`opd-history.md`](opd-history.md) "ผู้รับบริการนอกสถานที่" for changes after a day is finalized |
 | doctor exam start | the earliest `ovst_service_time.service_begin_datetime` with `ovst_service_time_type_code = 'OPD-DOCTOR'` of the visit, at a **clinic** (below). `OPD-NEW-VISIT` = registration (≈ `vsttime`), `OPD-SCREEN` = screening / vital signs (ซักประวัติ), `OPD-DOCTOR` = the doctor-room screen was opened. |
-| clinic (`clinicCode`) | a `kskdepartment.depcode` where doctor exams happen: any depcode with `OPD-DOCTOR` rows in the last 28 days, **minus** non-doctor points: `010` IPD, `011` ER, `027` physiotherapy, `020`/`061`/`062` screening points, `006` X-ray, `007` lab, `013` pharmacy, `014` cashier, `023` medical records, `060` insurance, `999` home. Name = `kskdepartment.department` without the leading `NNN-`. Staff can rename / hide / order clinics in `wait.opd_clinic_config` (SQL for now). |
+| clinic (`clinicCode`) | a `kskdepartment.depcode` where doctor exams happen: any depcode with `OPD-DOCTOR` rows in the last 28 days, **minus** non-doctor points: `010` IPD, `011` ER, `027` physiotherapy, `020`/`061`/`062` screening points, `006` X-ray, `007` lab, `013` pharmacy, `014` cashier, `023` medical records, `060` insurance, `999` home. Name = `kskdepartment.department` without the leading `NNN-`. Staff can rename / hide / order clinics, or merge one into another (`merge_into`, counted by the worker), in `wait.opd_clinic_config` (SQL only; see "Hidden and merged clinics"). |
 | clinic of a seen visit | the depcode of its doctor exam start |
 | clinic of a not-yet-seen visit | live: `cur_dep` when it is a *queue clinic* (a clinic some route points to); else the **route** of `cur_dep`, else the route of `main_dep`. Closed day: the route of `main_dep`. Route of a department = the clinic where most of its visits saw a doctor over the last 28 days, used only when it had ≥ 5 visits and ≥ 50 % of them saw a doctor (e.g. `061` general screening → `001`, `062` NCD screening → `047`, `020` psych screening → `064`, `032` → `030`). Departments whose visits mostly never see a doctor (lab-only `007`, dental `008`, eye `018`, …) have no route, so those visits are not "waiting for a doctor". |
 | wait (seen) | doctor exam start − registration, minutes (negative → 0). Waits over 720 min (doctor screen opened on a later day) are left out of the averages. |
@@ -604,6 +604,31 @@ memoised 10 s per process. All minute values are whole minutes (rounded).
 - 503 `SYNC_NOT_READY` before the first successful OPD sync,
   503 `WAIT_DB_NOT_CONFIGURED` without PostgreSQL.
 
+### Hidden and merged clinics
+
+- `opd_clinic_config.visible = false` (hidden) or `merge_into` set
+  (merged, db/014): the clinic is in no clinic list, `hourly`, `totals`,
+  waiter list (404), `/opd/history` (also not as `?clinic=`, which is then
+  ignored), its Excel file, `/api/v1/opd/current`, `/api/v1/opd/daily`, or
+  the staff figures by origin. One rule for all of them:
+  `src/lib/opd/shown.ts`.
+- A merged clinic's visits are counted by the OPD worker and the backfill
+  inside the target clinic (`merge_into`): doctor exam clinic, current
+  department, routes, waiting, hourly, segments, steps, origins (the origin
+  itself, `main_dep`, is not changed) and waiter rows; `doctorsActive` is
+  the sum of both clinics' counts (a doctor who worked in both counts
+  twice). Only data counted after the rule was set: rows of the merged
+  clinic itself (stored before the rule or by an older worker) are never
+  shown and never added to the target when read. Rules whose target is not
+  a HOSxP department, is a non-doctor point or is itself merged are
+  ignored by the worker (log `MERGE_RULES_IGNORED`).
+- The visit flow (`flow`) is the hospital total of all visits, hidden
+  clinics included, so its buckets still add up to the day's `ovst` count.
+  As a result `screening + doctor − totals.waitingNow` is the number waiting
+  now in all hidden clinics together, and `doctor − totals.waitingForDoctor`
+  those of them waiting for the doctor. No code, name or per-clinic split
+  is derivable, and only for today.
+
 ### OPD waiters (staff only, HN): `GET /api/opd/waiters?clinic=001`
 
 Who is waiting in one clinic right now — for the /opd clinic table: a
@@ -680,7 +705,7 @@ many rooms.
 {
   "asOf": "2026-12-01T06:55:04.120Z",
   "origins": [
-    { "clinicCode": "001", "originCode": "053", "originName": "คลินิกพรีเมี่ยม",
+    { "clinicCode": "001", "clinicName": "…", "originCode": "053", "originName": "คลินิกพรีเมี่ยม",
       "waitingScreen": { "count": 8, "over180": 5, "longestMinutes": 410 },
       "waitingDoctor": { "count": 3, "over180": 0, "longestMinutes": 95 },
       "seen": 12,
@@ -696,7 +721,7 @@ many rooms.
 | field | definition (details: `scripts/lib/hosxp-opd.mjs` "Origins") |
 | --- | --- |
 | `asOf` | finish time of the latest successful OPD sync. `null` (and no rows) unless **that** sync wrote origin rows for today (Asia/Bangkok): before the first sync or the first visit of the day, or after a rollback of the worker |
-| `clinicCode` | the board's clinic rules. Visible clinics only, in board order; inside a room the origins with the most visits (the board's visits of today) come first. Origins whose counts are all 0 (e.g. only stale visits) are left out |
+| `clinicCode`, `clinicName` | the board's clinics (not hidden, not merged), in board order; inside a room the origins with the most visits (the board's visits of today) come first. Origins whose counts are all 0 (e.g. only stale visits) are left out. `clinicName` = the board's name (`display_name`, else the HOSxP name) |
 | `originCode`, `originName` | `main_dep` **when the worker read it**: whether HOSxP changes it during or after a visit is unconfirmed, so a later sync can show another origin. Both are `""` when `main_dep` is empty or not 1–3 letters / digits. Other codes stay as they are (e.g. a malformed `05`); without a `kskdepartment` name the name is `แผนก <code>` |
 | `waitingScreen` | not screened and not at the room: minutes since **registration**. A visit opened long before the patient came also looks long |
 | `waitingDoctor` | the board's `waitingForDoctor`: minutes since the latest screening begin (in the future = 0). Since registration when there is no screening time, or when it is more than 480 min ago (it is then before the registration, so not a screening of this visit) |
@@ -729,7 +754,7 @@ day). A repeated parameter is refused if the mode uses it; other parameters
   "period": { "from": "2026-11-01", "to": "2026-11-30", "label": "พฤศจิกายน 2569" },
   "daysWithSteps": 30, "daysWithOrigins": 28,
   "origins": [
-    { "clinicCode": "001", "originCode": "053", "originName": "คลินิกพรีเมี่ยม",
+    { "clinicCode": "001", "clinicName": "…", "originCode": "053", "originName": "คลินิกพรีเมี่ยม",
       "steps": { "steps": { "waitScreen": 40, "screen": 4, "waitDoctor": 60, "doctor": 3, "waitRx": 50 },
                  "totalMinutes": 157, "n": 21, "base": 48, "suppressed": false } }
   ]
@@ -741,6 +766,11 @@ day). A repeated parameter is refused if the mode uses it; other parameters
 - Pooled over the days, rounded like the six-line summary, **never
   suppressed**. Days, names and how the figures compare with the public
   summary: [`opd-history.md`](opd-history.md) "แยกตามแผนกต้นทาง".
+- Rooms: the same clinics as `/opd/history` (not hidden, not merged).
+  `clinicName` = `display_name`, else the room's stored name on the latest
+  day used. `daysWithSteps` / `daysWithOrigins` are counted over these
+  rooms only, so rows of a hidden or merged clinic without origins never
+  leave a day out.
 
 Both endpoints:
 

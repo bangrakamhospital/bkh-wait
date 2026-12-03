@@ -354,7 +354,13 @@ async function main() {
       needDominant = !at || Date.now() - new Date(at).getTime() > DOMINANT_MAX_AGE_MS;
     }
     stage = "his";
-    his = await openHis();
+    // The server stops any statement after 10 s; the run reads HOSxP for at
+    // most 60 s in all (+ the statement that is running then), so a run
+    // ends long before the next one (15 min). A run stops at its first
+    // failed statement. There is no back-off here: these queries are small
+    // (fetchDominantSpclty, every 6 h, reads 365 days of ipt; README "HOSxP
+    // query safety" has its EXPLAIN check).
+    his = await openHis({ statementSeconds: 10, budgetMs: 60_000 });
     const h = await readHis(his, { needDominant, openDays });
     await his.close();
     his = null;

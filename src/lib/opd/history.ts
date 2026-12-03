@@ -21,6 +21,7 @@ import {
   type PeriodCells,
 } from "./history-stats";
 import { HISTORY_MIN_DATE, type OpdHistory, type OpdHistoryResult } from "./history-types";
+import { SHOWN_BY_CONFIG } from "./shown";
 
 /**
  * OPD waiting-time history (/opd/history, public), read ONLY from PostgreSQL
@@ -28,7 +29,7 @@ import { HISTORY_MIN_DATE, type OpdHistory, type OpdHistoryResult } from "./hist
  * history-types.ts; definitions and suppression: docs/opd-history.md.
  *
  * - Only days where every opd_daily row is finalized (hidden clinics too),
- *   never today. Hidden clinics appear nowhere else; clinics that closed
+ *   never today. Hidden and merged clinics (shown.ts) appear nowhere else; clinics that closed
  *   since then are kept (his_opd_clinic is not read).
  * - Results are suppressed before they are cached or returned.
  * - Public page: results are cached, identical requests share one
@@ -47,7 +48,7 @@ interface Meta {
   limits: HistoryLimits | null;
   /** Changes whenever finalized days or opd_clinic_config change. */
   version: string;
-  /** Visible clinics with any row (an unknown ?clinic= is ignored). */
+  /** Shown clinics (shown.ts) with any row (an unknown ?clinic= is ignored). */
   clinicCodes: string[];
 }
 
@@ -101,7 +102,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
             ARRAY(SELECT DISTINCT d.clinic_code
                     FROM opd_daily d
                     LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
-                   WHERE d.visit_date >= $1::date AND coalesce(c.visible, true)) AS clinic_codes
+                   WHERE d.visit_date >= $1::date AND ${SHOWN_BY_CONFIG}) AS clinic_codes
        FROM day`,
     [HISTORY_MIN_DATE],
   );
@@ -114,14 +115,14 @@ export async function readMeta(db: Queryable): Promise<Meta> {
 }
 
 /**
- * opd_daily rows (d) of visible clinics (config: c), days $1..$2, only days
+ * opd_daily rows (d) of shown clinics (config: c, shown.ts), days $1..$2, only days
  * where every row is finalized. opd_daily_open_idx (db/005) covers the NOT EXISTS.
  */
 export const FINALIZED_ROWS = `
        FROM opd_daily d
        LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
       WHERE d.visit_date BETWEEN $1::date AND $2::date
-        AND coalesce(c.visible, true)
+        AND ${SHOWN_BY_CONFIG}
         AND NOT EXISTS (SELECT 1 FROM opd_daily o
                          WHERE o.visit_date = d.visit_date AND o.finalized_at IS NULL)`;
 
@@ -149,7 +150,7 @@ async function loadPeriod(
        JOIN opd_daily d ON d.visit_date = h.visit_date AND d.clinic_code = h.clinic_code
        LEFT JOIN opd_clinic_config c ON c.clinic_code = h.clinic_code
       WHERE h.visit_date BETWEEN $1::date AND $2::date
-        AND coalesce(c.visible, true)
+        AND ${SHOWN_BY_CONFIG}
         AND NOT EXISTS (SELECT 1 FROM opd_daily o
                          WHERE o.visit_date = h.visit_date AND o.finalized_at IS NULL)
       GROUP BY h.clinic_code, h.hour`,

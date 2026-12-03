@@ -4,10 +4,15 @@
 // office hours.
 //
 //   node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD
-//        [--dry-run] [--allow-office-hours]
+//        [--dry-run] [--allow-office-hours] [--max-days=N]
 //
-// Env: as scripts/sync-opd.mjs (--dry-run needs HIS_* only and never opens
-// PostgreSQL).
+// HOSxP is the live hospital server. A run of more than DEFAULT_MAX_DAYS
+// days (--max-days, up to MAX_DAYS), dry runs included, needs the
+// hospital's explicit approval for that range (README "OPD history
+// backfill").
+//
+// Env: as scripts/sync-opd.mjs (--dry-run reads PostgreSQL only for the merge
+// rules of db/014, and writes nothing).
 //
 // Safety:
 // - Writes ONLY opd_daily, opd_hourly and opd_daily_origin (writeDay,
@@ -21,6 +26,21 @@
 //   waited for; each day is its own short transaction on its own short
 //   connection (role bkh_wait_sync has CONNECTION LIMIT 3), with short
 //   timeouts, so the live sync is not held up.
+// - HOSxP query safety (README "HOSxP query safety"): every statement is
+//   stopped by the server after STATEMENT_SECONDS. Before the first day is
+//   read, a preflight runs EXPLAIN (it reads no data) for every route query
+//   and the visit query of every day that will be read, and refuses to
+//   start unless all plans are expected ones (scripts/lib/plan-check.mjs).
+//   The plans are checked again before each window (route queries) and each
+//   day. Circuit breakers: the run stops before writing when the routes of a
+//   window take more than ROUTES_LIMIT_MS or a day's read takes more than
+//   DAY_LIMIT_MS, also when they succeeded. The log has the durations and
+//   their maximum.
+// - Merged clinics (db/014, scripts/lib/hosxp-opd.mjs "Merged clinics"):
+//   the rules are read from PostgreSQL before HOSxP, in the dry run too (its
+//   only PostgreSQL read), so both count the same way. The run refuses to
+//   start (exit 2) unless REQUIRED_MERGES are rules and none of them is
+//   ignored. The log has only the number of rules.
 // - Refuses Mon-Fri 07:00-17:00 Asia/Bangkok, and re-checks before each day.
 // - An error stops the run (exit 1, short code only). Finished days stay;
 //   run the same command again to continue.
@@ -30,7 +50,8 @@
 //   minutes of each step and of the total (pooled over the visits). Of the
 //   origins (RESTRICTED, db/012) only the number of rows of each day.
 //   offsite = all visits marked as off-site (scripts/lib/hosxp-opd.mjs
-//   "Off-site"): part of ovst, but of no other figure.
+//   "Off-site"): part of ovst, but of no other figure. The clinic lines at
+//   the end have codes and visits seen, no names.
 //
 // Clinics and routes of the time: chunks of 7 days counted from 2025-10-01
 // (not from --from, so split or resumed runs give the same result; the
@@ -61,6 +82,9 @@ import {
   aggregateDay,
   emptySteps,
   fetchDepartmentNames,
+  checkMergeRules,
+  checkRoutePlans,
+  checkVisitsPlan,
   fetchRoutes,
   fetchVisitCount,
   fetchVisits,
@@ -68,16 +92,26 @@ import {
   stepStats,
 } from "./lib/hosxp-opd.mjs";
 import { clinicSetOf, dayRows, LOCK_KEY, writeDay } from "./lib/opd-write.mjs";
-import { openPg, pgCode } from "./lib/pg-sync.mjs";
+import { openPg, pgCode, readMergeRules } from "./lib/pg-sync.mjs";
 
 export const MIN_DATE = "2025-10-01";
 export const MAX_DAYS = 366;
+export const DEFAULT_MAX_DAYS = 31;
+/** db/014: these clinics must be merged (from -> to) before any day is counted. */
+export const REQUIRED_MERGES = [
+  ["017", "001"],
+  ["019", "001"],
+];
+export const STATEMENT_SECONDS = 10;
+/** Circuit breakers (the read succeeded but was slow: HOSxP is busy). */
+export const ROUTES_LIMIT_MS = 5_000;
+export const DAY_LIMIT_MS = 3_000;
 export const CHUNK_DAYS = 7;
 export const PAUSE_MS = 500;
 export const LOCK_TRIES = 12;
 export const LOCK_RETRY_MS = 5_000;
 const USAGE =
-  "usage: node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--allow-office-hours]";
+  "usage: node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--allow-office-hours] [--max-days=N]";
 
 const daysBetween = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 
@@ -90,17 +124,21 @@ function isRealDate(s) {
 /** Bad arguments or a refused start: exit code 2. */
 export class UsageError extends Error {}
 
-/** -> { from, to, dryRun, allowOfficeHours }; throws UsageError. */
+/** -> { from, to, dryRun, allowOfficeHours, maxDays }; throws UsageError. */
 export function parseArgs(argv) {
   const seen = new Set();
-  const out = { from: null, to: null, dryRun: false, allowOfficeHours: false };
+  const out = { from: null, to: null, dryRun: false, allowOfficeHours: false, maxDays: DEFAULT_MAX_DAYS };
   for (const a of argv) {
     const key = a.split("=", 1)[0];
     if (a === "--dry-run") out.dryRun = true;
     else if (a === "--allow-office-hours") out.allowOfficeHours = true;
     else if (a.startsWith("--from=")) out.from = a.slice(7);
     else if (a.startsWith("--to=")) out.to = a.slice(5);
-    else throw new UsageError("unknown argument");
+    else if (a.startsWith("--max-days=")) {
+      const n = a.slice(11);
+      if (!/^[1-9]\d{0,2}$/.test(n) || Number(n) > MAX_DAYS) throw new UsageError(`--max-days must be 1-${MAX_DAYS}`);
+      out.maxDays = Number(n);
+    } else throw new UsageError("unknown argument");
     if (seen.has(key)) throw new UsageError(`${key} given more than once`);
     seen.add(key);
   }
@@ -108,7 +146,11 @@ export function parseArgs(argv) {
   if (!isRealDate(out.from) || !isRealDate(out.to)) throw new UsageError("--from / --to must be real dates (YYYY-MM-DD)");
   if (out.from > out.to) throw new UsageError("--from must not be after --to");
   if (out.from < MIN_DATE) throw new UsageError(`--from must be ${MIN_DATE} or later`);
-  if (daysBetween(out.from, out.to) + 1 > MAX_DAYS) throw new UsageError(`at most ${MAX_DAYS} days per run`);
+  if (daysBetween(out.from, out.to) + 1 > out.maxDays) {
+    throw new UsageError(
+      `at most ${out.maxDays} days per run; --max-days=N (up to ${MAX_DAYS}) only with the hospital's approval for that range`,
+    );
+  }
   return out;
 }
 
@@ -187,6 +229,31 @@ const totalsText = (t) =>
   `ovst=${t.ovst} offsite=${t.offsite} visits=${t.visits} seen=${t.seen}; ${segText("reg-doctor", t.reg)}; ` +
   `${segText("screen-doctor", t.screen)}; ${segText("doctor-rx", t.rx)}; ${stepsText(t)}`;
 
+// --- HOSxP preflight -----------------------------------------------------------
+
+/**
+ * EXPLAIN (no data is read) of every route window and every day that will
+ * be read. -> list of "what code" for refused plans (empty = all allowed).
+ * Errors (also a statement timeout) are thrown.
+ */
+export async function preflight(his, days, yesterday) {
+  const refused = [];
+  const tryPlan = async (what, check) => {
+    try {
+      await check();
+    } catch (err) {
+      if (!(err instanceof SyncError) || !err.code.startsWith("HIS_PLAN_")) throw err;
+      refused.push(`${what} ${err.code}`);
+    }
+  };
+  for (const end of new Set(days.map((d) => chunkEnd(d, yesterday)))) {
+    const today = addDays(end, 1);
+    await tryPlan(`routes ${addDays(today, -28)}..${end}`, () => checkRoutePlans(his, today));
+  }
+  for (const day of days) await tryPlan(`visits ${day}`, () => checkVisitsPlan(his, day));
+  return refused;
+}
+
 // --- PostgreSQL -------------------------------------------------------------
 
 async function withPg(deps, fn) {
@@ -196,6 +263,20 @@ async function withPg(deps, fn) {
   } finally {
     await client.end().catch(() => {});
   }
+}
+
+/** The merge rules; refuses without db/014 or without REQUIRED_MERGES. */
+async function readRules(client) {
+  let rules;
+  try {
+    rules = await readMergeRules(client);
+  } catch (err) {
+    if (err?.code === "42703") throw new UsageError("refused: migration 014 (merged clinics) is not applied");
+    throw err;
+  }
+  const missing = REQUIRED_MERGES.filter(([from, to]) => !rules.some((r) => r.from === from && r.to === to));
+  if (missing.length > 0) throw new UsageError(`refused: ${missing.length} merge rule(s) of db/014 missing (opd_clinic_config.merge_into)`);
+  return rules;
 }
 
 async function readExisting(client, from, to) {
@@ -241,8 +322,9 @@ export async function writeClosedDay(client, day, rows, sleep) {
 
 const defaultDeps = {
   now: () => Date.now(),
+  clock: () => performance.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  openHis,
+  openHis: () => openHis({ statementSeconds: STATEMENT_SECONDS, budgetMs: Infinity }),
   openPg,
   log: (line) => console.log(line),
   logError: (line) => console.error(line),
@@ -258,7 +340,8 @@ export async function run(argv, overrides = {}) {
   const count = { done: 0, skipped: 0, empty: 0 };
   const checks = [];
   const months = new Map();
-  const clinics = new Map(); // code -> { name, seen }
+  const clinics = new Map(); // code -> seen
+  const slowest = { routes: 0, day: 0 };
   let his = null;
   let stage = "args";
   let at = null;
@@ -272,9 +355,10 @@ export async function run(argv, overrides = {}) {
       addTotals(all, t);
     }
     deps.log(`run: days=${all.days} ${totalsText(all)}`);
-    for (const [c, v] of [...clinics].sort((a, b) => a[0].localeCompare(b[0]))) {
-      deps.log(`clinic ${c} ${v.name}: seen=${v.seen}`);
+    for (const [c, seen] of [...clinics].sort((a, b) => a[0].localeCompare(b[0]))) {
+      deps.log(`clinic ${c}: seen=${seen}`);
     }
+    deps.log(`durations: max routes=${Math.round(slowest.routes)} ms (limit ${ROUTES_LIMIT_MS}), max day=${Math.round(slowest.day)} ms (limit ${DAY_LIMIT_MS})`);
     for (const c of checks) deps.log(`CHECK ${c}: not written`);
     deps.log(
       `summary: ${opts.dryRun ? "would write" : "written"}=${count.done} existing=${count.skipped} empty=${count.empty} check=${checks.length}`,
@@ -287,8 +371,9 @@ export async function run(argv, overrides = {}) {
     if (officeNow()) throw new UsageError("refused: Mon-Fri 07:00-17:00 (Asia/Bangkok) needs --allow-office-hours");
 
     let existing = new Set();
+    stage = "pg";
+    const rules = await withPg(deps, readRules);
     if (!opts.dryRun) {
-      stage = "pg";
       const state = await withPg(deps, (client) => readExisting(client, opts.from, opts.to));
       if (opts.to >= state.today) throw new UsageError("--to must be before today (PostgreSQL clock)");
       existing = state.days;
@@ -299,7 +384,28 @@ export async function run(argv, overrides = {}) {
     const clock = await fetchClock(his);
     if (opts.to >= clock.today) throw new UsageError("--to must be before today (HOSxP clock)");
     const yesterday = addDays(clock.today, -1);
+
+    const days = [];
+    for (let day = opts.from; day <= opts.to; day = addDays(day, 1)) if (!existing.has(day)) days.push(day);
+    const refused = await preflight(his, days, yesterday);
+    for (const r of refused) deps.log(`preflight REFUSED ${r}`);
+    if (refused.length > 0) {
+      deps.logError(`${stamp()} backfill STOPPED: preflight refused ${refused.length} query plan(s); nothing was read or written`);
+      return 1;
+    }
+    deps.log(`preflight ok: ${new Set(days.map((d) => chunkEnd(d, yesterday))).size} route window(s), ${days.length} day(s)`);
     const names = await fetchDepartmentNames(his);
+    const { merge, ignored } = checkMergeRules(rules, names);
+    if (REQUIRED_MERGES.some(([from, to]) => merge.get(from) !== to)) {
+      throw new UsageError("refused: a merge rule of db/014 is not valid (scripts/lib/hosxp-opd.mjs checkMergeRules)");
+    }
+    deps.log(`merge rules: ${merge.size}${ignored ? ` (${ignored} ignored: MERGE_RULES_IGNORED)` : ""}`);
+    /** Stops the run (nothing more read or written): exit 1. */
+    const brake = (what, ms, limit) => {
+      summary();
+      deps.logError(`${stamp()} backfill STOPPED at ${at}: ${what} took ${Math.round(ms)} ms (limit ${limit} ms); HOSxP may be busy`);
+      return 1;
+    };
 
     let window = null; // { end, clinics, route } of the current chunk
     for (let day = opts.from; day <= opts.to; day = addDays(day, 1)) {
@@ -317,13 +423,29 @@ export async function run(argv, overrides = {}) {
       stage = "his";
       const end = chunkEnd(day, yesterday);
       if (window?.end !== end) {
-        // the date of fetchRoutes is exclusive: 28 days ending WITH `end`
-        const r = await fetchRoutes(his, addDays(end, 1));
+        // the date of fetchRoutes is exclusive: 28 days ending WITH `end`;
+        // it checks the plans first and throws HIS_ROUTES_SLOW over the limit
+        const t0 = deps.clock();
+        let r;
+        try {
+          r = await fetchRoutes(his, addDays(end, 1), { maxMs: ROUTES_LIMIT_MS, clock: deps.clock, merge });
+        } catch (err) {
+          if (err instanceof SyncError && err.code === "HIS_ROUTES_SLOW") return brake("the routes", deps.clock() - t0, ROUTES_LIMIT_MS);
+          throw err;
+        }
+        const routesMs = deps.clock() - t0;
+        slowest.routes = Math.max(slowest.routes, routesMs);
+        deps.log(`routes ${addDays(end, -27)}..${end}: ${Math.round(routesMs)} ms`);
         if (r.clinics.size === 0) throw new SyncError("ROUTES_EMPTY");
         window = { end, clinics: r.clinics, route: new Map(r.routes.map((x) => [x.fromDep, x.clinicCode])) };
       }
-      const visits = await fetchVisits(his, day);
+      await checkVisitsPlan(his, day);
+      const t0 = deps.clock();
+      const visits = await fetchVisits(his, day, merge);
       const ovstCount = await fetchVisitCount(his, day);
+      const readMs = deps.clock() - t0;
+      slowest.day = Math.max(slowest.day, readMs);
+      if (readMs > DAY_LIMIT_MS) return brake("the read of the day", readMs, DAY_LIMIT_MS);
 
       stage = "compute";
       const clinicSet = clinicSetOf(window.clinics, visits);
@@ -345,7 +467,7 @@ export async function run(argv, overrides = {}) {
         count.skipped += 1;
         deps.log(`${day} exists: skipped`);
       } else {
-        deps.log(`${day} ${result}${verdict.reason ? ` (${verdict.reason})` : ""}: clinics=${rows.length} originRows=${originRows} ${totalsText(totals)}`);
+        deps.log(`${day} ${result}${verdict.reason ? ` (${verdict.reason})` : ""}: clinics=${rows.length} originRows=${originRows} ${totalsText(totals)}; read=${Math.round(readMs)} ms`);
         if (result === "empty") count.empty += 1;
         else if (result === "check") checks.push(`${day} ${verdict.reason} (read=${visits.length} ovst=${ovstCount})`);
         else {
@@ -355,11 +477,7 @@ export async function run(argv, overrides = {}) {
           const m = months.get(month);
           m.days += 1;
           addTotals(m, totals);
-          for (const r of rows) {
-            const c = clinics.get(r.clinic) ?? { name: r.name, seen: 0 };
-            c.seen += r.seen;
-            clinics.set(r.clinic, c);
-          }
+          for (const r of rows) clinics.set(r.clinic, (clinics.get(r.clinic) ?? 0) + r.seen);
         }
       }
       at = null;

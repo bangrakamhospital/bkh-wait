@@ -4,6 +4,7 @@ import { isWaitDbConfigured, WaitDbConfigError, withPgTransaction } from "@/lib/
 import { ApiError } from "@/lib/http";
 
 import { FLOW_DEFS } from "./flow";
+import { SHOWN_BY_CATALOG } from "./shown";
 import { mean, median, mergeSorted, percentile, roundOrNull, segment } from "./stats";
 import type { ClinicWait, OpdBoard, OpdFlow, OpdHourPoint } from "./types";
 
@@ -16,8 +17,8 @@ export { mean, median, mergeSorted, percentile, segment } from "./stats";
  * overrides (view wait.opd_clinic_catalog). HOSxP definitions:
  * scripts/lib/hosxp-opd.mjs; contract: docs/api.md "OPD".
  *
- * - Hidden clinics (opd_clinic_config.visible = false) appear nowhere:
- *   not in clinics, hourly or totals.
+ * - Hidden clinics (opd_clinic_config.visible = false) and merged ones
+ *   (merge_into, shown.ts) appear nowhere: not in clinics, hourly or totals.
  * - Medians are exact over any set of clinics: opd_state.wait_minutes keeps
  *   the (anonymous, sorted) waits of each clinic.
  * - stale: between 06:15 and 20:30 Asia/Bangkok the cron runs every 5 min,
@@ -100,7 +101,7 @@ async function buildBoard(): Promise<OpdBoard> {
                 s.longest_screen_wait_minutes
            FROM opd_state s
            JOIN opd_clinic_catalog c ON c.clinic_code = s.clinic_code
-          WHERE c.visible AND (c.active OR s.visits_today > 0 OR s.waiting_now > 0)
+          WHERE ${SHOWN_BY_CATALOG} AND (c.active OR s.visits_today > 0 OR s.waiting_now > 0)
           ORDER BY c.sort_order, s.visits_today DESC, s.clinic_code`,
       );
       const hours = await tx.query<HourRow>(
@@ -109,7 +110,7 @@ async function buildBoard(): Promise<OpdBoard> {
                 sum(h.screen_wait_sum)::int AS screen_wait_sum, sum(h.screen_wait_n)::int AS screen_wait_n
            FROM opd_hourly h
            JOIN opd_clinic_catalog c ON c.clinic_code = h.clinic_code
-          WHERE h.visit_date = $1::date AND c.visible
+          WHERE h.visit_date = $1::date AND ${SHOWN_BY_CATALOG}
           GROUP BY h.hour`,
         [last.his_today],
       );
