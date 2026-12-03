@@ -52,11 +52,11 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
 
       <HistoryStepsOverview data={data} />
 
-      <HistoryRoomOriginsProvider key={baseQuery} baseQuery={baseQuery}>
+      <HistoryRoomOriginsProvider key={`steps:${baseQuery}`} baseQuery={baseQuery}>
         <HistoryStepsByClinic clinics={data.clinics} daysWithoutSteps={data.daysWithoutSteps} />
       </HistoryRoomOriginsProvider>
 
-      <HistoryOriginsSection key={baseQuery} baseQuery={baseQuery} />
+      <HistoryOriginsSection key={`origins:${baseQuery}`} baseQuery={baseQuery} />
 
       <HistoryStepsDefinitions />
 
