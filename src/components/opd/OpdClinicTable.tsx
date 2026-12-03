@@ -3,6 +3,8 @@ import { Users } from "lucide-react";
 import type { ClinicWait, OpdBoard, WaitSegment } from "@/lib/opd/types";
 import { fmtNum, fmtPct, waitTone } from "../format";
 import { Badge, Card, EmptyState } from "../ui";
+import { OpdRoomOriginsProvider } from "./OpdRoomOrigins";
+import { RoomButton } from "./StaffData";
 import { OpdWaitersProvider, WaitersTrigger, type WaiterFilter } from "./OpdWaiters";
 
 const cell = "py-2 pr-3 text-right tabular-nums";
@@ -77,12 +79,13 @@ function FillNote({ label, s }: { label: string; s: WaitSegment }) {
   );
 }
 
-export function OpdClinicTable({ clinics, totals }: { clinics: ClinicWait[]; totals: OpdBoard["totals"] }) {
+export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[]; totals: OpdBoard["totals"]; asOf: string }) {
   const doctors = clinics.reduce((s, c) => s + c.doctorsActive, 0);
   // Clinics that saw patients but recorded no screening time (no OPD-SCREEN before the doctor).
   const noScreen = clinics.filter((c) => c.seenToday > 0 && c.screenToDoctor.n + c.screenToDoctor.excluded === 0);
   return (
     <OpdWaitersProvider>
+      <OpdRoomOriginsProvider asOf={asOf}>
       <Card title="ระยะเวลารอคอยรายแผนก (นาที)">
         {clinics.length === 0 ? (
           <EmptyState message="ยังไม่มีข้อมูลผู้ป่วยนอกวันนี้" />
@@ -136,7 +139,9 @@ export function OpdClinicTable({ clinics, totals }: { clinics: ClinicWait[]; tot
               <tbody>
                 {clinics.map((c) => (
                   <tr key={c.clinicCode} className="border-b border-brand-50">
-                    <td className="py-2 pr-3">{c.clinicName}</td>
+                    <td className="py-2 pr-3">
+                      <RoomButton clinicCode={c.clinicCode} clinicName={c.clinicName} />
+                    </td>
                     <td className={`${cell} font-medium`}>
                       <WaitersCell c={c} filter="all" what="ผู้ที่ยังไม่พบแพทย์" value={c.waitingNow}>
                         {fmtNum(c.waitingNow)}
@@ -228,6 +233,7 @@ export function OpdClinicTable({ clinics, totals }: { clinics: ClinicWait[]; tot
           </div>
         )}
       </Card>
+      </OpdRoomOriginsProvider>
     </OpdWaitersProvider>
   );
 }
