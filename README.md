@@ -339,6 +339,19 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 016 (more merged clinics):
+- 016 merges `009`, `022` and `035` into `001`, like 017 / 019 (few
+  patients; the hospital decided on 2026-12-03). It also deletes the rows
+  of 2025-10-01 .. 2025-11-30 in `opd_daily`, `opd_hourly` and
+  `opd_daily_origin`: the backfill wrote them that day, before the rules
+  existed. Migrate first: the running worker and web app read the rules
+  at once (`merge rules 5`). Then update the code (the backfill now
+  requires the five rules), backfill 2025-10 and 2025-11 again, and run
+  `sync-opd.mjs --resteps=N` for the stored days since 2026-10-27.
+- Rollback: remove the three rules ("Merge a clinic into another"); the
+  deleted days can be backfilled again or restored from the backup made
+  before the backfill.
+
 Upgrade notes for 015 (HOSxP query safety) and 014 (merged clinics):
 - Deploy both together; **this version is the minimum code for the OPD
   history backfill** (older code is not protected against slow queries and
@@ -661,9 +674,9 @@ Fills past days (from 2025-10-01) that have no `opd_daily` row yet. It
 `sync_run`, so the "last sync" of the board does not change). It needs
 migrations 011 to 015 **and the code that came with 015** (or later), see
 "Upgrade notes for 015". Every run, dry runs included, reads the merge
-rules of db/014 from PostgreSQL first and refuses to start (exit 2) unless
-`017` and `019` are merged into `001`; the log has only their number
-(`merge rules: 2`). Days with any `opd_daily` row are never touched.
+rules of db/014 and db/016 from PostgreSQL first and refuses to start
+(exit 2) unless `017`, `019`, `009`, `022` and `035` are merged into `001`;
+the log has only their number (`merge rules: 5`). Days with any `opd_daily` row are never touched.
 
 **HOSxP is the hospital's live server: every run needs the hospital's
 approval, and a run of more than 31 days (`--max-days=N`, up to 366),
