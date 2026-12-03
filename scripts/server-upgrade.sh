@@ -18,7 +18,9 @@
 #       https://10.10.10.159:84/auth/callback when missing, generate
 #       AUTH_SECRET and WAIT_ACCESS_CODE_SECRET when missing
 #    2. npm ci
-#    3. preflight: both workers read HOSxP with .env.sync (--dry-run, no writes)
+#    3. preflight: the HOSxP statement limit is in force (sync-opd.mjs
+#       --check-his-limit, costs HOSxP 1 s; README "HOSxP query safety"),
+#       then both workers read HOSxP with .env.sync (--dry-run, no writes)
 #    4. migrations (npm run db:migrate; no-op when up to date)
 #    5. one bed sync now (fills bed_slot / bed_occupant without waiting 15 min)
 #    6. build
@@ -152,6 +154,10 @@ main() {
   npm ci --no-audit --no-fund || fail "2/10 npm ci"
 
   echo "==> 3/10 preflight: HOSxP read with .env.sync"
+  if [ -f scripts/sync-opd.mjs ] && grep -q -- '--check-his-limit' scripts/sync-opd.mjs; then
+    # exit 1: the server does not stop our statements -> roll back (README "Upgrade notes for 015")
+    node --env-file="$APP_DIR/.env.sync" scripts/sync-opd.mjs --check-his-limit || fail "3/10 HOSxP statement limit check"
+  fi
   node --env-file="$APP_DIR/.env.sync" scripts/sync-hosxp.mjs --dry-run > /dev/null || fail "3/10 bed dry run"
   if [ -f scripts/sync-opd.mjs ]; then
     node --env-file="$APP_DIR/.env.sync" scripts/sync-opd.mjs --dry-run > /dev/null || fail "3/10 OPD dry run"

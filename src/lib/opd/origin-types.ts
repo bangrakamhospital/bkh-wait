@@ -27,6 +27,8 @@ export type OriginAverage = { avgMinutes: number | null; n: number };
 /** One exam room + origin department, today (as of the last OPD sync). */
 export type LiveOrigin = {
   clinicCode: string;
+  /** The board's name (display name, else the HOSxP name). */
+  clinicName: string;
   /** "" when HOSxP has no origin department. */
   originCode: string;
   originName: string;
@@ -62,7 +64,7 @@ export type LiveOrigin = {
   offsite: number;
 };
 
-/** Body of GET /api/opd/origins. Only visible clinics, in board order; origins by most visits. */
+/** Body of GET /api/opd/origins. The board's clinics, in board order; origins by most visits. */
 export type LiveOrigins = {
   /** ISO time of the OPD sync; null when no origin data was synced today. */
   asOf: string | null;
@@ -72,6 +74,8 @@ export type LiveOrigins = {
 /** One exam room + origin department in the selected period. */
 export type HistoryOrigin = {
   clinicCode: string;
+  /** Display name, else the room's stored name of the latest day used. */
+  clinicName: string;
   originCode: string;
   originName: string;
   /** Never suppressed; same calculation as the six-line summary (docs/opd-history.md). */

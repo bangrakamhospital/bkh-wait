@@ -33,7 +33,51 @@
 //      error code only), exit code 1
 // Re-running is safe: every write is an upsert / replace.
 //
-// --dry-run: steps 1-2 without PostgreSQL (routes always read from HOSxP);
+// HOSxP safety (scripts/lib/hosxp.mjs "Query safety", README "HOSxP query
+// safety"), besides the server-side limit of every statement (10 s):
+// - Guard "opd" (db/015 his_guard, scripts/lib/pg-sync.mjs): a run reads
+//   HOSxP only after it took the guard; it keeps it for at most
+//   RUN_LEASE_MINUTES. Another run (cron overlap, a run by hand, or after
+//   a killed run) is skipped meanwhile: exit 0 for cron runs, 1 for runs
+//   with --backfill / --resegment / --resteps (they wait up to 1 min
+//   first). After a "heavy" failure (timeout, query killed, lost
+//   connection, budget used up) the next runs are skipped for 15, 30, then
+//   60 min, so a slow HOSxP is never asked again every 5 minutes. Skipped
+//   runs write nothing: the board shows "stale" after 15 min.
+// - HOSxP time per run: 60 s for cron runs, 10 min with those options.
+// - Routes are refreshed at most once per ROUTE_RETRY_MINUTES (guard
+//   "opd_routes", released when new routes are stored). If the refresh
+//   fails with a statement timeout, a refused query plan or when it takes
+//   longer than its limit (scripts/lib/hosxp-opd.mjs fetchRoutes), the run
+//   goes on with the stored routes while they are at most
+//   ROUTE_FALLBACK_MAX_HOURS old, and logs a line with "WARNING". Older or
+//   none: the run fails (ROUTES_UNAVAILABLE) without asking HOSxP again
+//   before the next allowed refresh. Partial routes are never stored.
+//   After a heavy refresh failure (statement timeout, too slow) the next
+//   refresh waits 60, 120, 240, then 360 min, and the run reads only what
+//   the board needs now (today); open earlier days, --backfill, --resegment
+//   and --resteps wait for a later run (with these options: exit 1). The
+//   connection is used further after a statement timeout: the server ended
+//   the statement and answered with an error, so the session is intact. A
+//   KILL QUERY by an administrator (HIS_QUERY_KILLED) ends the run instead.
+// - Nothing here stops a query on the server (the HOSxP account may only
+//   SELECT; we never send KILL): only the server's statement limit does.
+//   The client timeout and destroying the connection protect this process.
+// - --check-his-limit: deploy check, no PostgreSQL. EXPLAIN of today's
+//   route and visit queries through execute() with parameters, then
+//   SELECT SLEEP(3) with a 1 s statement limit (costs HOSxP 1 s). Exit 0
+//   only when the server stopped it within 2.5 s; 3 when a plan is refused;
+//   1 otherwise (then roll back: README "Upgrade notes for 015").
+//
+// Merged clinics (db/014, scripts/lib/hosxp-opd.mjs "Merged clinics"): the
+// rules are read from opd_clinic_config at the start of every run, the dry
+// run included, and applied to everything read from HOSxP and to the
+// stored routes. The ok line has their number; ignored rules give a
+// WARNING line (MERGE_RULES_IGNORED).
+//
+// --dry-run: steps 1-2 without the guard and without writing; PostgreSQL
+//   only for one read of the merge rules (routes always read from HOSxP;
+//   same statement limit, 2 min of HOSxP time);
 //   prints what would be written, plus an independent COUNT(*) of ovst to
 //   cross-check the flow total and the waiter COUNTS per clinic against the
 //   board (never an HN), and whether the origins add up to their clinics
@@ -82,8 +126,12 @@ import {
   fetchDoctorsActive,
   fetchRoutes,
   fetchVisitCount,
-  fetchVisits,
+  fetchVisits as fetchDayVisits,
   fetchWaiterDetails,
+  checkMergeRules,
+  mergeDep,
+  checkRoutePlans,
+  checkVisitsPlan,
   FLOW_BUCKETS,
   hisMs,
   isCounted,
@@ -92,14 +140,20 @@ import {
   waitStats,
 } from "./lib/hosxp-opd.mjs";
 import { clinicSetOf, dayRows, LOCK_KEY, writeDay, writeOrigins } from "./lib/opd-write.mjs";
-import { openPg, pgCode } from "./lib/pg-sync.mjs";
+import { backOffGuard, openPg, pgCode, readMergeRules, releaseGuard, tryGuard } from "./lib/pg-sync.mjs";
 
 const ROUTE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const ROUTE_FALLBACK_MAX_HOURS = 7 * 24;
+const ROUTE_RETRY_MINUTES = 60;
+const RUN_LEASE_MINUTES = 15;
+const STATEMENT_SECONDS = 10;
+/** Route refresh errors after which the stored routes are used (the connection still works). */
+const ROUTE_FALLBACK_CODES = /^HIS_(STATEMENT_TIMEOUT|ROUTES_SLOW|PLAN_[A-Z]+)$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const argv = process.argv.slice(2);
 if (argv.includes("--help") || argv.includes("-h")) {
-  console.log("usage: node --env-file=.env.sync scripts/sync-opd.mjs [--dry-run [--date=YYYY-MM-DD]] [--backfill=N] [--resegment=N] [--resteps=N]");
+  console.log("usage: node --env-file=.env.sync scripts/sync-opd.mjs [--dry-run [--date=YYYY-MM-DD]] [--backfill=N] [--resegment=N] [--resteps=N] | --check-his-limit");
   process.exit(0);
 }
 const dryRun = argv.includes("--dry-run");
@@ -144,13 +198,41 @@ function restepsProblem(visits, ovstCount, storedSeen) {
   return null;
 }
 
-async function readHis(his, { routesStored, openDays, backfillDays, resegmentDays, restepsDays }) {
+/**
+ * Routes of this run: refreshed when `refresh`, else the stored ones. A
+ * failed refresh falls back to the stored ones for ROUTE_FALLBACK_CODES.
+ * -> { routes, fresh, warning (error code or null) }
+ */
+async function readRoutes(his, today, { stored, refresh, merge }) {
+  if (!refresh) return { routes: stored, fresh: false, warning: null };
+  try {
+    return { routes: await fetchRoutes(his, today, { merge }), fresh: true, warning: null };
+  } catch (err) {
+    if (!stored || !(err instanceof SyncError) || !ROUTE_FALLBACK_CODES.test(err.code)) throw err;
+    return { routes: stored, fresh: false, warning: err.code, heavy: err.heavy };
+  }
+}
+
+/** Stored routes / clinics with the merge rules applied (they may be from before a rule). */
+function mergeStoredRoutes(stored, merge) {
+  if (!stored || merge.size === 0) return stored;
+  const clinics = new Map();
+  for (const [c, n] of stored.clinics) clinics.set(mergeDep(merge, c), (clinics.get(mergeDep(merge, c)) ?? 0) + n);
+  return { ...stored, clinics, routes: stored.routes.map((x) => ({ ...x, clinicCode: mergeDep(merge, x.clinicCode) })) };
+}
+
+async function readHis(his, { routesStored, refreshRoutes, mergeRules, openDays, backfillDays, resegmentDays, restepsDays }) {
   const clock = await fetchClock(his);
   const today = dateArg ?? clock.today;
   const names = await fetchDepartmentNames(his);
-  const routes = routesStored ?? (await fetchRoutes(his, today));
+  const { merge, ignored: mergeIgnored } = checkMergeRules(mergeRules, names);
+  const r = await readRoutes(his, today, { stored: mergeStoredRoutes(routesStored, merge), refresh: refreshRoutes, merge });
+  const routes = r.routes;
+  // after a heavy route failure: only what the board needs now
+  if (r.heavy) [openDays, backfillDays, resegmentDays, restepsDays] = [[], [], [], []];
+  const fetchVisits = (his, day) => fetchDayVisits(his, day, merge);
   const visits = await fetchVisits(his, today);
-  const doctors = dateArg ? new Map() : await fetchDoctorsActive(his, today);
+  const doctors = dateArg ? new Map() : await fetchDoctorsActive(his, today, merge);
   const countCheck = dryRun ? await fetchVisitCount(his, today) : null;
   const closing = [];
   for (const day of new Set([...openDays, ...backfillDays])) {
@@ -172,8 +254,8 @@ async function readHis(his, { routesStored, openDays, backfillDays, resegmentDay
     else restep.push({ day, visits: dayVisits });
   }
   return {
-    clock, today, names, routes, routesFresh: routesStored === null, visits, doctors, closing, reseg, restep,
-    restepSkipped, countCheck,
+    merge, mergeIgnored, clock, today, names, routes, routesFresh: r.fresh, routesWarning: r.warning, routesHeavy: Boolean(r.heavy), visits, doctors, closing, reseg,
+    restep, restepSkipped, countCheck,
   };
 }
 
@@ -312,6 +394,8 @@ function dryRunReport(h, s) {
     date: h.today,
     mode: s.nowMs === null ? "closed day" : "live",
     visitsRead: h.visits.length,
+    mergeRules: h.merge.size,
+    mergeRulesIgnored: h.mergeIgnored,
     offsiteVisits: h.visits.filter((v) => v.offsite).length,
     clinics: s.today
       .filter((r) => r.visits > 0 || r.e.waitingNow > 0)
@@ -389,13 +473,16 @@ async function readPgState(client) {
   const open = await client.query(
     "SELECT DISTINCT visit_date::text AS d FROM opd_daily WHERE finalized_at IS NULL ORDER BY 1",
   );
+  // the stored routes (also older ones: fallback) and their age
   const routeAge = await client.query("SELECT max(computed_at) AS at, count(*)::int AS n FROM opd_route");
   const at = routeAge.rows[0]?.at;
   let routesStored = null;
-  if (at && Date.now() - new Date(at).getTime() <= ROUTE_MAX_AGE_MS) {
+  if (at) {
     const r = await client.query("SELECT from_dep, clinic_code, visits, seen_share FROM opd_route");
     const c = await client.query("SELECT clinic_code, visits_28d FROM his_opd_clinic WHERE active");
     routesStored = {
+      at: new Date(at).toISOString(),
+      ageMs: Date.now() - new Date(at).getTime(),
       clinics: new Map(c.rows.map((x) => [x.clinic_code, Number(x.visits_28d)])),
       routes: r.rows.map((x) => ({ fromDep: x.from_dep, clinicCode: x.clinic_code, visits: Number(x.visits), share: Number(x.seen_share) })),
     };
@@ -533,6 +620,8 @@ async function writePg(client, h, s, startedAt) {
        SELECT x.d, x.c, x.v, x.s, now() FROM unnest($1::text[], $2::text[], $3::int[], $4::numeric[]) AS x(d, c, v, s)`,
       [r.map((x) => x.fromDep), r.map((x) => x.clinicCode), r.map((x) => x.visits), r.map((x) => x.share)],
     );
+    // the next refresh is due in 6 h (opd_route.computed_at), not after the retry pause
+    await releaseGuard(client, "opd_routes");
   }
 
   const [run] = (
@@ -673,21 +762,110 @@ async function logFailure(client, startedAt, code) {
   }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Takes the run guard; a run by hand waits up to 1 min for another run, never for a back-off. */
+async function takeRunGuard(client) {
+  for (let attempt = 1; ; attempt++) {
+    const g = await tryGuard(client, "opd", RUN_LEASE_MINUTES);
+    if (g.ok || g.failures > 0 || !manual || attempt >= 12) return g;
+    await sleep(5_000);
+  }
+}
+
+/** Which routes a (non dry) run may use and whether it may refresh them; throws ROUTES_UNAVAILABLE. */
+async function planRoutes(client, stored) {
+  if (stored && stored.ageMs <= ROUTE_MAX_AGE_MS) return { refreshRoutes: false, routesStored: stored };
+  const usable = stored && stored.ageMs <= ROUTE_FALLBACK_MAX_HOURS * 3_600_000 ? stored : null;
+  if ((await tryGuard(client, "opd_routes", ROUTE_RETRY_MINUTES)).ok) return { refreshRoutes: true, routesStored: usable };
+  if (!usable) throw new SyncError("ROUTES_UNAVAILABLE", "no usable routes and no refresh allowed yet");
+  return { refreshRoutes: false, routesStored: usable, waiting: true };
+}
+
+const manual = backfill > 0 || resegment > 0 || resteps > 0;
+
+/** --check-his-limit (header). -> exit code */
+async function checkHisLimit() {
+  let his = null;
+  try {
+    his = await openHis({ statementSeconds: 1, budgetMs: 30_000 });
+    const { today } = await fetchClock(his);
+    try {
+      await checkRoutePlans(his, today);
+      await checkVisitsPlan(his, today);
+      console.log(`${ts()} check: EXPLAIN through execute() ok, plans allowed (${today})`);
+    } catch (err) {
+      if (!(err instanceof SyncError) || !err.code.startsWith("HIS_PLAN_")) throw err;
+      console.error(`${ts()} check: plan refused (${err.code})`);
+      return 3;
+    }
+    const t0 = performance.now();
+    let result;
+    try {
+      const [row] = await his.query("SELECT SLEEP(:s) AS slept", { s: 3 });
+      result = `SLEEP returned ${Number(row?.slept)}`;
+      // SLEEP() returns 1 when it was interrupted
+      if (Number(row?.slept) !== 1) result += " (not stopped)";
+    } catch (err) {
+      result = err instanceof SyncError ? err.code : "ERROR";
+    }
+    const ms = Math.round(performance.now() - t0);
+    const ok = ms <= 2_500 && (result === "HIS_STATEMENT_TIMEOUT" || result === "SLEEP returned 1");
+    console.log(`${ts()} check: statement limit ${ok ? "OK" : "NOT IN FORCE"}: ${result} after ${ms} ms`);
+    return ok ? 0 : 1;
+  } catch (err) {
+    console.error(`${ts()} check FAILED: ${err instanceof SyncError ? err.code : `HIS_${errCode(err)}`}`);
+    return 1;
+  } finally {
+    if (his) await his.close();
+  }
+}
+
 async function main() {
   const startedAt = new Date();
   let client = null;
   let his = null;
   let stage = "his";
+  let guard = false;
+  let heavy = false;
   try {
-    let pgState = { openDays: [], routesStored: null, backfillDays: [], resegmentDays: [], restepsDays: [] };
-    if (!dryRun) {
+    let pgState = { openDays: [], routesStored: null, refreshRoutes: true, backfillDays: [], resegmentDays: [], restepsDays: [] };
+    if (dryRun) {
+      stage = "pg";
+      // the dry run reads only the merge rules from PostgreSQL
+      const pg = await openPg("bkh-wait-sync-opd-dry");
+      try {
+        pgState.mergeRules = await readMergeRules(pg);
+      } finally {
+        await pg.end().catch(() => {});
+      }
+    } else {
       stage = "pg";
       client = await openPg("bkh-wait-sync-opd");
+      const g = await takeRunGuard(client);
+      if (!g.ok) {
+        console.log(`${ts()} opd sync skipped: ${g.failures > 0 ? `HOSxP back-off after ${g.failures} slow or stopped run(s)` : "another run holds the guard"}`);
+        if (manual) process.exitCode = 1;
+        return;
+      }
+      guard = true;
       pgState = await readPgState(client);
+      pgState.mergeRules = await readMergeRules(client);
+      Object.assign(pgState, await planRoutes(client, pgState.routesStored));
+      if (pgState.waiting) {
+        console.error(`${ts()} opd sync WARNING: routes of ${pgState.routesStored.at} are used, a refresh is not allowed yet`);
+      }
     }
     stage = "his";
-    his = await openHis();
+    his = await openHis({ statementSeconds: STATEMENT_SECONDS, budgetMs: manual ? 600_000 : dryRun ? 120_000 : 60_000 });
     const h = await readHis(his, pgState);
+    if (h.mergeIgnored) console.error(`${ts()} opd sync WARNING: MERGE_RULES_IGNORED ${h.mergeIgnored} of ${pgState.mergeRules.length}`);
+    if (h.routesWarning) {
+      console.error(
+        `${ts()} opd sync WARNING: routes not refreshed (${h.routesWarning}), routes of ${h.routes.at} are used` +
+          (h.routesHeavy ? "; earlier days and extra options wait for a later run" : ""),
+      );
+    }
     const s = summarize(h);
     // RESTRICTED: HN / queue no. of the visits waiting now (db/010)
     const details = s.waiters.length ? await fetchWaiterDetails(his, s.waiters.map((x) => x.vn)) : new Map();
@@ -700,12 +878,17 @@ async function main() {
       return;
     }
     stage = "pg";
+    if (h.routesHeavy) {
+      await backOffGuard(client, "opd_routes", ROUTE_RETRY_MINUTES, 360);
+      if (manual) process.exitCode = 1;
+    }
     const { runId, stepsLeftOut } = await writePg(client, h, s, startedAt);
     const waiting = s.today.reduce((n, r) => n + r.e.waitingNow, 0);
     const seen = s.today.reduce((n, r) => n + r.seen, 0);
     console.log(
       `${ts()} opd sync ok: run ${runId}, ${h.today}, ${s.clinicSet.size} clinic(s), waiting ${waiting}, seen ${seen}, visits ${s.flow.total}, waiter rows ${h.waiterRows.length}` +
         (h.routesFresh ? ", routes refreshed" : "") +
+        (h.merge.size ? `, merge rules ${h.merge.size}` : "") +
         (h.closing.length ? `, finalized ${h.closing.map((c) => c.day).join(" ")}` : "") +
         (h.reseg.length ? `, resegmented ${h.reseg.length} day(s)` : "") +
         (resteps ? `, resteps ${h.restep.length} day(s)` : "") +
@@ -715,6 +898,7 @@ async function main() {
     );
   } catch (err) {
     const code = stage === "his" && !(err instanceof SyncError) ? `HIS_${errCode(err)}` : pgCode(err);
+    heavy = err instanceof SyncError && err.heavy;
     console.error(`${ts()} opd sync FAILED: ${code}${err instanceof SyncError && err.message !== code ? ` (${err.message})` : ""}`);
     if (client) {
       await client.query("ROLLBACK").catch(() => {});
@@ -723,8 +907,15 @@ async function main() {
     process.exitCode = 1;
   } finally {
     if (his) await his.close();
-    if (client) await client.end().catch(() => {});
+    if (client) {
+      if (guard) {
+        // the lease ends on its own if this fails
+        await (heavy ? backOffGuard(client, "opd") : releaseGuard(client, "opd")).catch(() => {});
+      }
+      await client.end().catch(() => {});
+    }
   }
 }
 
-await main();
+if (argv.includes("--check-his-limit")) process.exitCode = await checkHisLimit();
+else await main();

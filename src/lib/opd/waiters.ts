@@ -3,6 +3,7 @@ import "server-only";
 import { isWaitDbConfigured, withPgTransaction, WaitDbConfigError } from "@/lib/db/pg";
 import { ApiError } from "@/lib/http";
 
+import { SHOWN_BY_CATALOG } from "./shown";
 import type { ClinicWaiters, OpdWaiterStage } from "./waiter-types";
 
 /**
@@ -44,9 +45,9 @@ export async function getClinicWaiters(clinicCode: string, actor: string): Promi
       "SELECT finished_at FROM sync_run WHERE ok AND job = 'opd' ORDER BY finished_at DESC LIMIT 1",
     );
     if (!last) throw new ApiError(503, "SYNC_NOT_READY", "ยังไม่มีข้อมูลการรอพบแพทย์จากการซิงก์ HOSxP");
-    // Only clinics shown on the board (no audit row for unknown / hidden clinics).
+    // Only clinics shown on the board (no audit row for unknown / hidden / merged clinics).
     const [clinic] = await tx.query<{ clinic_name: string }>(
-      "SELECT clinic_name FROM opd_clinic_catalog WHERE clinic_code = $1 AND visible",
+      `SELECT c.clinic_name FROM opd_clinic_catalog c WHERE c.clinic_code = $1 AND ${SHOWN_BY_CATALOG}`,
       [clinicCode],
     );
     if (!clinic) throw new ApiError(404, "NOT_FOUND", "ไม่พบคลินิกนี้");

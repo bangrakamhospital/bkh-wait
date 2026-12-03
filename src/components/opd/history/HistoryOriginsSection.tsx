@@ -14,7 +14,7 @@ import {
   originLabel,
   originOptions,
   validOr,
-  type ClinicRef,
+  ROOM_NOTE,
   type Group,
 } from "../originFormat";
 import { FilterSelect, InternalNotice, RefreshButton, StaffBody, StaffSection, WarnText, useStaffFetch } from "../StaffData";
@@ -51,7 +51,7 @@ function apiUrl(baseQuery: string): string {
   return s ? `/api/opd/history/origins?${s}` : "/api/opd/history/origins";
 }
 
-export function HistoryOriginsSection({ baseQuery, clinics }: { baseQuery: string; clinics: ClinicRef[] }) {
+export function HistoryOriginsSection({ baseQuery }: { baseQuery: string }) {
   const [open, setOpen] = useState(false);
   return (
     <StaffSection
@@ -60,12 +60,12 @@ export function HistoryOriginsSection({ baseQuery, clinics }: { baseQuery: strin
       open={open}
       onToggle={() => setOpen((v) => !v)}
     >
-      <OriginsPanel baseQuery={baseQuery} clinics={clinics} />
+      <OriginsPanel baseQuery={baseQuery} />
     </StaffSection>
   );
 }
 
-function OriginsPanel({ baseQuery, clinics }: { baseQuery: string; clinics: ClinicRef[] }) {
+function OriginsPanel({ baseQuery }: { baseQuery: string }) {
   const { result, refreshing, reload } = useStaffFetch(apiUrl(baseQuery), "", isHistoryOrigins);
   const q = new URLSearchParams(baseQuery).toString();
   const loginNext = encodeURIComponent(q ? `/opd/history?${q}` : "/opd/history");
@@ -81,7 +81,7 @@ function OriginsPanel({ baseQuery, clinics }: { baseQuery: string; clinics: Clin
       >
         {(data) =>
           data.status === "ok" ? (
-            <OriginsContent data={data} clinics={clinics} />
+            <OriginsContent data={data} />
           ) : (
             <EmptyState message={data.message || "ไม่มีข้อมูลแยกตามแผนกต้นทางในช่วงนี้"} />
           )
@@ -114,11 +114,11 @@ function FewNote({ st }: { st: HistorySteps }) {
   return isFew(st) ? <span className="mt-1 block text-xs text-amber-900">{FEW_TEXT}</span> : null;
 }
 
-function OriginsContent({ data, clinics }: { data: OkData; clinics: ClinicRef[] }) {
+function OriginsContent({ data }: { data: OkData }) {
   const [clinicSel, setClinicSel] = useState(ALL);
   const [originSel, setOriginSel] = useState(ALL);
 
-  const rooms = clinicOptions(data.origins, clinics, "ทุกห้องตรวจ");
+  const rooms = clinicOptions(data.origins, "ทุกห้องตรวจ");
   const origins = originOptions(data.origins, "ทุกแผนกต้นทาง");
   const clinic = validOr(clinicSel, rooms);
   const origin = validOr(originSel, origins);
@@ -154,6 +154,7 @@ function OriginsContent({ data, clinics }: { data: OkData; clinics: ClinicRef[] 
         <FilterSelect label="ห้องตรวจ" value={clinic} onChange={setClinicSel} options={rooms} />
         <FilterSelect label="แผนกต้นทาง" value={origin} onChange={setOriginSel} options={origins} />
       </div>
+      <p className="text-sm text-slate-700">{ROOM_NOTE}</p>
 
       {data.origins.length === 0 ? (
         <EmptyState message="ไม่มีข้อมูลแยกตามแผนกต้นทางในช่วงนี้" />

@@ -39,18 +39,47 @@
 //   the same set as "beds in use". Patients without such a bed are only
 //   counted (occupiedNoBed), never placed on a bed.
 
+//
+// Query safety (this is a live hospital server; README "HOSxP query safety"):
+// - A client that gives up, or is killed, does NOT stop its query on the
+//   server. So the server must stop it: openHis() first sets
+//   max_statement_time (MariaDB, seconds) for the session, reads it back,
+//   and refuses to go on without it. It applies to prepared statements
+//   (execute()) too. The limit is at most STATEMENT_SECONDS, well below the
+//   client's CLIENT_TIMEOUT_MS, so the server normally stops first.
+// - The client's own timer covers prepare + execute (the `timeout` option
+//   of mysql2 covers only execute). After it fires, after a lost
+//   connection or any other error that is not an ordinary server answer,
+//   the connection is destroyed and never used again.
+// - budgetMs limits the total query time of one connection.
+// - close() never waits for a running query and never hangs.
+// - Errors have `heavy` = true when HOSxP may be busy with our query
+//   (timeout, killed query, lost connection, budget): do not just retry.
+// - This code never sends KILL (the HOSxP account may only read): the
+//   server limit is the ONLY thing that stops a statement on the server.
+//   The client timeout and destroying the socket only protect this process.
+// - After an ordinary server error (also 1969 statement timeout and 1317
+//   KILL QUERY) the server has ended the statement and the session is
+//   intact, so the connection may be used further; callers decide whether
+//   to go on (scripts/sync-opd.mjs: only for the board of today).
+
 import mysql from "mysql2/promise";
 
 export const STALE_ADMISSION_DAYS = 180;
-const QUERY_TIMEOUT_MS = 30_000;
+/** Highest (and default) limit of one statement, enforced by the server. */
+export const STATEMENT_SECONDS = 20;
+const CONNECT_TIMEOUT_MS = 10_000;
+const CLIENT_TIMEOUT_MS = 30_000;
+const CLOSE_TIMEOUT_MS = 2_000;
 const ENV_KEYS = ["HIS_HOST", "HIS_PORT", "HIS_USER", "HIS_PASSWORD", "HIS_DATABASE"];
 
 /** Thrown with a short code only; never carries host / user / password. */
 export class SyncError extends Error {
-  constructor(code, message = code) {
+  constructor(code, message = code, { heavy = false } = {}) {
     super(message);
     this.name = "SyncError";
     this.code = code;
+    this.heavy = heavy;
   }
 }
 
@@ -70,16 +99,91 @@ function hisConfig() {
   };
 }
 
+/** Rejects after `ms`. It does not stop the work: the caller must destroy the connection. */
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new SyncError("HIS_CLIENT_TIMEOUT", "HOSxP did not answer in time", { heavy: true })),
+      ms,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Closes the socket at once (destroy() of mysql2 only half-closes it, which can keep the process running). */
+function destroyConnection(conn) {
+  const stream = conn.connection?.stream;
+  try {
+    conn.destroy();
+  } catch {
+    // the socket is closed below
+  }
+  stream?.destroy?.();
+}
+
+/** Session setup. Throws unless the statement time limit is really in force. */
+async function setUpSession(conn, statementSeconds) {
+  try {
+    await conn.query(`SET SESSION max_statement_time = ${statementSeconds}`);
+  } catch (err) {
+    // 1193 unknown system variable (MySQL has no max_statement_time)
+    if (err?.errno === 1193) throw new SyncError("HIS_NO_STATEMENT_LIMIT", "HOSxP server has no max_statement_time");
+    throw err;
+  }
+  await conn.query("SET SESSION TRANSACTION READ ONLY");
+  const [rows] = await conn.query("SELECT @@SESSION.max_statement_time AS seconds");
+  const seconds = rows?.[0]?.seconds ?? null;
+  if (seconds === null || Number(seconds) !== statementSeconds) {
+    throw new SyncError("HIS_NO_STATEMENT_LIMIT", "max_statement_time is not in force");
+  }
+}
+
+/** A failed query -> SyncError with a short code. Never carries SQL, parameters or the server's message. */
+function queryError(err) {
+  if (err instanceof SyncError) return err;
+  const text = "HOSxP query failed";
+  switch (err?.errno) {
+    case 1969: // ER_STATEMENT_TIMEOUT (mysql2 has no name for it)
+      return new SyncError("HIS_STATEMENT_TIMEOUT", text, { heavy: true });
+    case 1317: // ER_QUERY_INTERRUPTED: KILL QUERY
+    case 1927: // ER_CONNECTION_KILLED
+      return new SyncError("HIS_QUERY_KILLED", text, { heavy: true });
+    default:
+      return new SyncError(`HIS_${errCode(err)}`, text, { heavy: !isServerAnswer(err) });
+  }
+}
+
+/** An ordinary error answer of the server, after which the connection can still be used. */
+function isServerAnswer(err) {
+  return Number.isInteger(err?.errno) && err.errno > 0 && !err.fatal && err.errno !== 1927;
+}
+
 /**
- * One read-only HOSxP connection (SET SESSION TRANSACTION READ ONLY before
- * anything else; the DB account should be SELECT-only as well).
+ * One read-only HOSxP connection (header "Query safety"; also SET SESSION
+ * TRANSACTION READ ONLY, and the DB account should be SELECT-only as well).
+ * statementSeconds: 1..STATEMENT_SECONDS. budgetMs: total query time.
+ * clientTimeoutMs / closeTimeoutMs are for tests.
  */
-export async function openHis() {
+export async function openHis({
+  statementSeconds = STATEMENT_SECONDS,
+  budgetMs = 120_000,
+  clientTimeoutMs = CLIENT_TIMEOUT_MS,
+  closeTimeoutMs = CLOSE_TIMEOUT_MS,
+} = {}) {
+  if (!Number.isInteger(statementSeconds) || statementSeconds < 1 || statementSeconds > STATEMENT_SECONDS) {
+    throw new SyncError("HIS_NOT_CONFIGURED", "statementSeconds is invalid");
+  }
   let conn;
+  let closed = false;
+  const kill = () => {
+    closed = true;
+    destroyConnection(conn);
+  };
   try {
     conn = await mysql.createConnection({
       ...hisConfig(),
-      connectTimeout: 10_000,
+      connectTimeout: CONNECT_TIMEOUT_MS,
       charset: "utf8mb4_unicode_ci",
       timezone: "+07:00",
       dateStrings: true,
@@ -87,23 +191,41 @@ export async function openHis() {
       multipleStatements: false,
       decimalNumbers: true,
     });
-    await conn.query("SET SESSION TRANSACTION READ ONLY");
+    // a connection that is lost between two queries (an 'error' event
+    // without a listener would stop the process)
+    conn.on("error", kill);
+    await withTimeout(setUpSession(conn, statementSeconds), clientTimeoutMs);
   } catch (err) {
-    if (conn) conn.destroy();
+    if (conn) kill();
     if (err instanceof SyncError) throw err;
     throw new SyncError(`HIS_${errCode(err)}`, "HOSxP connection failed");
   }
+  let usedMs = 0;
   return {
     async query(sql, params = {}) {
+      if (closed) throw new SyncError("HIS_CONNECTION_CLOSED", "HOSxP connection is closed", { heavy: true });
+      if (usedMs >= budgetMs) throw new SyncError("HIS_BUDGET", "HOSxP time budget used up", { heavy: true });
+      const start = performance.now();
       try {
-        const [rows] = await conn.execute({ sql, timeout: QUERY_TIMEOUT_MS }, params);
+        const [rows] = await withTimeout(conn.execute({ sql }, params), clientTimeoutMs);
         return rows;
       } catch (err) {
-        throw new SyncError(`HIS_${errCode(err)}`, "HOSxP query failed");
+        if (!isServerAnswer(err)) kill();
+        throw queryError(err);
+      } finally {
+        usedMs += performance.now() - start;
       }
     },
     async close() {
-      await conn.end().catch(() => conn.destroy());
+      if (closed) return;
+      closed = true;
+      try {
+        await withTimeout(conn.end(), closeTimeoutMs);
+        // let the server close the socket, but do not wait for it
+        setTimeout(() => destroyConnection(conn), closeTimeoutMs).unref();
+      } catch {
+        destroyConnection(conn);
+      }
     },
   };
 }

@@ -64,6 +64,36 @@
 //   saw a doctor at all (061 -> 001, 062 -> 047, 020 -> 064, 032 -> 030 ...;
 //   lab-only 007, dental 008, eye 018 have none: those visits normally
 //   never see a doctor).
+//   Counted in pieces of ROUTE_PIECE_DAYS days that are added up here, so
+//   one query never covers more than a few days. Any error or limit
+//   discards all pieces: partial routes are never returned.
+// - Query shape of fetchRoutes and fetchVisits (2026-12-01 MariaDB once
+//   materialised a derived table of 28 days of OPD-DOCTOR rows instead of
+//   the usual LATERAL plan): no derived tables. Every visit looks up its own
+//   rows with a correlated subquery whose WHERE has ONLY t.vn = o.vn; the
+//   other conditions are inside a CASE, so the optimizer has no other
+//   index condition to choose and nothing to materialise. A missing vn
+//   index is caught by the plan check (lib/plan-check.mjs, EXPLAIN only)
+//   that runs before the route pieces and before each day of the backfill.
+//   The server's statement limit (scripts/lib/hosxp.mjs) stops anything
+//   else.
+// - Merged clinics (db/014 opd_clinic_config.merge_into, e.g. two small
+//   clinics counted in a large exam room): a rule from -> to makes clinic
+//   `from` a part of `to` everywhere, applied in ONE place, right after
+//   reading HOSxP (mergeDep): the doctor exam clinic (docDep) and cur_dep
+//   of every visit (fetchVisits), the doctor clinic of the route counts
+//   (fetchRoutes: the share of a department is computed after the merge)
+//   and the active doctors (fetchDoctorsActive: the counts are added up, so
+//   a doctor who worked in both is counted twice). main_dep is NOT changed:
+//   it stays the origin and the route source. Rules come from PostgreSQL at
+//   the start of every run (checkMergeRules). One level only: a rule is
+//   ignored, counted and logged (MERGE_RULES_IGNORED) when its target is
+//   not a kskdepartment code, is a non-doctor point, is hidden (visible =
+//   false: its visits would vanish), is itself merged (chains and cycles:
+//   every rule of a chain or cycle whose target is merged), or is the
+//   clinic itself. The web app hides a clinic with merge_into set whether
+//   the rule is used or not, so an ignored rule hides its clinic.
+//   Counts only change from then on: stored days keep what they had.
 // - Route needs >= ROUTE_MIN_VISITS visits in the window (odd one-off
 //   main_dep codes get none). Queue clinic = a clinic that is the target of
 //   some route.
@@ -202,11 +232,24 @@
 // OPD point = a queue clinic (route target), a route source department, or
 // registration (023 medical records / 060 insurance).
 
+import { SyncError } from "./hosxp.mjs";
+import { planProblem, routePlan, VISITS_PLAN } from "./plan-check.mjs";
+
 export const ROUTE_DAYS = 28;
+/** Days per route query (a divisor of ROUTE_DAYS). */
+export const ROUTE_PIECE_DAYS = 4;
+if (ROUTE_DAYS % ROUTE_PIECE_DAYS !== 0) throw new Error("ROUTE_PIECE_DAYS must divide ROUTE_DAYS");
 export const ROUTE_MIN_SHARE = 0.5;
 export const ROUTE_MIN_VISITS = 5;
 export const STALE_WAIT_MINUTES = 480;
 export const MAX_WAIT_MINUTES = 720;
+/**
+ * Default time limit of one route refresh (all pieces and their plan
+ * checks). A soft limit, checked after each query: a single query is
+ * stopped by the server's statement limit. Normal refreshes took
+ * 0.6-0.9 s in all on the live server (2026-12).
+ */
+export const ROUTES_MAX_MS = 15_000;
 /** Segment waits above this (or negative) are impossible / stale: excluded and counted. */
 export const SEGMENT_MAX_MINUTES = 480;
 /** Origins: waits above this are over180 (ORIGIN_LONG_WAIT_MINUTES in src/lib/opd/origin-types.ts). */
@@ -254,6 +297,30 @@ const IN_HOSPITAL_SQL = "COALESCE(o.at_hospital, '') <> BINARY 'N'";
 const num = (v) => Number(v ?? 0);
 const code = (v) => (v === null || v === undefined ? "" : String(v).trim());
 
+/** No merged clinics. */
+export const NO_MERGE = new Map();
+/** A clinic code after the merge rules (header "Merged clinics"); "" stays "". */
+export const mergeDep = (merge, dep) => (dep && merge.has(dep) ? merge.get(dep) : dep);
+
+/**
+ * rules: [{ from, to, toHidden }] from opd_clinic_config (readMergeRules); names: fetchDepartmentNames().
+ * -> { merge: Map from -> to, ignored: number of rules left out }
+ */
+export function checkMergeRules(rules, names) {
+  const ok = /^[0-9A-Za-z]{1,3}$/;
+  const sources = new Set(rules.map((r) => r.from));
+  const merge = new Map();
+  let ignored = 0;
+  for (const { from, to, toHidden } of rules) {
+    const valid =
+      ok.test(from ?? "") && ok.test(to ?? "") && from !== to && names.has(to) && !toHidden &&
+      !NON_DOCTOR_DEPS.includes(to) && !NON_DOCTOR_DEPS.includes(from) && !sources.has(to);
+    if (valid) merge.set(from, to);
+    else ignored += 1;
+  }
+  return { merge, ignored };
+}
+
 /** "YYYY-MM-DD" -> VN prefix (Buddhist-era yyMMdd). */
 export function vnPrefix(date) {
   const [y, m, d] = date.split("-").map(Number);
@@ -285,40 +352,105 @@ export async function fetchDepartmentNames(his) {
   return out;
 }
 
-// First OPD-DOCTOR row per visit at a clinic, for the visits of [lo, hi).
-// MariaDB runs it as a LATERAL DERIVED table on ix_vn (EXPLAIN checked).
-const FIRST_DOCTOR = `
-  SELECT t.vn, t.depcode, t.service_begin_datetime AS b, t.service_end_datetime AS e,
-         ROW_NUMBER() OVER (PARTITION BY t.vn ORDER BY t.service_begin_datetime, t.ovst_service_time_id) AS rn
-    FROM ovst_service_time t
-   WHERE t.vn >= :lo AND t.vn < :hi
-     AND t.ovst_service_time_type_code = 'OPD-DOCTOR'
-     AND t.service_begin_datetime IS NOT NULL
-     AND t.depcode IS NOT NULL
-     AND NOT FIND_IN_SET(t.depcode, :nonDoctor)`;
+// First OPD-DOCTOR row of the visit at a clinic, as "depcode|begin|end"
+// (end '' when missing), or NULL: by begin, then id. Only for a vn in
+// [lo, hi) (one day). Datetimes contain no '#' or '|', depcodes neither.
+const FIRST_DOCTOR = `CASE WHEN o.vn >= :lo AND o.vn < :hi THEN
+           (SELECT SUBSTRING_INDEX(GROUP_CONCAT(
+                     CASE WHEN t.ovst_service_time_type_code = 'OPD-DOCTOR'
+                           AND t.service_begin_datetime IS NOT NULL
+                           AND NOT FIND_IN_SET(t.depcode, :nonDoctor)
+                          THEN CONCAT(t.depcode, '|', t.service_begin_datetime, '|', COALESCE(t.service_end_datetime, '')) END
+                     ORDER BY t.service_begin_datetime, t.ovst_service_time_id SEPARATOR '#'), '#', 1)
+              FROM ovst_service_time t
+             WHERE t.vn = o.vn)
+         END`;
+// its begin as DATETIME (NULL without a doctor exam)
+const FIRST_DOCTOR_BEGIN = `CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(${FIRST_DOCTOR}, '|', 2), '|', -1) AS DATETIME(6))`;
+
+// One row per visit (main_dep, first doctor clinic or NULL; no ids), header
+// "Route". The vn range is that of the whole window: a visit outside it
+// counts as not seen. Cutting the list at group_concat_max_len never
+// affects its first value.
+const ROUTE_SQL = `
+  SELECT o.main_dep,
+         CASE WHEN o.vn >= :lo AND o.vn < :hi THEN
+           (SELECT SUBSTRING_INDEX(GROUP_CONCAT(
+                     CASE WHEN t.ovst_service_time_type_code = 'OPD-DOCTOR'
+                           AND t.service_begin_datetime IS NOT NULL
+                           AND NOT FIND_IN_SET(t.depcode, :nonDoctor)
+                          THEN t.depcode END
+                     ORDER BY t.service_begin_datetime, t.ovst_service_time_id), ',', 1)
+              FROM ovst_service_time t
+             WHERE t.vn = o.vn)
+         END AS doc_dep
+    FROM ovst o
+   WHERE o.vstdate >= :from AND o.vstdate < :to
+     AND (o.main_dep IS NULL OR o.main_dep <> :er)
+     AND ${IN_HOSPITAL_SQL}`;
+
+/** Parameters of ROUTE_SQL for each piece of the ROUTE_DAYS days before `today`. */
+export function routePieces(today) {
+  const start = addDays(today, -ROUTE_DAYS);
+  const pieces = [];
+  for (let from = start; from < today; from = addDays(from, ROUTE_PIECE_DAYS)) {
+    pieces.push({
+      from,
+      to: addDays(from, ROUTE_PIECE_DAYS) < today ? addDays(from, ROUTE_PIECE_DAYS) : today,
+      lo: vnPrefix(start),
+      hi: vnPrefix(today),
+      nonDoctor: NON_DOCTOR_CSV,
+      er: ER_DEP,
+    });
+  }
+  return pieces;
+}
+
+/** EXPLAIN only (nothing is read): throws SyncError HIS_PLAN_* unless the plan is an expected one. */
+async function checkPlan(his, sql, params, expected) {
+  const problem = planProblem(await his.query(`EXPLAIN ${sql}`, params), expected);
+  if (problem) throw new SyncError(`HIS_PLAN_${problem}`, "query plan refused");
+}
+
+/** Checks the plans of all route queries of fetchRoutes(his, today). */
+export async function checkRoutePlans(his, today) {
+  for (const piece of routePieces(today)) await checkPlan(his, ROUTE_SQL, piece, routePlan(ROUTE_PIECE_DAYS));
+}
+
+/** Checks the plan of fetchVisits(his, date). */
+export async function checkVisitsPlan(his, date) {
+  await checkPlan(his, VISITS_SQL, visitsParams(date), VISITS_PLAN);
+}
 
 /**
- * Clinics + routes from the ROUTE_DAYS days before `today`.
+ * Clinics + routes from the ROUTE_DAYS days before `today`, or an error:
+ * a refused plan (checked before anything is read), a failed piece, or
+ * HIS_ROUTES_SLOW when it takes more than maxMs, also when all pieces
+ * succeeded. Never a part of the window.
  * -> { clinics: Map<code, firstDoctorVisits>, routes: [{ fromDep, clinicCode, visits, share }] }
  */
-export async function fetchRoutes(his, today) {
-  const from = addDays(today, -ROUTE_DAYS);
-  const rows = await his.query(
-    `SELECT o.main_dep, d.depcode AS doc_dep, COUNT(*) AS n
-       FROM ovst o
-       LEFT JOIN (${FIRST_DOCTOR}) d ON d.vn = o.vn AND d.rn = 1
-      WHERE o.vstdate >= :from AND o.vstdate < :today
-        AND (o.main_dep IS NULL OR o.main_dep <> :er)
-        AND ${IN_HOSPITAL_SQL}
-      GROUP BY o.main_dep, d.depcode`,
-    { from, today, lo: vnPrefix(from), hi: vnPrefix(today), nonDoctor: NON_DOCTOR_CSV, er: ER_DEP },
-  );
+export async function fetchRoutes(his, today, { maxMs = ROUTES_MAX_MS, clock = () => performance.now(), merge = NO_MERGE } = {}) {
+  const start = clock();
+  const checkTime = () => {
+    if (clock() - start > maxMs) throw new SyncError("HIS_ROUTES_SLOW", "route queries took too long", { heavy: true });
+  };
+  await checkRoutePlans(his, today);
+  checkTime();
+  const counts = new Map(); // "main_dep|doc_dep" -> { dep, doc, n }
+  for (const piece of routePieces(today)) {
+    for (const r of await his.query(ROUTE_SQL, piece)) {
+      const dep = code(r.main_dep);
+      const doc = mergeDep(merge, code(r.doc_dep));
+      const key = `${dep}|${doc}`;
+      const c = counts.get(key);
+      if (c) c.n += 1;
+      else counts.set(key, { dep, doc, n: 1 });
+    }
+    checkTime();
+  }
   const clinics = new Map();
   const byDep = new Map(); // main_dep -> { visits, seen, top: Map<clinic, n> }
-  for (const r of rows) {
-    const dep = code(r.main_dep);
-    const doc = code(r.doc_dep);
-    const n = num(r.n);
+  for (const { dep, doc, n } of counts.values()) {
     if (doc) clinics.set(doc, (clinics.get(doc) ?? 0) + n);
     if (!dep) continue;
     const e = byDep.get(dep) ?? { visits: 0, seen: 0, top: new Map() };
@@ -339,6 +471,33 @@ export async function fetchRoutes(his, today) {
   return { clinics, routes };
 }
 
+const VISITS_SQL = `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.main_dep, o.cur_dep, o.at_hospital,
+            (o.an IS NOT NULL AND o.an <> '') AS admitted,
+            EXISTS (SELECT 1 FROM ovst_service_time s
+                     WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN') AS screened,
+            ${FIRST_DOCTOR} AS doc_first,
+            (SELECT MAX(s.service_begin_datetime) FROM ovst_service_time s
+              WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN'
+                AND (${FIRST_DOCTOR_BEGIN} IS NULL OR s.service_begin_datetime <= ${FIRST_DOCTOR_BEGIN})) AS scr_at,
+            (SELECT SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(s.service_end_datetime, '')
+                      ORDER BY s.service_begin_datetime DESC, s.ovst_service_time_id DESC), ',', 1)
+               FROM ovst_service_time s
+              WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN'
+                AND s.service_begin_datetime <= ${FIRST_DOCTOR_BEGIN}) AS scr_end,
+            (SELECT MIN(x.rx_dispenser_datetime) FROM rx_dispenser_detail x
+              WHERE x.vn = o.vn AND x.rx_dispenser_type_id = :rxType) AS rx_at,
+            EXISTS (SELECT 1 FROM opitemrece r JOIN drugitems di ON di.icode = r.icode
+                     WHERE r.vn = o.vn) AS has_rx
+       FROM ovst o
+      WHERE o.vstdate = :d`;
+const visitsParams = (date) => ({
+  d: date,
+  lo: vnPrefix(date),
+  hi: vnPrefix(addDays(date, 1)),
+  nonDoctor: NON_DOCTOR_CSV,
+  rxType: RX_DISPENSE_TYPE,
+});
+
 /**
  * One row per visit of `date` — ALL ovst rows of the day, ER and off-site
  * included (er / offsite = true; isCounted() skips them) — coded fields only:
@@ -349,48 +508,30 @@ export async function fetchRoutes(his, today) {
  * optimizer scan an index in that order instead of using ix_vn. Cutting
  * the list at group_concat_max_len never affects its first value.
  */
-export async function fetchVisits(his, date) {
-  const rows = await his.query(
-    `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.main_dep, o.cur_dep, o.at_hospital,
-            (o.an IS NOT NULL AND o.an <> '') AS admitted,
-            EXISTS (SELECT 1 FROM ovst_service_time s
-                     WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN') AS screened,
-            d.depcode AS doc_dep, d.b AS doc_at, d.e AS doc_end,
-            (SELECT MAX(s.service_begin_datetime) FROM ovst_service_time s
-              WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN'
-                AND (d.b IS NULL OR s.service_begin_datetime <= d.b)) AS scr_at,
-            (SELECT SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(s.service_end_datetime, '')
-                      ORDER BY s.service_begin_datetime DESC, s.ovst_service_time_id DESC), ',', 1)
-               FROM ovst_service_time s
-              WHERE s.vn = o.vn AND s.ovst_service_time_type_code = 'OPD-SCREEN'
-                AND s.service_begin_datetime <= d.b) AS scr_end,
-            (SELECT MIN(x.rx_dispenser_datetime) FROM rx_dispenser_detail x
-              WHERE x.vn = o.vn AND x.rx_dispenser_type_id = :rxType) AS rx_at,
-            EXISTS (SELECT 1 FROM opitemrece r JOIN drugitems di ON di.icode = r.icode
-                     WHERE r.vn = o.vn) AS has_rx
-       FROM ovst o
-       LEFT JOIN (${FIRST_DOCTOR}) d ON d.vn = o.vn AND d.rn = 1
-      WHERE o.vstdate = :d`,
-    { d: date, lo: vnPrefix(date), hi: vnPrefix(addDays(date, 1)), nonDoctor: NON_DOCTOR_CSV, rxType: RX_DISPENSE_TYPE },
-  );
-  return rows.map((r) => ({
-    // join key for fetchWaiterDetails only: never log, print or store it
-    vn: code(r.vn),
-    regMs: r.reg_at ? hisMs(r.reg_at) : null,
-    mainDep: code(r.main_dep),
-    curDep: code(r.cur_dep),
-    er: code(r.main_dep) === ER_DEP,
-    offsite: code(r.at_hospital) === "N",
-    admitted: num(r.admitted) === 1,
-    screened: num(r.screened) === 1,
-    docDep: code(r.doc_dep) || null,
-    docMs: r.doc_at ? hisMs(r.doc_at) : null,
-    docEndMs: r.doc_end ? hisMs(r.doc_end) : null,
-    scrMs: r.scr_at ? hisMs(r.scr_at) : null,
-    scrEndMs: r.scr_end ? hisMs(r.scr_end) : null,
-    rxMs: r.rx_at ? hisMs(r.rx_at) : null,
-    hasRx: num(r.has_rx) === 1,
-  }));
+export async function fetchVisits(his, date, merge) {
+  if (!(merge instanceof Map)) throw new Error("fetchVisits needs the merge rules (NO_MERGE for none)");
+  const rows = await his.query(VISITS_SQL, visitsParams(date));
+  return rows.map((r) => {
+    const [docDep, docAt, docEnd] = r.doc_first === null || r.doc_first === undefined ? [] : String(r.doc_first).split("|");
+    return {
+      // join key for fetchWaiterDetails only: never log, print or store it
+      vn: code(r.vn),
+      regMs: r.reg_at ? hisMs(r.reg_at) : null,
+      mainDep: code(r.main_dep),
+      curDep: mergeDep(merge, code(r.cur_dep)),
+      er: code(r.main_dep) === ER_DEP,
+      offsite: code(r.at_hospital) === "N",
+      admitted: num(r.admitted) === 1,
+      screened: num(r.screened) === 1,
+      docDep: mergeDep(merge, code(docDep)) || null,
+      docMs: docAt ? hisMs(docAt) : null,
+      docEndMs: docEnd ? hisMs(docEnd) : null,
+      scrMs: r.scr_at ? hisMs(r.scr_at) : null,
+      scrEndMs: r.scr_end ? hisMs(r.scr_end) : null,
+      rxMs: r.rx_at ? hisMs(r.rx_at) : null,
+      hasRx: num(r.has_rx) === 1,
+    };
+  });
 }
 
 /** COUNT(*) FROM ovst of `date` (check that fetchVisits read every visit). */
@@ -404,7 +545,7 @@ export async function fetchVisitCount(his, date) {
  * (today's visits, not off-site). LEFT JOIN: rows without an ovst row
  * still count, and ovst is only looked up by vn.
  */
-export async function fetchDoctorsActive(his, date) {
+export async function fetchDoctorsActive(his, date, merge = NO_MERGE) {
   const rows = await his.query(
     `SELECT t.depcode, COUNT(DISTINCT t.doctor) AS n
        FROM ovst_service_time t
@@ -417,7 +558,12 @@ export async function fetchDoctorsActive(his, date) {
       GROUP BY t.depcode`,
     { lo: vnPrefix(date), hi: vnPrefix(addDays(date, 1)) },
   );
-  return new Map(rows.map((r) => [code(r.depcode), num(r.n)]));
+  const out = new Map();
+  for (const r of rows) {
+    const dep = mergeDep(merge, code(r.depcode));
+    out.set(dep, (out.get(dep) ?? 0) + num(r.n));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,97 @@
+// Allow-list check of MariaDB EXPLAIN output (pure). Used before the heavy
+// HOSxP queries of scripts/lib/hosxp-opd.mjs run. Anything that is not
+// expected is refused: an unknown table or select type (e.g. DERIVED or
+// MATERIALIZED, where a whole range would be materialised), a full table or
+// index scan, a lookup that does not go through the visit (vn), an unknown
+// Extra, a missing column, or too many estimated rows.
+// Index names are not checked: only what the index is used for matters, so
+// a renamed index does not stop the sync.
+//
+// Shapes as EXPLAIN shows them on the live server (MariaDB 10.11,
+// 2026-12): the visits of some days (PRIMARY o, range / ref), then one
+// DEPENDENT SUBQUERY per lookup, each by the visit (ref o.vn), and drugitems
+// by the icode of opitemrece. After a server upgrade or a changed query,
+// run EXPLAIN by hand (README "HOSxP query safety") and change them here
+// deliberately.
+
+/** Highest row estimate of one lookup by vn (normally 1 or 2). */
+export const MAX_LOOKUP_ROWS = 50;
+/**
+ * Highest estimate of the visits per day of the outer scan. EXPLAIN on the
+ * live server estimated up to about 2,300 a day (9,134 for 4 days); the
+ * estimates change with the statistics, so the margin is large. A scan
+ * that is not limited to the days estimates the whole table (millions).
+ */
+export const MAX_ROWS_PER_DAY = 6_000;
+
+const BY_VISIT = /(^|\.)o\.vn(,|$)/; // e.g. "bkhosxp.o.vn" or "bkhosxp.o.vn,const"
+const BY_ICODE = /(^|\.)r\.icode$/;
+
+/** Plan of a query over the visits of `days` days and lookups per visit. */
+const visitsPlan = (days, lookups) => ({ outerMaxRows: MAX_ROWS_PER_DAY * days, lookups });
+
+/** ROUTE_SQL over `days` days: one lookup (t). */
+export const routePlan = (days) => visitsPlan(days, [{ tables: ["t"], min: 1, max: 1 }]);
+
+/** VISITS_SQL (one day): lookups in ovst_service_time (t, s), rx (x), opitemrece (r) and drugitems (di). */
+export const VISITS_PLAN = visitsPlan(1, [
+  { tables: ["t", "s", "x", "r"], min: 4, max: 12 },
+  { tables: ["di"], min: 1, max: 1, ref: BY_ICODE, types: ["eq_ref"] },
+]);
+
+const EXTRAS = new Set([
+  "Using where",
+  "Using index",
+  "Using index condition",
+  "Using temporary",
+  "Using filesort",
+  "Using rowid filter",
+  "Rowid-ordered scan",
+]);
+
+/** "98" or "98 (10%)" (rowid filter) -> 98, else null. */
+function rowEstimate(rows) {
+  const m = /^(\d+)( \(\d+(\.\d+)?%\))?$/.exec(String(rows));
+  return m ? Number(m[1]) : null;
+}
+
+/** A plan row -> problem code or null. */
+function rowProblem(row, { types, ref, maxRows }) {
+  // "ref|filter": the same access with a rowid filter
+  if (!types.includes(String(row.type).replace(/\|filter$/, ""))) return "TYPE";
+  if (typeof row.key !== "string" || row.key === "") return "KEY";
+  if (ref && !(typeof row.ref === "string" && ref.test(row.ref))) return "REF";
+  const n = rowEstimate(row.rows);
+  if (n === null || n > maxRows) return "ROWS";
+  const extras = String(row.Extra ?? "").split(";").map((x) => x.trim()).filter(Boolean);
+  if (!extras.every((x) => EXTRAS.has(x))) return "EXTRA";
+  return null;
+}
+
+/**
+ * rows: EXPLAIN result; plan: routePlan(days) or VISITS_PLAN.
+ * -> null (allowed) or a short reason: FORMAT, SHAPE, TYPE, KEY, REF, ROWS or EXTRA.
+ */
+export function planProblem(rows, plan) {
+  if (!Array.isArray(rows) || rows.length === 0) return "FORMAT";
+  for (const row of rows) {
+    if (!row || typeof row !== "object") return "FORMAT";
+    // Extra may be NULL (MariaDB sends NULL for none), but the column must be there
+    for (const k of ["select_type", "table", "type", "rows", "Extra"]) if (!(k in row)) return "FORMAT";
+    if (typeof row.table !== "string" || typeof row.select_type !== "string") return "FORMAT";
+  }
+  const [outer, ...rest] = rows;
+  if (outer.select_type !== "PRIMARY" || outer.table !== "o") return "SHAPE";
+  const p = rowProblem(outer, { types: ["range", "ref"], maxRows: plan.outerMaxRows });
+  if (p) return p;
+  const counts = plan.lookups.map(() => 0);
+  for (const row of rest) {
+    const i = plan.lookups.findIndex((l) => l.tables.includes(row.table));
+    if (i < 0 || row.select_type !== "DEPENDENT SUBQUERY") return "SHAPE";
+    counts[i] += 1;
+    const l = plan.lookups[i];
+    const q = rowProblem(row, { types: l.types ?? ["ref", "eq_ref"], ref: l.ref ?? BY_VISIT, maxRows: MAX_LOOKUP_ROWS });
+    if (q) return q;
+  }
+  return plan.lookups.every((l, i) => counts[i] >= l.min && counts[i] <= l.max) ? null : "SHAPE";
+}
