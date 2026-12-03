@@ -49,7 +49,7 @@ export function OpdView({ board }: { board: OpdBoard }) {
         />
       </div>
 
-      <OpdClinicTable clinics={board.clinics} totals={t} />
+      <OpdClinicTable clinics={board.clinics} totals={t} asOf={board.asOf} />
 
       <OpdOriginsSection asOf={board.asOf} />
 

@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useId, useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, ShieldAlert } from "lucide-react";
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, ChevronDown, ChevronRight, FolderTree, RefreshCw, ShieldAlert, X } from "lucide-react";
 
 import { buttonGhostClass, LoadingState } from "../ui";
 
@@ -26,15 +26,36 @@ type Stored<T> = { url: string; version: string; result: StaffResult<T> };
  * is called; an older response never overwrites a newer one (AbortController). Mount
  * it only while the section is open: unmounting drops the data.
  */
-export function useStaffFetch<T>(url: string, tick: string, isValid: (d: unknown) => d is T) {
-  const [stored, setStored] = useState<Stored<T> | null>(null);
+export function useStaffFetch<T>(
+  url: string,
+  tick: string,
+  isValid: (d: unknown) => d is T,
+  options?: {
+    /** Data already loaded for this same url (e.g. a per-period cache): shown at once, no first fetch. */
+    seed?: T | null;
+    /** Called with every successful response (to fill that cache). */
+    onReady?: (data: T) => void;
+  },
+) {
+  const seed = options?.seed ?? null;
+  const onReady = useRef(options?.onReady);
+  useEffect(() => {
+    onReady.current = options?.onReady;
+  });
   const [manual, setManual] = useState(0);
   const version = `${tick}|${manual}`;
+  const [stored, setStored] = useState<Stored<T> | null>(() =>
+    seed !== null ? { url, version, result: { kind: "ready", data: seed } } : null,
+  );
+  const seededVersion = useRef(seed !== null ? version : null);
 
   useEffect(() => {
+    if (seededVersion.current === version) return;
     const ctl = new AbortController();
     const done = (result: StaffResult<T>) => {
-      if (!ctl.signal.aborted) setStored({ url, version, result });
+      if (ctl.signal.aborted) return;
+      setStored({ url, version, result });
+      if (result.kind === "ready") onReady.current?.(result.data);
     };
     (async () => {
       try {
@@ -230,5 +251,137 @@ export function WarnText({ children }: { children: ReactNode }) {
       <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden />
       <span>{children}</span>
     </p>
+  );
+}
+
+/** The room a dialog is opened for (public name and code only). */
+export type RoomTarget = { clinicCode: string; clinicName: string };
+
+const RoomOpenContext = createContext<((t: RoomTarget, from: HTMLElement) => void) | null>(null);
+
+/**
+ * Holds which room's dialog is open. `render` draws the dialog; it exists (and fetches)
+ * only while open, and closing it returns focus to the room button.
+ */
+export function RoomDialogProvider({
+  render,
+  children,
+}: {
+  render: (target: RoomTarget, close: () => void) => ReactNode;
+  children: ReactNode;
+}) {
+  const [state, setState] = useState<{ target: RoomTarget; from: HTMLElement } | null>(null);
+  const open = useCallback((t: RoomTarget, from: HTMLElement) => setState({ target: t, from }), []);
+  const from = state?.from;
+  const close = useCallback(() => {
+    setState(null);
+    from?.focus();
+  }, [from]);
+  return (
+    <RoomOpenContext.Provider value={open}>
+      {children}
+      {state ? render(state.target, close) : null}
+    </RoomOpenContext.Provider>
+  );
+}
+
+/** A room name that opens its origin-department dialog (staff). Plain text when there is no provider. */
+export function RoomButton({ clinicCode, clinicName }: RoomTarget) {
+  const open = useContext(RoomOpenContext);
+  if (!open) return <>{clinicName}</>;
+  return (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      aria-label={`ดูแยกตามแผนกต้นทางของ ${clinicName}`}
+      title="ดูแยกตามแผนกต้นทาง (เฉพาะเจ้าหน้าที่)"
+      onClick={(e) => open({ clinicCode, clinicName }, e.currentTarget)}
+      className="inline-flex cursor-pointer items-center gap-1 rounded text-left font-medium text-brand-800 underline decoration-dotted underline-offset-4 hover:text-brand-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+    >
+      {clinicName}
+      <FolderTree aria-hidden className="h-4 w-4 shrink-0 text-brand-600" />
+    </button>
+  );
+}
+
+const FOCUSABLE = 'a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Modal sheet: full screen on phones, wide on desktop; content scrolls inside. Esc / close button / backdrop close it. */
+export function StaffDialog({
+  title,
+  subtitle,
+  onClose,
+  children,
+}: {
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const closeBtn = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+
+  // Focus the close button, Esc closes, Tab stays inside, the page does not scroll behind it.
+  useEffect(() => {
+    closeBtn.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab" || !panel.current) return;
+      const items = panel.current.querySelectorAll<HTMLElement>(FOCUSABLE);
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = overflow;
+    };
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div className="absolute inset-0 bg-slate-900/40" aria-hidden onClick={onClose} />
+      <div
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="relative flex h-full w-full flex-col bg-surface shadow-xl sm:max-w-5xl"
+      >
+        <div className="flex items-start justify-between gap-2 border-b border-brand-100 px-4 py-3">
+          <div className="min-w-0">
+            <h2 id={titleId} className="text-lg font-semibold">
+              {title}
+            </h2>
+            {subtitle ? <p className="text-sm text-slate-700">{subtitle}</p> : null}
+          </div>
+          <button
+            ref={closeBtn}
+            type="button"
+            onClick={onClose}
+            className="shrink-0 rounded-md p-2 text-slate-600 hover:bg-brand-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+            aria-label="ปิด"
+          >
+            <X size={20} aria-hidden />
+          </button>
+        </div>
+        <div className="min-w-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">{children}</div>
+      </div>
+    </div>
   );
 }

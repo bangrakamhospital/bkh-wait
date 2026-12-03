@@ -1,5 +1,6 @@
 import type { HistoryClinic } from "@/lib/opd/history-types";
 import { Card } from "../../ui";
+import { RoomButton } from "../StaffData";
 import { StepsCardBody, StepsColGroup, StepsRowCells, StepsTableHead } from "./HistoryStepsParts";
 import {
   COUNT_EXPLAIN,
@@ -38,7 +39,7 @@ export function HistoryStepsByClinic({ clinics, daysWithoutSteps }: { clinics: H
                 {shown.map(({ c, state }) => (
                   <tr key={c.clinicCode}>
                     <th scope="row" className="px-1.5 py-2 text-left font-medium">
-                      {c.clinicName}
+                      <RoomButton clinicCode={c.clinicCode} clinicName={c.clinicName} />
                     </th>
                     <StepsRowCells st={c.serviceSteps} ok={state === "ok"} emptyText={SUPPRESSED_TEXT} />
                   </tr>
@@ -50,7 +51,9 @@ export function HistoryStepsByClinic({ clinics, daysWithoutSteps }: { clinics: H
           <ul className="grid gap-3 sm:grid-cols-2 lg:hidden">
             {shown.map(({ c, state }) => (
               <li key={c.clinicCode} className="rounded-md border border-brand-100 p-3">
-                <h3 className="text-base font-semibold">{c.clinicName}</h3>
+                <h3 className="text-base font-semibold">
+                  <RoomButton clinicCode={c.clinicCode} clinicName={c.clinicName} />
+                </h3>
                 <StepsCardBody st={c.serviceSteps} ok={state === "ok"} emptyText={SUPPRESSED_TEXT} />
               </li>
             ))}
