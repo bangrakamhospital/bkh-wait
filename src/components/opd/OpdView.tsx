@@ -1,5 +1,5 @@
 import type { OpdBoard } from "@/lib/opd/types";
-import { fmtNum, waitTone } from "../format";
+import { fmtNum, fmtWait, waitTone } from "../format";
 import { Card, StatTile } from "../ui";
 import { OpdClinicTable } from "./OpdClinicTable";
 import { OpdFlowSection } from "./OpdFlowSection";
@@ -8,6 +8,12 @@ import { OpdOriginsSection } from "./OpdOriginsSection";
 import { OpdSceneLoader } from "./OpdSceneLoader";
 
 const minutes = (n: number | null): string => (n === null ? "-" : fmtNum(Math.round(n)));
+/** Non-breaking spaces: a narrow tile wraps before "(", never inside it. */
+const keep = (s: string): string => s.replace(/ /g, " ");
+/** " (1 ชม. 10 นาที)" for 60 minutes or more, else "". */
+const hours = (n: number | null): string => (n === null || Math.round(n) < 60 ? "" : ` ${keep(`(${fmtWait(n)})`)}`);
+/** "93 นาที (1 ชม. 33 นาที)" */
+const minutesText = (n: number | null): string => (n === null ? "-" : `${keep(`${minutes(n)} นาที`)}${hours(n)}`);
 
 export function OpdView({ board }: { board: OpdBoard }) {
   const t = board.totals;
@@ -29,21 +35,21 @@ export function OpdView({ board }: { board: OpdBoard }) {
         <StatTile
           label="ซักประวัติ → พบแพทย์ (มัธยฐาน)"
           value={minutes(t.screenToDoctor.medianMinutes)}
-          unit="นาที"
+          unit={`นาที${hours(t.screenToDoctor.medianMinutes)}`}
           tone={t.screenToDoctor.medianMinutes === null ? "slate" : waitTone(t.screenToDoctor.medianMinutes)}
-          hint={`เฉลี่ย ${minutes(t.screenToDoctor.avgMinutes)} · P90 ${minutes(t.screenToDoctor.p90Minutes)} นาที (${fmtNum(t.screenToDoctor.n)} ราย)`}
+          hint={`เฉลี่ย ${minutesText(t.screenToDoctor.avgMinutes)} · P90 ${minutesText(t.screenToDoctor.p90Minutes)} · ${fmtNum(t.screenToDoctor.n)} ราย`}
         />
         <StatTile
           label="พบแพทย์ → รับยา (มัธยฐาน)"
           value={minutes(t.doctorToRx.medianMinutes)}
-          unit="นาที"
+          unit={`นาที${hours(t.doctorToRx.medianMinutes)}`}
           tone={t.doctorToRx.medianMinutes === null ? "slate" : waitTone(t.doctorToRx.medianMinutes)}
-          hint={`เฉลี่ย ${minutes(t.doctorToRx.avgMinutes)} · P90 ${minutes(t.doctorToRx.p90Minutes)} นาที (${fmtNum(t.doctorToRx.n)} ราย ที่รับยาแล้ว)`}
+          hint={`เฉลี่ย ${minutesText(t.doctorToRx.avgMinutes)} · P90 ${minutesText(t.doctorToRx.p90Minutes)} · ${fmtNum(t.doctorToRx.n)} ราย ที่รับยาแล้ว`}
         />
         <StatTile
           label="รอนานสุดขณะนี้ (หลังซักประวัติ)"
           value={t.longestScreenWaitMinutes === null ? "-" : fmtNum(Math.round(t.longestScreenWaitMinutes))}
-          unit="นาที"
+          unit={`นาที${hours(t.longestScreenWaitMinutes)}`}
           tone={t.longestScreenWaitMinutes === null ? "slate" : waitTone(t.longestScreenWaitMinutes)}
           hint="ผู้ที่ซักประวัติแล้วและยังรอพบแพทย์"
         />
