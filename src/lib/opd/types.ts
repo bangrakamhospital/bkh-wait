@@ -33,6 +33,13 @@ export type ClinicWait = {
   waitingNow: number;
   /** Of those, how many already passed screening (vital signs) and wait for the doctor room. */
   waitingForDoctor: number;
+  /**
+   * Of waitingForDoctor, how many wait for a lab result ("รอผลแลป"): the
+   * visit has a lab order with items whose report is not confirmed (db/018,
+   * scripts/lib/hosxp-opd.mjs "Lab pending"). null: not known (a sync by
+   * code from before db/018).
+   */
+  labWaiting: number | null;
   /** Minutes the longest-waiting current patient has waited (registration → now). */
   longestWaitMinutes: number;
   /** Patients who saw a doctor today. */
@@ -53,6 +60,12 @@ export type ClinicWait = {
   doctorToRx: WaitSegment;
   /** Longest wait since screening among patients waiting now who were screened (null: none). */
   longestScreenWaitMinutes: number | null;
+  /**
+   * The patient with longestScreenWaitMinutes waits for a lab result (on a
+   * tie: one of them does). null when longestScreenWaitMinutes is null or
+   * not known.
+   */
+  longestScreenWaitLab: boolean | null;
   /**
    * Rough wait for the doctor after screening now: waitingForDoctor at the
    * pace of the last hour (null when nobody was seen in the last hour).
@@ -114,6 +127,8 @@ export type OpdBoard = {
   totals: {
     waitingNow: number;
     waitingForDoctor: number;
+    /** Sum over the clinics; null when any clinic's labWaiting is null. */
+    labWaiting: number | null;
     seenToday: number;
     /** Registration → doctor (kept for compatibility). */
     avgWaitMinutes: number | null;
@@ -123,6 +138,8 @@ export type OpdBoard = {
     screenToDoctor: WaitSegment;
     doctorToRx: WaitSegment;
     longestScreenWaitMinutes: number | null;
+    /** A clinic with the longest longestScreenWaitMinutes has longestScreenWaitLab true; null as there. */
+    longestScreenWaitLab: boolean | null;
   };
 };
 

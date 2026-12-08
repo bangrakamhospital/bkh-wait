@@ -456,6 +456,7 @@ only logged-in staff can read.
 | wait (seen) | doctor exam start − registration, minutes (negative → 0). Waits over 720 min (doctor screen opened on a later day) are left out of the averages. |
 | waiting now (`waitingNow`) | visit of today with a clinic, no doctor exam start yet, not admitted (`ovst.an` empty), `cur_dep` not pharmacy `013` / cashier `014` / home `999` / IPD `010` / ER `011`, and registered at most **480 min** ago (older ones are treated as stale — the patient left or the doctor never opened the screen). |
 | `waitingForDoctor` | of those: already screened (`OPD-SCREEN` row) or `cur_dep` is the clinic itself — waiting in front of the doctor room. |
+| `labWaiting` (db/018) | of `waitingForDoctor`: the visits waiting for a lab result (รอผลแลป) — at least one `lab_head` row of the visit with `item_count > 0`, `confirm_report <> 'Y'` and not rejected (`lab_perform_status_id <> 3`). Orders without items are the empty "master" orders that HOSxP links its split orders to; they are never confirmed and do not count. `null` when the last sync was made by code from before db/018. `totals.labWaiting` = the sum, `null` when any clinic's is `null`. Definition: `scripts/lib/hosxp-opd.mjs` "Lab pending". |
 | `longestWaitMinutes` | longest registration → now among `waitingNow` (0 when none) |
 | `seenToday`, `avg/median/p90WaitMinutes` | visits whose doctor exam start is today, at this clinic; wait stats over those (null when none) |
 | `seenLastHour` | doctor exam starts in the last 60 min |
@@ -484,6 +485,7 @@ segments below.
 | excluded | a value < 0 or > 480 min is left out of the statistics and counted in `excluded` (e.g. drugs handed over the next day) |
 | `WaitSegment` | `{ avgMinutes, medianMinutes, p90Minutes, n, excluded, base }`; `base` = `seenToday` (screen) or seen visits with a drug item (rx); fill rate = `(n + excluded) / base` |
 | `longestScreenWaitMinutes` | longest now − screen time among `waitingNow` visits that were screened (≤ 480 min); `null` when none |
+| `longestScreenWaitLab` (db/018) | a visit with that longest wait waits for a lab result (`labWaiting` rule; on a tie: any of them); `null` when `longestScreenWaitMinutes` is `null` or not known. `totals.longestScreenWaitLab`: of the clinic(s) with the overall longest wait |
 | `estimatedDoctorWaitMinutes` | `ceil(waitingForDoctor × 60 / seenLastHour)`, capped at 480: rough wait in front of the doctor room after screening; `null` when `seenLastHour = 0` |
 | `hourly[].avgScreenWaitMinutes` | mean `screenToDoctor` of those seen in that hour |
 
@@ -568,20 +570,20 @@ memoised 10 s per process. All minute values are whole minutes (rounded).
   "clinics": [
     {
       "clinicCode": "001", "clinicName": "ห้องตรวจโรคทั่วไป",
-      "waitingNow": 18, "waitingForDoctor": 9, "longestWaitMinutes": 175,
+      "waitingNow": 18, "waitingForDoctor": 9, "labWaiting": 3, "longestWaitMinutes": 175,
       "seenToday": 76, "avgWaitMinutes": 121, "medianWaitMinutes": 110, "p90WaitMinutes": 190,
       "doctorsActive": 2, "seenLastHour": 14, "estimatedWaitMinutes": 78,
       "screenToDoctor": { "avgMinutes": 46, "medianMinutes": 35, "p90Minutes": 85, "n": 74, "excluded": 0, "base": 76 },
       "doctorToRx": { "avgMinutes": 60, "medianMinutes": 48, "p90Minutes": 114, "n": 33, "excluded": 0, "base": 62 },
-      "longestScreenWaitMinutes": 96, "estimatedDoctorWaitMinutes": 39
+      "longestScreenWaitMinutes": 96, "longestScreenWaitLab": true, "estimatedDoctorWaitMinutes": 39
     }
   ],
   "hourly": [ { "hour": 8, "arrived": 120, "seen": 0, "avgWaitMinutes": null, "avgScreenWaitMinutes": null } ],
   "totals": {
-    "waitingNow": 60, "waitingForDoctor": 31, "seenToday": 290,
+    "waitingNow": 60, "waitingForDoctor": 31, "labWaiting": 8, "seenToday": 290,
     "avgWaitMinutes": 130, "medianWaitMinutes": 115, "p90WaitMinutes": 220, "longestWaitMinutes": 290,
     "screenToDoctor": { "…": "WaitSegment" }, "doctorToRx": { "…": "WaitSegment" },
-    "longestScreenWaitMinutes": 150
+    "longestScreenWaitMinutes": 150, "longestScreenWaitLab": false
   }
 }
 ```
@@ -632,7 +634,7 @@ memoised 10 s per process. All minute values are whole minutes (rounded).
 ### OPD waiters (staff only, HN): `GET /api/opd/waiters?clinic=001`
 
 Who is waiting in one clinic right now — for the /opd clinic table: a
-staff member clicks a clinic's "ยังไม่พบแพทย์ / รอซักประวัติ / รอพบแพทย์"
+staff member clicks a clinic's "ยังไม่พบแพทย์ / รอซักประวัติ / รอพบแพทย์ / รอผลแลป"
 count or "รอนานสุดขณะนี้" and finds the people who waited too long.
 Types: `src/lib/opd/waiter-types.ts` (`ClinicWaiters`, `OpdWaiter`).
 
@@ -647,20 +649,25 @@ Types: `src/lib/opd/waiter-types.ts` (`ClinicWaiters`, `OpdWaiter`).
       "registeredAt": "2026-11-27T01:35:00.000Z", "screenedAt": "2026-11-27T01:50:00.000Z",
       "minutesSinceRegistration": 380, "minutesSinceScreening": 305,
       "curDep": "061", "curDepName": "จุดซักประวัติตรวจโรคทั่วไป",
-      "labPending": true, "xrayOrdered": false }
+      "labPending": true, "labPendingSince": "2026-11-27T01:15:00.000Z", "xrayOrdered": false }
   ]
 }
 ```
 - Rows with `stale: false` are exactly the visits the board counts for the
   clinic: their number = `waitingNow`, those with `stage: "doctor"` =
-  `waitingForDoctor`, the largest `minutesSinceScreening` =
+  `waitingForDoctor`, those with `stage: "doctor"` and `labPending` =
+  `labWaiting`, the largest `minutesSinceScreening` =
   `longestScreenWaitMinutes` (same worker run, same rules: `listWaiters`
   in `scripts/lib/hosxp-opd.mjs`, checked by the worker's `--dry-run`).
 - `stale: true`: registered more than 8 h ago, not seen, not sent home /
   to pharmacy / admitted — not in the board counts; mostly visits left at a
   screening point without being closed.
-- `queueNo` = HOSxP `ovst.oqueue`. `labPending` = a lab order without a
-  confirmed report (not rejected). `xrayOrdered` = an X-ray request (not
+- `queueNo` = HOSxP `ovst.oqueue`. `labPending` = waiting for a lab result,
+  the rule of the board's `labWaiting` (db/018; before it: any lab order
+  without a confirmed report, empty master orders included).
+  `labPendingSince` (db/018) = the earliest order time
+  (`order_date` + `order_time`) of the pending orders; `null` when none is
+  pending, the time is missing, or the row was written by older code. `xrayOrdered` = an X-ray request (not
   cancelled); HOSxP here does not record when the film was taken.
 - Minutes are as of `asOf` (the OPD sync, every 5 min). Order: non-stale
   first, longest wait (since screening, else since registration) first.

@@ -10,7 +10,8 @@
 // Shapes as EXPLAIN shows them on the live server (MariaDB 10.11,
 // 2026-12): the visits of some days (PRIMARY o, range / ref), then one
 // DEPENDENT SUBQUERY per lookup, each by the visit (ref o.vn), and drugitems
-// by the icode of opitemrece (lab_head lb, db/017: checked 2026-12-08). After a server upgrade or a changed query,
+// by the icode of opitemrece (lab_head lb, db/017, and lab_head lp, db/018: checked
+// 2026-12-08, both ref on o.vn through the index on vn). After a server upgrade or a changed query,
 // run EXPLAIN by hand (README "HOSxP query safety") and change them here
 // deliberately.
 
@@ -35,12 +36,14 @@ export const routePlan = (days) => visitsPlan(days, [{ tables: ["t"], min: 1, ma
 
 /**
  * VISITS_SQL (one day): lookups in ovst_service_time (t, s), rx (x), opitemrece (r), drugitems (di)
- * and exactly one in lab_head (lb: has_lab, db/017), by the visit like the others.
+ * and exactly two in lab_head, each by the visit like the others: lb (has_lab, db/017) and
+ * lp (lab_pending, db/018).
  */
 export const VISITS_PLAN = visitsPlan(1, [
   { tables: ["t", "s", "x", "r"], min: 4, max: 12 },
   { tables: ["di"], min: 1, max: 1, ref: BY_ICODE, types: ["eq_ref"] },
   { tables: ["lb"], min: 1, max: 1 },
+  { tables: ["lp"], min: 1, max: 1 },
 ]);
 
 const EXTRAS = new Set([

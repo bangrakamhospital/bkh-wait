@@ -29,7 +29,7 @@ the same model:
 - **HN + queue number of today's OPD waiters** (`wait.opd_waiter`, db/010)
   for the /opd clinic table: staff click a clinic's waiting count or
   longest wait and see who is waiting, longest first, where they are now
-  and whether lab / X-ray is pending (`GET /api/opd/waiters`, function
+  and whether they wait for a lab result / have an X-ray (`GET /api/opd/waiters`, function
   `wait.opd_waiters_for_clinic`, audit action `opd_waiter.view`).
 
 Both are written only by the sync workers (write-only for role
@@ -339,6 +339,49 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
 - After the upgrade: sign in with a `WAIT_USERS` admin (or an
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
+
+Upgrade notes for 018 (waiting for a lab result, `/opd`):
+- 018 adds nullable columns: `opd_state.lab_waiting` (of
+  `waiting_for_doctor`, those with a pending lab; CHECK `<= waiting_for_doctor`),
+  `opd_state.longest_screen_wait_lab` and `opd_waiter.lab_pending_since`
+  (RESTRICTED like the rest of the row), and creates
+  `wait.opd_waiters_for_clinic` again with one more output column
+  (`lab_pending_since`; same audit row, `EXECUTE` for `bkh_wait_app` only).
+  The table grants of db/005 / db/010 cover the columns. Nothing is
+  computed by the migration. The old worker and web app work with 018 (they
+  leave the columns NULL; the new page shows "-" until the new worker has
+  run). The new worker needs 018 (without it: `PG_42703`, nothing
+  written), so **migrate first**.
+- Rule ("รอผลแลป", header "Lab pending" of `scripts/lib/hosxp-opd.mjs`): a
+  `lab_head` row of the visit with `item_count > 0`, `confirm_report <> 'Y'`
+  and not rejected. The waiter list's `labPending` ("Lab ค้างผล" before)
+  now follows the same rule: empty master orders (no items, never
+  confirmed) no longer mark a visit.
+- The visit query of the worker and the backfill gets one more lookup per
+  visit, `lab_head lp` by `vn` (EXPLAIN on the live server: `DEPENDENT
+  SUBQUERY`, `ref` on `o.vn` through the index on `vn`, 1 row). The plan
+  check now requires exactly this lookup next to `lb` (db/017): step 3/10 of
+  `server-upgrade.sh` (`--check-his-limit`) stops with exit 3 if the server
+  plans it otherwise; then roll back and send the EXPLAIN of `VISITS_SQL` to
+  the developers. The waiter details query no longer reads `lab_head`.
+- No stored day changes; no backfill or recount is needed.
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/018_opd_lab_waiting.sql
+npm run db:migrate                # must print "applying 018_opd_lab_waiting.sql ... ok"
+# 2. new code (step 3/10 checks the new visit plan before anything else reads HOSxP)
+bash scripts/server-upgrade.sh
+# 3. HOSxP only, no writes: waiters.allMatch true; labWaiting <= waitingForDoctor per clinic
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run | grep -E '"(allMatch|labWaiting|boardLabWaiting|waitingForDoctor)"'
+# 4. after the next cron run: no NULL left
+sudo -u postgres psql -d bkh_wait -c "SELECT count(*) FILTER (WHERE lab_waiting IS NULL) AS unknown, sum(lab_waiting) AS lab, sum(waiting_for_doctor) AS doctor FROM wait.opd_state"
+```
+
+- Rollback: the previous code, **keeping 018** (the old `db:migrate` only
+  warns that it has no file). The board then shows "-" in "รอผลแลป" until
+  the new code is back.
 
 Upgrade notes for 017 (total without lab, `/opd/history`):
 - 017 adds three nullable columns to `opd_daily`: `steps_nolab_n`,

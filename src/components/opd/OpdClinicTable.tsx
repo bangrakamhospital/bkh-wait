@@ -3,6 +3,7 @@ import { Users } from "lucide-react";
 import type { ClinicWait, OpdBoard, WaitSegment } from "@/lib/opd/types";
 import { fmtNum, fmtPct, waitTone } from "../format";
 import { Badge, Card, EmptyState } from "../ui";
+import { LabMark } from "./LabMark";
 import { OpdRoomOriginsProvider } from "./OpdRoomOrigins";
 import { RoomButton } from "./StaffData";
 import { OpdWaitersProvider, WaitersTrigger, type WaiterFilter } from "./OpdWaiters";
@@ -15,6 +16,9 @@ const waitingScreen = (x: { waitingNow: number; waitingForDoctor: number }) => M
 
 /** Share of the visits that should have both timestamps and do (0-100), null when there are none. */
 const fillPct = (s: WaitSegment): number | null => (s.base > 0 ? ((s.n + s.excluded) / s.base) * 100 : null);
+
+/** A count, or "-" when it is not known (a sync before db/018). */
+const countOrDash = (n: number | null): string => (n === null ? "-" : fmtNum(n));
 
 function WaitCell({ minutes }: { minutes: number | null }) {
   if (minutes === null) return <>-</>;
@@ -107,6 +111,9 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                     รอพบแพทย์
                   </th>
                   <th rowSpan={2} className={`${cell} align-bottom`}>
+                    รอผลแลป (คน)
+                  </th>
+                  <th rowSpan={2} className={`${cell} align-bottom`}>
                     พบแพทย์แล้ว
                   </th>
                   <th colSpan={4} className={`${groupHead} text-brand-700`}>
@@ -157,13 +164,21 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                         {fmtNum(c.waitingForDoctor)}
                       </WaitersCell>
                     </td>
+                    <td className={cell}>
+                      <WaitersCell c={c} filter="lab" what="ผู้รอพบแพทย์ที่รอผลแลป" value={c.labWaiting}>
+                        {countOrDash(c.labWaiting)}
+                      </WaitersCell>
+                    </td>
                     <td className={cell}>{fmtNum(c.seenToday)}</td>
                     <SegmentCells s={c.screenToDoctor} />
                     <SegmentCells s={c.doctorToRx} />
                     <td className={cell}>
-                      <WaitersCell c={c} filter="all" what="ผู้ที่รอนานสุด" value={c.waitingNow > 0 ? c.longestScreenWaitMinutes : null}>
-                        <WaitCell minutes={c.longestScreenWaitMinutes} />
-                      </WaitersCell>
+                      <span className="inline-flex items-center justify-end gap-1">
+                        <WaitersCell c={c} filter="all" what="ผู้ที่รอนานสุด" value={c.waitingNow > 0 ? c.longestScreenWaitMinutes : null}>
+                          <WaitCell minutes={c.longestScreenWaitMinutes} />
+                        </WaitersCell>
+                        {c.longestScreenWaitLab ? <LabMark /> : null}
+                      </span>
                     </td>
                     <td className={cell}>{fmtNum(c.doctorsActive)}</td>
                     <td className={cell}>
@@ -176,11 +191,15 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                   <td className={cell}>{fmtNum(totals.waitingNow)}</td>
                   <td className={cell}>{fmtNum(waitingScreen(totals))}</td>
                   <td className={cell}>{fmtNum(totals.waitingForDoctor)}</td>
+                  <td className={cell}>{countOrDash(totals.labWaiting)}</td>
                   <td className={cell}>{fmtNum(totals.seenToday)}</td>
                   <SegmentCells s={totals.screenToDoctor} />
                   <SegmentCells s={totals.doctorToRx} />
                   <td className={cell}>
-                    <WaitCell minutes={totals.longestScreenWaitMinutes} />
+                    <span className="inline-flex items-center justify-end gap-1">
+                      <WaitCell minutes={totals.longestScreenWaitMinutes} />
+                      {totals.longestScreenWaitLab ? <LabMark /> : null}
+                    </span>
                   </td>
                   <td className={cell}>{fmtNum(doctors)}</td>
                   <td className={cell}>-</td>
@@ -189,8 +208,8 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
             </table>
             <div className="mt-2 space-y-1 text-xs text-slate-500">
               <p>
-                <span className="font-medium text-slate-600">กดตัวเลขผู้ที่ยังไม่พบแพทย์ / รอซักประวัติ / รอพบแพทย์ / รอนานสุด</span>{" "}
-                เพื่อดูรายชื่อผู้รอ (HN, คิว, จุดที่อยู่, Lab/X-ray) เรียงตามเวลารอ เฉพาะเจ้าหน้าที่โรงพยาบาลที่เข้าสู่ระบบ
+                <span className="font-medium text-slate-600">กดตัวเลขผู้ที่ยังไม่พบแพทย์ / รอซักประวัติ / รอพบแพทย์ / รอผลแลป / รอนานสุด</span>{" "}
+                เพื่อดูรายชื่อผู้รอ (HN, คิว, จุดที่อยู่, แลป/X-ray) เรียงตามเวลารอ เฉพาะเจ้าหน้าที่โรงพยาบาลที่เข้าสู่ระบบ
                 การเปิดดูทุกครั้งถูกบันทึกไว้
               </p>
               <p>
@@ -203,6 +222,11 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                 <span className="font-medium text-slate-600">พบแพทย์ → รับยา</span> = เวลาแพทย์ปิดการตรวจ ถึงเวลาที่ห้องยาบันทึก
                 &quot;ผู้จ่ายยา&quot; (ส่งมอบยาให้ผู้ป่วย) นับเฉพาะผู้ที่พบแพทย์และมีรายการยา ระหว่างวันนับเฉพาะผู้ที่รับยาแล้ว ·{" "}
                 <FillNote label="วันนี้" s={totals.doctorToRx} />
+              </p>
+              <p>
+                <span className="font-medium text-slate-600">รอผลแลป</span> = ผู้รอพบแพทย์ที่มีแลปซึ่งยังไม่รายงานผล
+                (มีใบสั่งแลปของ visit นี้ที่ยังไม่ยืนยันผล ไม่นับใบสั่งที่ไม่มีรายการตรวจหรือถูก reject) นับอยู่ในรอพบแพทย์แล้ว ·{" "}
+                <LabMark /> ที่รอนานสุด = ผู้ที่รอนานสุดกำลังรอผลแลป
               </p>
               <p>
                 ราย = จำนวนที่คำนวณได้ / จำนวนที่ควรมีเวลาครบ · ตัดค่าติดลบหรือเกิน 8 ชั่วโมงออกจากสถิติ · รอนานสุดขณะนี้และคาดว่าจะรอ

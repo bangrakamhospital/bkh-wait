@@ -65,6 +65,9 @@ interface StateRow {
   rx_excluded: number;
   seen_with_rx: number;
   longest_screen_wait_minutes: number | null;
+  /** db/018; NULL from a sync by older code */
+  lab_waiting: number | null;
+  longest_screen_wait_lab: boolean | null;
 }
 
 interface HourRow {
@@ -98,7 +101,7 @@ async function buildBoard(): Promise<OpdBoard> {
         `SELECT s.clinic_code, c.clinic_name, s.waiting_now, s.waiting_for_doctor, s.longest_wait_minutes,
                 s.seen_today, s.visits_today, s.seen_last_hour, s.doctors_active, s.wait_minutes,
                 s.screen_wait_minutes, s.screen_excluded, s.rx_wait_minutes, s.rx_excluded, s.seen_with_rx,
-                s.longest_screen_wait_minutes
+                s.longest_screen_wait_minutes, s.lab_waiting, s.longest_screen_wait_lab
            FROM opd_state s
            JOIN opd_clinic_catalog c ON c.clinic_code = s.clinic_code
           WHERE ${SHOWN_BY_CATALOG} AND (c.active OR s.visits_today > 0 OR s.waiting_now > 0)
@@ -142,6 +145,7 @@ async function buildBoard(): Promise<OpdBoard> {
           clinicName: r.clinic_name,
           waitingNow: r.waiting_now,
           waitingForDoctor: r.waiting_for_doctor,
+          labWaiting: r.lab_waiting,
           longestWaitMinutes: r.longest_wait_minutes,
           seenToday: r.seen_today,
           avgWaitMinutes: roundOrNull(mean(waits)),
@@ -153,6 +157,7 @@ async function buildBoard(): Promise<OpdBoard> {
           screenToDoctor: segment(r.screen_wait_minutes ?? [], r.screen_excluded, r.seen_today),
           doctorToRx: segment(r.rx_wait_minutes ?? [], r.rx_excluded, r.seen_with_rx),
           longestScreenWaitMinutes: r.longest_screen_wait_minutes,
+          longestScreenWaitLab: r.longest_screen_wait_minutes === null ? null : r.longest_screen_wait_lab,
           estimatedDoctorWaitMinutes: estimateWait(r.waiting_for_doctor, r.seen_last_hour),
         };
       });
@@ -186,6 +191,7 @@ async function buildBoard(): Promise<OpdBoard> {
         totals: {
           waitingNow: sum("waiting_now"),
           waitingForDoctor: sum("waiting_for_doctor"),
+          labWaiting: rows.some((r) => r.lab_waiting === null) ? null : rows.reduce((n, r) => n + (r.lab_waiting ?? 0), 0),
           seenToday: sum("seen_today"),
           avgWaitMinutes: roundOrNull(mean(all)),
           medianWaitMinutes: roundOrNull(median(all)),
@@ -198,11 +204,27 @@ async function buildBoard(): Promise<OpdBoard> {
           ),
           doctorToRx: segment(mergeSorted(rows.map((r) => r.rx_wait_minutes ?? [])), sum("rx_excluded"), sum("seen_with_rx")),
           longestScreenWaitMinutes: longestScreen,
+          longestScreenWaitLab: longestLab(clinics, longestScreen),
         },
       };
     },
     { snapshot: true },
   );
+}
+
+/**
+ * Whether the longest wait after screening of all clinics (`longest`) is
+ * one waiting for a lab: true when a clinic with that wait says so, null
+ * when none of them knows (or nobody screened is waiting), else false.
+ */
+export function longestLab(
+  clinics: Pick<ClinicWait, "longestScreenWaitMinutes" | "longestScreenWaitLab">[],
+  longest: number | null,
+): boolean | null {
+  if (longest === null) return null;
+  const top = clinics.filter((c) => c.longestScreenWaitMinutes === longest);
+  if (top.some((c) => c.longestScreenWaitLab === true)) return true;
+  return top.some((c) => c.longestScreenWaitLab === false) ? false : null;
 }
 
 /**

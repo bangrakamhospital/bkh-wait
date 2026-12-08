@@ -22,11 +22,13 @@
 //      visits of every open earlier day (to finalize it)
 //   3. PostgreSQL, ONE transaction (advisory lock): his_opd_clinic,
 //      opd_route (when refreshed), sync_run (job 'opd'), opd_state
-//      (replaced), opd_state_origin (RESTRICTED, replaced: opd_state split
+//      (replaced; with lab_waiting / longest_screen_wait_lab, db/018),
+//      opd_state_origin (RESTRICTED, replaced: opd_state split
 //      by origin department, from the same visits, db/012), opd_hourly + opd_daily of today (replaced / upserted),
 //      opd_flow of today (replaced: where every visit of the day is now,
 //      the buckets sum to COUNT(*) FROM ovst), opd_waiter (RESTRICTED,
-//      replaced: HN + queue number of the visits waiting now, db/010 —
+//      replaced: HN + queue number of the visits waiting now, db/010,
+//      with lab_pending_since of db/018 —
 //      write-only for this role, never printed or logged), earlier open
 //      days recomputed and finalized (with their opd_daily_origin)
 //   4. on failure: rollback, a sync_run row (job 'opd', ok = false, short
@@ -282,9 +284,10 @@ function summarize(h) {
 }
 
 /**
- * RESTRICTED rows of wait.opd_waiter: listWaiters + fetchWaiterDetails
- * (HN, queue no., lab / X-ray). Visits without an HN are dropped (counted
- * in the dry-run report only). Never log or print these rows.
+ * RESTRICTED rows of wait.opd_waiter: listWaiters (with lab pending, the
+ * same flag as the board's labWaiting) + fetchWaiterDetails (HN, queue no.,
+ * X-ray). Visits without an HN are dropped (counted in the dry-run report
+ * only). Never log or print these rows.
  */
 function waiterRows(s, details, names) {
   const rows = [];
@@ -303,14 +306,17 @@ function waiterRows(s, details, names) {
       minScr: w.minutesSinceScreening,
       curDep: w.curDep,
       curDepName: w.curDep ? (names.get(w.curDep) ?? `แผนก ${w.curDep}`).slice(0, 120) : null,
-      labPending: d.labPending,
+      labPending: w.labPending,
+      labPendingSince: w.labPendingSinceMs === null ? null : new Date(w.labPendingSinceMs).toISOString(),
       xrayOrdered: d.xrayOrdered,
     });
   }
   return rows;
 }
 
-const emptyWaiterCount = () => ({ waiters: 0, waitersForDoctor: 0, stale: 0, labPending: 0, xrayOrdered: 0, over180: 0, longestScreen: null });
+const emptyWaiterCount = () => ({
+  waiters: 0, waitersForDoctor: 0, labWaiting: 0, stale: 0, labPending: 0, xrayOrdered: 0, over180: 0, longestScreen: null,
+});
 
 /** Waiter COUNTS per clinic vs the board (dry run; no HN, no VN). */
 function waiterReport(s, rows) {
@@ -321,6 +327,7 @@ function waiterReport(s, rows) {
     else {
       e.waiters += 1;
       if (w.stage === "doctor") e.waitersForDoctor += 1;
+      if (w.stage === "doctor" && w.labPending) e.labWaiting += 1;
       if (w.minScr !== null && w.minScr <= 480) e.longestScreen = Math.max(e.longestScreen ?? 0, w.minScr);
     }
     if (w.labPending) e.labPending += 1;
@@ -337,8 +344,13 @@ function waiterReport(s, rows) {
         boardWaitingNow: r.e.waitingNow,
         boardWaitingForDoctor: r.e.waitingForDoctor,
         boardLongestScreenWait: r.e.longestScreenWait,
+        boardLabWaiting: r.e.labWaiting,
         ...e,
-        match: e.waiters === r.e.waitingNow && e.waitersForDoctor === r.e.waitingForDoctor && e.longestScreen === r.e.longestScreenWait,
+        match:
+          e.waiters === r.e.waitingNow &&
+          e.waitersForDoctor === r.e.waitingForDoctor &&
+          e.labWaiting === r.e.labWaiting &&
+          e.longestScreen === r.e.longestScreenWait,
       };
     });
   return {
@@ -398,11 +410,13 @@ function dryRunReport(h, s) {
         seen: r.seen,
         waitingNow: r.e.waitingNow,
         waitingForDoctor: r.e.waitingForDoctor,
+        labWaiting: r.e.labWaiting,
         longestWait: r.e.longestWait,
         seenLastHour: r.e.seenLastHour,
         doctorsActive: r.doctorsActive,
         estimatedWait: r.estimatedWait,
         longestScreenWait: r.e.longestScreenWait,
+        longestScreenWaitLab: r.e.longestScreenWaitLab,
         estimatedAfterScreen: s.nowMs === null ? null : estimateWait(r.e.waitingForDoctor, r.e.seenLastHour),
         regToDoctor: { avg: r.avg, median: r.median, p90: r.p90, within60Pct: r.within60 },
         screenToDoctor: segReport(r.e.screenWaits, r.e.screenExcluded, r.seen),
@@ -414,6 +428,7 @@ function dryRunReport(h, s) {
       seen: sum("seen"),
       waitingNow: sum("waitingNow"),
       waitingForDoctor: sum("waitingForDoctor"),
+      labWaiting: sum("labWaiting"),
       regToDoctor: waitStats(all),
       screenToDoctor: segReport(
         s.today.flatMap((r) => r.e.screenWaits).sort((a, b) => a - b),
@@ -594,14 +609,15 @@ async function writePg(client, h, s, startedAt) {
     `INSERT INTO opd_state (clinic_code, sync_run_id, visit_date, waiting_now, waiting_for_doctor, longest_wait_minutes,
                             seen_today, visits_today, seen_last_hour, doctors_active, wait_minutes,
                             screen_wait_minutes, screen_excluded, rx_wait_minutes, rx_excluded, seen_with_rx,
-                            longest_screen_wait_minutes)
+                            longest_screen_wait_minutes, lab_waiting, longest_screen_wait_lab)
      SELECT x.c, $1::bigint, $2::date, x.wn, x.wfd, x.lw, x.st, x.vt, x.slh, x.da,
             CASE WHEN x.waits = '' THEN '{}'::int[] ELSE string_to_array(x.waits, ',')::int[] END,
             CASE WHEN x.sw = '' THEN '{}'::int[] ELSE string_to_array(x.sw, ',')::int[] END, x.sx,
-            CASE WHEN x.rw = '' THEN '{}'::int[] ELSE string_to_array(x.rw, ',')::int[] END, x.rx, x.swr, x.lsw
+            CASE WHEN x.rw = '' THEN '{}'::int[] ELSE string_to_array(x.rw, ',')::int[] END, x.rx, x.swr, x.lsw,
+            x.lab, x.lsl
        FROM unnest($3::text[], $4::int[], $5::int[], $6::int[], $7::int[], $8::int[], $9::int[], $10::int[], $11::text[],
-                   $12::text[], $13::int[], $14::text[], $15::int[], $16::int[], $17::int[])
-            AS x(c, wn, wfd, lw, st, vt, slh, da, waits, sw, sx, rw, rx, swr, lsw)`,
+                   $12::text[], $13::int[], $14::text[], $15::int[], $16::int[], $17::int[], $18::int[], $19::boolean[])
+            AS x(c, wn, wfd, lw, st, vt, slh, da, waits, sw, sx, rw, rx, swr, lsw, lab, lsl)`,
     [
       run.id,
       h.today,
@@ -620,6 +636,8 @@ async function writePg(client, h, s, startedAt) {
       t.map((r) => r.e.rxExcluded),
       t.map((r) => r.e.seenWithRx),
       t.map((r) => r.e.longestScreenWait),
+      t.map((r) => r.e.labWaiting),
+      t.map((r) => r.e.longestScreenWaitLab),
     ],
   );
 
@@ -667,11 +685,12 @@ async function writePg(client, h, s, startedAt) {
   await client.query(
     `INSERT INTO opd_waiter (visit_date, clinic_code, hn, queue_no, stage, stale, registered_at, screened_at,
                              minutes_since_registration, minutes_since_screening, cur_dep, cur_dep_name,
-                             lab_pending, xray_ordered, sync_run_id)
-     SELECT $1::date, x.c, x.hn, x.q, x.st, x.stale, x.reg, x.scr, x.mr, x.ms, x.dep, x.depn, x.lab, x.xr, $2::bigint
+                             lab_pending, xray_ordered, sync_run_id, lab_pending_since)
+     SELECT $1::date, x.c, x.hn, x.q, x.st, x.stale, x.reg, x.scr, x.mr, x.ms, x.dep, x.depn, x.lab, x.xr, $2::bigint,
+            x.labs
        FROM unnest($3::text[], $4::text[], $5::int[], $6::text[], $7::boolean[], $8::timestamptz[], $9::timestamptz[],
-                   $10::int[], $11::int[], $12::text[], $13::text[], $14::boolean[], $15::boolean[])
-            AS x(c, hn, q, st, stale, reg, scr, mr, ms, dep, depn, lab, xr)`,
+                   $10::int[], $11::int[], $12::text[], $13::text[], $14::boolean[], $15::boolean[], $16::timestamptz[])
+            AS x(c, hn, q, st, stale, reg, scr, mr, ms, dep, depn, lab, xr, labs)`,
     [
       h.today,
       run.id,
@@ -688,6 +707,7 @@ async function writePg(client, h, s, startedAt) {
       w.map((x) => x.curDepName),
       w.map((x) => x.labPending),
       w.map((x) => x.xrayOrdered),
+      w.map((x) => x.labPendingSince),
     ],
   );
 

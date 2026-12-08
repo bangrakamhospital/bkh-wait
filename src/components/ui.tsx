@@ -73,7 +73,7 @@ export function StatTile({
   value: string;
   unit?: string;
   tone?: Tone;
-  hint?: string;
+  hint?: ReactNode;
 }) {
   return (
     <div className="rounded-lg border border-brand-100 bg-surface p-4 shadow-sm">

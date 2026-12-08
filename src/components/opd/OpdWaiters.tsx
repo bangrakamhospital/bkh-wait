@@ -15,7 +15,10 @@ import { Badge, Chip, EmptyState, LoadingState } from "../ui";
  * open: never in labels, tooltips, URLs, logs or storage.
  */
 
-export type WaiterFilter = "all" | "screening" | "doctor" | "over180";
+export type WaiterFilter = "all" | "screening" | "doctor" | "lab" | "over180";
+
+/** Waiting for the doctor and for a lab result (the board's labWaiting). */
+const labWaiting = (w: OpdWaiter): boolean => w.stage === "doctor" && w.labPending;
 
 /** Waits above this (minutes) are flagged for follow-up. */
 const FOLLOW_UP_MINUTES = 180;
@@ -241,19 +244,21 @@ function WaiterList({
     all: current.length,
     screening: current.filter((w) => w.stage === "screening").length,
     doctor: current.filter((w) => w.stage === "doctor").length,
+    lab: current.filter(labWaiting).length,
     over180: current.filter((w) => waited(w) > FOLLOW_UP_MINUTES).length,
   };
   const shown = current
     .filter(
       (w) =>
         filter === "all" ||
-        (filter === "over180" ? waited(w) > FOLLOW_UP_MINUTES : w.stage === filter),
+        (filter === "over180" ? waited(w) > FOLLOW_UP_MINUTES : filter === "lab" ? labWaiting(w) : w.stage === filter),
     )
     .sort((a, b) => waited(b) - waited(a) || (a.queueNo ?? Infinity) - (b.queueNo ?? Infinity));
   const chips: { key: WaiterFilter; label: string }[] = [
     { key: "all", label: "ทั้งหมด" },
     { key: "screening", label: "รอซักประวัติ/คัดกรอง" },
     { key: "doctor", label: "รอพบแพทย์" },
+    { key: "lab", label: "รอผลแลป" },
     { key: "over180", label: "รอเกิน 3 ชม." },
   ];
   return (
@@ -291,7 +296,8 @@ function WaiterList({
           ยังไม่ซักประวัตินับจากเวลาลงทะเบียน
         </p>
         <p>
-          Lab ค้างผล = มีใบสั่ง Lab ที่ยังไม่ยืนยันผล · X-ray = มีใบสั่ง X-ray วันนี้ · อยู่ที่ = จุดบริการปัจจุบันใน HOSxP
+          รอผลแลป = มีใบสั่งแลปของ visit นี้ที่ยังไม่รายงานผล (ไม่นับใบสั่งที่ไม่มีรายการตรวจ) พร้อมเวลาสั่งแลปที่เก่าสุดที่ยังรอผล
+          · X-ray = มีใบสั่ง X-ray วันนี้ · อยู่ที่ = จุดบริการปัจจุบันใน HOSxP
         </p>
         <p className="flex items-center gap-1">
           <ShieldCheck size={14} aria-hidden />
@@ -355,7 +361,7 @@ function WaiterTable({ waiters }: { waiters: OpdWaiter[] }) {
                     {w.labPending ? (
                       <Badge tone="amber">
                         <FlaskConical size={12} className="mr-0.5" aria-hidden />
-                        Lab ค้างผล
+                        รอผลแลป{w.labPendingSince ? ` · สั่งแลป ${fmtTime(w.labPendingSince)}` : ""}
                       </Badge>
                     ) : null}
                     {w.xrayOrdered ? (
