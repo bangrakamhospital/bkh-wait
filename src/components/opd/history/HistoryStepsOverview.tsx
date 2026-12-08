@@ -1,10 +1,21 @@
-import { SERVICE_STEPS, SERVICE_TOTAL_LABEL, type OpdHistory } from "@/lib/opd/history-types";
+import { NO_LAB_TOTAL_LABEL, SERVICE_STEPS, SERVICE_TOTAL_LABEL, type OpdHistory } from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
 import { Card } from "../../ui";
 import { LowShareBadge } from "./HistoryStepsCount";
-import { LOW_SHARE_NOTE, SUPPRESSED_NOTE, SUPPRESSED_TEXT, hoursMinutesText, stepsShare, stepsState } from "./historyFormat";
+import {
+  LOW_SHARE_NOTE,
+  NO_LAB_MEANING,
+  SUPPRESSED_NOTE,
+  SUPPRESSED_TEXT,
+  hoursMinutesText,
+  noLabCountText,
+  noLabDaysNote,
+  noLabState,
+  stepsShare,
+  stepsState,
+} from "./historyFormat";
 
-/** The hospital's paper form for all clinics: five steps and the total, average minutes. */
+/** The hospital's paper form for all clinics: five steps and the total, average minutes, then the total without lab. */
 export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
   const s = data.totals.serviceSteps;
   const state = stepsState(s, data.daysWithoutSteps);
@@ -12,6 +23,11 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
   const steps = s.steps;
   const total = s.totalMinutes;
   const long = total !== null ? hoursMinutesText(total) : null;
+  const nl = data.totals.serviceStepsNoLab;
+  const nlState = noLabState(nl);
+  const nlCount = noLabCountText(nl);
+  const nlLong = nl.totalMinutes !== null ? hoursMinutesText(nl.totalMinutes) : null;
+  const noLabDays = noLabDaysNote(data.daysWithData, data.daysWithoutNoLab);
 
   return (
     <Card title="ภาพรวมทุกแผนก">
@@ -52,6 +68,26 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
                   {long ? <span className="block text-sm font-normal text-slate-700">({long})</span> : null}
                 </td>
               </tr>
+              <tr className="border-t border-brand-200 bg-brand-50">
+                <th scope="row" className="px-2 py-3 text-left font-bold">
+                  {NO_LAB_TOTAL_LABEL}
+                  <span className="block text-xs font-normal text-slate-700">{NO_LAB_MEANING}</span>
+                </th>
+                <td className="px-2 py-3 text-right tabular-nums">
+                  {nlState === "ok" && nl.totalMinutes !== null ? (
+                    <>
+                      <span className="text-xl font-bold text-brand-700">{fmtNum(nl.totalMinutes)}</span>{" "}
+                      <span className="text-sm font-normal text-slate-700">นาที</span>
+                      {nlLong ? <span className="block text-sm font-normal text-slate-700">({nlLong})</span> : null}
+                    </>
+                  ) : (
+                    <span className="text-sm text-slate-700">
+                      {nlState === "suppressed" ? SUPPRESSED_TEXT : nlState === "notCalculated" ? "ยังไม่ได้คำนวณ" : "-"}
+                    </span>
+                  )}
+                  {nlCount ? <span className="block text-xs font-normal text-slate-700">{nlCount}</span> : null}
+                </td>
+              </tr>
             </tfoot>
           </table>
           <p className="mt-3 text-sm text-slate-700">
@@ -61,6 +97,11 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
           </p>
           <p className="mt-1 text-xs text-slate-600">นับเป็นครั้งที่มารับบริการ มาหลายครั้งนับหลายครั้ง</p>
           {!share.suppressed && share.low ? <p className="mt-1 text-xs text-slate-700">{LOW_SHARE_NOTE}</p> : null}
+          {noLabDays ? (
+            <p role="note" className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              {noLabDays}
+            </p>
+          ) : null}
         </>
       ) : state === "suppressed" ? (
         <div className="space-y-1">

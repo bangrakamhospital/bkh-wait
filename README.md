@@ -147,7 +147,8 @@ UPDATE wait.opd_clinic_config SET merge_into = NULL, updated_at = now() WHERE cl
 A rule changes only what is counted **after** it was set: the next OPD run
 (today and the days it finalizes) and later backfills. Days that are
 already finalized keep their stored figures. `--resteps=N` (within 92
-days) recounts their steps and origins with the rule; their `visits`,
+days) or `backfill-opd.mjs --steps-only` (any range, "Recompute the steps
+of stored days") recounts their steps and origins with the rule; their `visits`,
 `seen` and wait segments do not change. The web app never shows the
 merged clinic's own stored rows and does not add them to the target when it
 reads (docs/api.md "Hidden and merged clinics"). The backfill refuses to
@@ -338,6 +339,53 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
 - After the upgrade: sign in with a `WAIT_USERS` admin (or an
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
+
+Upgrade notes for 017 (total without lab, `/opd/history`):
+- 017 adds three nullable columns to `opd_daily`: `steps_nolab_n`,
+  `steps_nolab_total_sec` and `steps_nolab_at` (valid only when it equals
+  `steps_at`). Nothing is computed by the migration: every stored day stays
+  without the new figure until it is recomputed (step 4). The table grants of
+  db/005 cover the columns. The old code (worker, backfill, web app) works
+  with 017 and never writes them (a day that it finalizes or recounts has no
+  valid no-lab figure afterwards). The new worker, backfill and web app need
+  017 (without it: `PG_42703`, nothing written / 500), so **migrate first**.
+- The visit query of the worker and the backfill gets one more lookup per
+  visit: `EXISTS (SELECT 1 FROM lab_head lb WHERE lb.vn = o.vn)` through the
+  `lab_head` index on `vn` (EXPLAIN on the live server: `DEPENDENT SUBQUERY`,
+  `ref` on `o.vn`, 1 row, `Using index`). The plan check (`plan-check.mjs`)
+  now requires exactly this lookup: step 3/10 of `server-upgrade.sh`
+  (`--check-his-limit`) stops with exit 3 if the server plans it otherwise;
+  then roll back and send the EXPLAIN of `VISITS_SQL` to the developers.
+- Deploy after 21:00 or on a day off:
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/017_opd_steps_nolab.sql
+npm run db:migrate                # must print "applying 017_opd_steps_nolab.sql ... ok"
+# 2. new code (step 3/10 checks the new visit plan before anything else reads HOSxP)
+bash scripts/server-upgrade.sh
+# 3. HOSxP only, no writes: totals.serviceSteps has nolabN <= n and nolabTotal
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-11-30 | grep -E '"(n|nolabN|total|nolabTotal)"'
+# 4. the stored days, month by month after 21:00 ("Recompute the steps of stored days")
+umask 077 && set -o pipefail
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 --dry-run 2>&1 | tee -a logs/backfill-opd.log
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 2>&1 | tee -a logs/backfill-opd.log
+# ... every month up to yesterday, then check (no rows = every finalized day has a valid figure):
+sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND steps_nolab_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1"
+```
+
+- Until a day is recomputed, the page leaves it out of "รวม (ไม่มีแลป)" only
+  and says on how many days it was computed. Days finalized by the new
+  worker from step 2 on have it at once.
+- Step 4 recounts the steps and the origins of these days from what HOSxP
+  holds now, exactly like `--resteps` (their figures can change a little:
+  run both SQL checks of "Upgrade notes for 012" afterwards). Each run needs
+  the hospital's approval like the backfill.
+- Rollback: the previous code, **keeping 017** (the old `db:migrate` only
+  warns that it has no file). Days that the old code finalizes or recounts
+  meanwhile lose their valid no-lab figure; after returning, run step 4 for
+  those dates (without `--redo` it reads only the days that need it).
 
 Upgrade notes for 016 (more merged clinics):
 - 016 merges `009`, `022` and `035` into `001`, like 017 / 019 (few
@@ -660,8 +708,9 @@ OPD runs log `opd sync ok: run N, <date>, 14 clinic(s), waiting W, seen S ...`
 (own advisory lock, `sync_run.job = 'opd'`). The first run of a day finalizes
 the earlier open days of `opd_daily`; `--backfill=N` fills up to 92 past days
 that have no rows yet. `--resteps=N` (1-92) recomputes only the service
-steps (db/011) and origins (db/012) of finalized days ("Upgrade notes for
-011" and "012"). Other lines: `opd sync skipped: ...` (another run holds
+steps (db/011, with their no-lab total of db/017) and origins (db/012) of
+finalized days ("Upgrade notes for 011" and "012"; older days:
+`backfill-opd.mjs --steps-only`). Other lines: `opd sync skipped: ...` (another run holds
 the HOSxP lease, or a back-off after a slow HOSxP; nothing written, the
 board turns stale after 15 min) and `opd sync WARNING: routes ...` (stored
 routes used): see "HOSxP query safety". `--check-his-limit` is the deploy
@@ -676,7 +725,8 @@ migrations 011 to 015 **and the code that came with 015** (or later), see
 "Upgrade notes for 015". Every run, dry runs included, reads the merge
 rules of db/014 and db/016 from PostgreSQL first and refuses to start
 (exit 2) unless `017`, `019`, `009`, `022` and `035` are merged into `001`;
-the log has only their number (`merge rules: 5`). Days with any `opd_daily` row are never touched.
+the log has only their number (`merge rules: 5`). Days with any `opd_daily` row are never touched
+(only `--steps-only` recounts the steps of stored days: next section).
 
 **HOSxP is the hospital's live server: every run needs the hospital's
 approval, and a run of more than 31 days (`--max-days=N`, up to 366),
@@ -749,7 +799,7 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --from=2025-11-01 --to=2025-1
    Run both checks of "Upgrade notes for 012" too. `complete` must be `t` in every month:
 
 ```bash
-sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL AND steps_at IS NOT NULL AND origins_at = steps_at) IS TRUE AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
+sudo -u postgres psql -d bkh_wait -c "SELECT to_char(visit_date, 'YYYY-MM') AS month, count(DISTINCT visit_date) AS days, sum(visits) AS visits, sum(seen) AS seen, bool_and(finalized_at IS NOT NULL AND segments_at IS NOT NULL AND steps_at IS NOT NULL AND origins_at = steps_at AND steps_nolab_at = steps_at) IS TRUE AS complete FROM wait.opd_daily WHERE visit_date >= '2025-10-01' GROUP BY 1 ORDER BY 1"
 ```
 
 Clinics and routes come from the 28 days ending with each 7-day chunk
@@ -758,6 +808,58 @@ plus any clinic with a doctor exam that day, so clinics closed since then
 are kept. Not reconstructed: the live queue (`opd_state`, `opd_waiter`),
 `opd_flow`, and old department names (today's names are used). Values are
 what HOSxP holds now, including later edits.
+
+### Recompute the steps of stored days (`backfill-opd.mjs --steps-only`)
+
+For days that are **already stored**, e.g. after a new step figure (017
+"รวม (ไม่มีแลป)") or a merge rule, when `sync-opd.mjs --resteps` (92 days)
+does not reach them. It never adds a day. For every day of `--from..--to`
+whose `opd_daily` rows are all finalized, it reads the day from HOSxP like
+the backfill and writes **only** the step columns (db/011), their no-lab
+total (db/017) and the origins (db/012) of that day, from that one recount,
+in one short transaction under the sync-opd lock, like `--resteps`:
+`visits`, `seen`, wait segments, `opd_hourly`, `finalized_at` and
+`updated_at` do not change, no row is added or deleted. The origins are
+rewritten with the steps because they must add up to them
+(`origins_at = steps_at`).
+
+```bash
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--redo] [--allow-office-hours] [--max-days=N]
+```
+
+- **Which days:** without `--redo` only the days whose no-lab figures are
+  not valid yet (`steps_nolab_at` is not `steps_at`), so after a stop the
+  same command continues; `--redo` recounts every stored finalized day of
+  the range. Days without rows (`missing`: use the backfill) and days with
+  an open row (`open`: today, or not finalized yet) are not read. The first
+  line says how many days it will read.
+- **Safety, as the backfill** (same approval rules): at most 31 days per
+  run (`--max-days`), refused Mon-Fri 07:00-17:00 and stops before the first
+  day after 07:00 (`--allow-office-hours` overrides), 10 s statement limit,
+  preflight EXPLAIN of the visit query of every day before the first read
+  (`preflight REFUSED`: nothing read or written), the plan checked again
+  before each day, and `STOPPED` when a day's read takes more than 3 s.
+  It reads only the visit query and `COUNT(*)` of each day (no route query).
+- **HOSxP guard:** a real run (not `--dry-run`) takes the OPD worker's guard
+  (`his_guard` job `opd`, db/015) for the whole run and renews its 15 min
+  lease before each day: it does not start while the cron worker reads
+  HOSxP or backs off after a slow HOSxP (`backfill steps only skipped: ...`,
+  exit 1, nothing read), and the OPD cron runs are skipped meanwhile, so run
+  it after 21:00. After a timeout, a killed query, a lost connection or
+  `STOPPED`, the guard backs off (15, 30, 60 min) for the worker too.
+- **Not written, listed as `CHECK`:** `COUNT_MISMATCH`, `NO_VISITS`,
+  `NONE_SEEN` (the rules of `--resteps`): the stored figures of that day stay.
+- The dry run reads PostgreSQL (merge rules and the list of stored days,
+  read-only) and HOSxP, and writes nothing. Each day's line and the
+  `month` / `run:` lines have the hospital-wide steps of the recount
+  (`steps n=... total=... nolab n=... total=...`), the last line
+  `summary (steps only): written=N done=N missing=N open=N check=N`.
+- HOSxP load: per day two EXPLAINs, the visit query (one day of visits, one
+  lookup by `vn` per table and visit) and one `COUNT(*)`, with a 0.5 s pause
+  between days: about the load of one finalized day of the cron worker per
+  day read.
+- Afterwards: both SQL checks of "Upgrade notes for 012", and the check of
+  "Upgrade notes for 017" (step 4).
 
 ## Migrations
 

@@ -1,13 +1,28 @@
 import type { ReactNode } from "react";
-import { SERVICE_STEPS, SERVICE_TOTAL_LABEL, type HistorySteps } from "@/lib/opd/history-types";
+import {
+  NO_LAB_TOTAL_LABEL,
+  SERVICE_STEPS,
+  SERVICE_TOTAL_LABEL,
+  type HistoryNoLab,
+  type HistorySteps,
+} from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
 import { StepsCount } from "./HistoryStepsCount";
-import { SHORT_STEP_LABELS, SHORT_TOTAL_LABEL, hoursMinutesText, stepsShare } from "./historyFormat";
+import {
+  SHORT_STEP_LABELS,
+  SHORT_TOTAL_LABEL,
+  SUPPRESSED_TEXT,
+  hoursMinutesText,
+  noLabCountText,
+  noLabState,
+  stepsShare,
+} from "./historyFormat";
 
 /**
  * Row and card pieces of the six-line summary, shared by the public per-clinic
  * table (HistoryStepsByClinic) and the staff-only per-origin table, so that both
- * keep the same columns, units and count display.
+ * keep the same columns, units and count display. The column "รวม (ไม่มีแลป)"
+ * is shown only where `noLab` is given (the per-clinic table: origins have none).
  */
 
 /** Column heading: label on the first line (whole words), unit on a smaller second line. */
@@ -24,20 +39,21 @@ const word = "inline-block";
 const numCell = "px-1.5 py-2 text-right text-base tabular-nums";
 
 /** Colgroup of the table; `firstWidth` is a literal Tailwind width class for the name column. */
-export function StepsColGroup({ firstWidth = "w-[15%]" }: { firstWidth?: string }) {
+export function StepsColGroup({ firstWidth = "w-[15%]", withNoLab = false }: { firstWidth?: string; withNoLab?: boolean }) {
   return (
     <colgroup>
       <col className={firstWidth} />
       {SERVICE_STEPS.map((step) => (
-        <col key={step.key} className="w-[11%]" />
+        <col key={step.key} className={withNoLab ? "w-[10%]" : "w-[11%]"} />
       ))}
-      <col className="w-[10%]" />
-      <col className="w-[20%]" />
+      <col className={withNoLab ? "w-[9%]" : "w-[10%]"} />
+      {withNoLab ? <col className="w-[12%]" /> : null}
+      <col className={withNoLab ? "w-[14%]" : "w-[20%]"} />
     </colgroup>
   );
 }
 
-export function StepsTableHead({ firstLabel }: { firstLabel: string }) {
+export function StepsTableHead({ firstLabel, withNoLab = false }: { firstLabel: string; withNoLab?: boolean }) {
   return (
     <thead>
       <tr className="border-b-2 border-brand-200 text-slate-700">
@@ -52,6 +68,12 @@ export function StepsTableHead({ firstLabel }: { firstLabel: string }) {
         <Head unit="(นาที)">
           <span className={`${word} font-bold`}>{SHORT_TOTAL_LABEL}</span>
         </Head>
+        {withNoLab ? (
+          <Head unit="(นาที)">
+            <span className={`${word} font-bold`}>{SHORT_TOTAL_LABEL}</span>{" "}
+            <span className={`${word} font-bold`}>(ไม่มีแลป)</span>
+          </Head>
+        ) : null}
         <Head unit="(ราย)">
           <span className={word}>ผู้ป่วยที่ใช้</span>
           <span className={word}>คิดเวลาเฉลี่ย</span>
@@ -61,17 +83,43 @@ export function StepsTableHead({ firstLabel }: { firstLabel: string }) {
   );
 }
 
-/** The 5 step cells, the total and the count cell. `ok` false shows `emptyText` over the six value cells. */
+/** Value lines of "รวม (ไม่มีแลป)": minutes, hours, "x จาก y ราย"; or why there is none. */
+function NoLabValue({ nl, unit = false }: { nl: HistoryNoLab; unit?: boolean }) {
+  const state = noLabState(nl);
+  const count = noLabCountText(nl);
+  if (state === "suppressed") return <span className="text-slate-600">{SUPPRESSED_TEXT}</span>;
+  if (state === "notCalculated") return <span className="text-xs text-slate-600">ยังไม่ได้คำนวณ</span>;
+  const total = nl.totalMinutes;
+  const long = total !== null ? hoursMinutesText(total) : null;
+  return (
+    <>
+      <span className="font-bold text-brand-700">
+        {total === null ? "-" : fmtNum(total)}
+        {unit && total !== null ? " นาที" : null}
+      </span>
+      {long ? <span className="block text-xs font-normal text-slate-700">{long}</span> : null}
+      {count ? <span className="block text-xs font-normal text-slate-700">{count}</span> : null}
+    </>
+  );
+}
+
+/**
+ * The 5 step cells, the total, "รวม (ไม่มีแลป)" when `noLab` is given, and the
+ * count cell. `ok` false shows `emptyText` over the value cells (the no-lab
+ * total is never shown without the steps: it is hidden whenever they are).
+ */
 export function StepsRowCells({
   st,
   ok,
   emptyText,
   countExtra,
+  noLab,
 }: {
   st: HistorySteps;
   ok: boolean;
   emptyText: string;
   countExtra?: ReactNode;
+  noLab?: HistoryNoLab;
 }) {
   const steps = ok ? st.steps : null;
   const total = ok ? st.totalMinutes : null;
@@ -89,9 +137,14 @@ export function StepsRowCells({
             {fmtNum(total)}
             {long ? <span className="block text-xs font-normal text-slate-700">{long}</span> : null}
           </td>
+          {noLab ? (
+            <td className={`${numCell} bg-brand-50`}>
+              <NoLabValue nl={noLab} />
+            </td>
+          ) : null}
         </>
       ) : (
-        <td colSpan={6} className="px-1.5 py-2 text-center text-slate-600">
+        <td colSpan={noLab ? 7 : 6} className="px-1.5 py-2 text-center text-slate-600">
           {emptyText}
         </td>
       )}
@@ -109,11 +162,13 @@ export function StepsCardBody({
   ok,
   emptyText,
   countExtra,
+  noLab,
 }: {
   st: HistorySteps;
   ok: boolean;
   emptyText: string;
   countExtra?: ReactNode;
+  noLab?: HistoryNoLab;
 }) {
   const steps = ok ? st.steps : null;
   const total = ok ? st.totalMinutes : null;
@@ -137,6 +192,14 @@ export function StepsCardBody({
               {long ? <span className="block text-xs font-normal text-slate-700">{long}</span> : null}
             </dd>
           </div>
+          {noLab ? (
+            <div className="flex items-baseline justify-between gap-3 bg-brand-50 px-1 py-1.5">
+              <dt className="font-bold">{NO_LAB_TOTAL_LABEL}</dt>
+              <dd className="text-right text-base tabular-nums">
+                <NoLabValue nl={noLab} unit />
+              </dd>
+            </div>
+          ) : null}
         </dl>
       ) : (
         <p className="mt-1 text-sm text-slate-600">{emptyText}</p>

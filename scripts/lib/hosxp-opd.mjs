@@ -162,6 +162,14 @@
 // one, and each step is <= SEGMENT_MAX_MINUTES (unrounded). The total has
 // no limit of its own. All steps use the same visits: about half of those
 // seen in November 2026 (none without drugs or without screening).
+// No-lab total (db/017): of the same qualifying visits, those WITHOUT a lab
+// order, i.e. no lab_head row with their vn (any department, time or
+// state; has_lab, one lookup through the lab_head index on vn). nolabN =
+// their number, nolabSec = the sum of their totals (seconds), so nolabN <=
+// n always. Orders are not filtered by state: rejection
+// (lab_perform_status_id 3, lab_head_reject_type) was not used on any day
+// checked (2025-10 .. 2026-12), a deleted order has no row, and an order
+// whose specimen was never received (a few % of the orders) still counts.
 // Caveats: waitScreen includes everything before screening (possibly
 // fasting lab). doctor is the first doctor record only: 302 of 4260 visits
 // had a later one that ended before rx (about 56 min later on average),
@@ -487,7 +495,8 @@ const VISITS_SQL = `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.ma
             (SELECT MIN(x.rx_dispenser_datetime) FROM rx_dispenser_detail x
               WHERE x.vn = o.vn AND x.rx_dispenser_type_id = :rxType) AS rx_at,
             EXISTS (SELECT 1 FROM opitemrece r JOIN drugitems di ON di.icode = r.icode
-                     WHERE r.vn = o.vn) AS has_rx
+                     WHERE r.vn = o.vn) AS has_rx,
+            EXISTS (SELECT 1 FROM lab_head lb WHERE lb.vn = o.vn) AS has_lab
        FROM ovst o
       WHERE o.vstdate = :d`;
 const visitsParams = (date) => ({
@@ -502,7 +511,7 @@ const visitsParams = (date) => ({
  * One row per visit of `date` — ALL ovst rows of the day, ER and off-site
  * included (er / offsite = true; isCounted() skips them) — coded fields only:
  * { vn (in-memory join key, never output), regMs, mainDep, curDep, er, offsite, admitted, screened, docDep,
- *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx } (wait segments and service steps: see header).
+ *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx, hasLab } (wait segments and service steps: see header).
  * scr_end = end of the scr_at row, only for visits with a doctor exam.
  * GROUP_CONCAT instead of ORDER BY ... LIMIT 1: the latter may make the
  * optimizer scan an index in that order instead of using ix_vn. Cutting
@@ -530,6 +539,7 @@ export async function fetchVisits(his, date, merge) {
       scrEndMs: r.scr_end ? hisMs(r.scr_end) : null,
       rxMs: r.rx_at ? hisMs(r.rx_at) : null,
       hasRx: num(r.has_rx) === 1,
+      hasLab: num(r.has_lab) === 1,
     };
   });
 }
@@ -784,9 +794,13 @@ function segmentMinutes(fromMs, toMs) {
   return m < 0 || m > SEGMENT_MAX_MINUTES ? null : m;
 }
 
-/** Service-step sums: visits (n) and seconds per step. */
+/**
+ * Service-step sums: visits (n) and seconds per step; of those n visits,
+ * the ones without a lab order (nolabN) and the sum of their totals in
+ * seconds (nolabSec), header "Service steps".
+ */
 export function emptySteps() {
-  return { n: 0, waitScreen: 0, screen: 0, waitDoctor: 0, doctor: 0, waitRx: 0 };
+  return { n: 0, waitScreen: 0, screen: 0, waitDoctor: 0, doctor: 0, waitRx: 0, nolabN: 0, nolabSec: 0 };
 }
 
 /** Adds the step sums `b` to `a`. */
@@ -805,15 +819,23 @@ function serviceSteps(v) {
     if (!(ms >= 0 && ms <= SEGMENT_MAX_MINUTES * 60_000)) return null;
     out[key] = Math.round(ms / 1000);
   }
+  // the same visit; its total is the sum of its steps, as for n
+  out.nolabN = v.hasLab ? 0 : 1;
+  out.nolabSec = v.hasLab ? 0 : STEP_KEYS.reduce((sum, k) => sum + out[k], 0);
   return out;
 }
 
-/** { n, base, average minutes of each step and of the total } for reports (1 decimal; null when n = 0). */
+/**
+ * { n, base, average minutes of each step and of the total, nolabN, nolabTotal (average total of
+ * the visits without a lab order) } for reports (1 decimal; null without visits).
+ */
 export function stepStats(steps, base) {
   const avg = (seconds) => (steps.n ? round1(seconds / steps.n / 60) : null);
   const out = { n: steps.n, base };
   for (const k of STEP_KEYS) out[k] = avg(steps[k]);
   out.total = avg(STEP_KEYS.reduce((sum, k) => sum + steps[k], 0));
+  out.nolabN = steps.nolabN;
+  out.nolabTotal = steps.nolabN ? round1(steps.nolabSec / steps.nolabN / 60) : null;
   return out;
 }
 

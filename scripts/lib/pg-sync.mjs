@@ -45,6 +45,15 @@ export async function releaseGuard(client, job) {
   await client.query("UPDATE his_guard SET not_before = now(), failures = 0, updated_at = now() WHERE job = $1", [job]);
 }
 
+/** A long run that holds the guard: its lease ends `leaseMinutes` from now (never earlier than before). */
+export async function extendGuard(client, job, leaseMinutes) {
+  await client.query(
+    `UPDATE his_guard SET not_before = greatest(not_before, now() + $2::int * interval '1 minute'), updated_at = now()
+      WHERE job = $1`,
+    [job, leaseMinutes],
+  );
+}
+
 /** Minutes until the next try after `failures` heavy failures in a row (1, 2, 3, ...). */
 export const backOffMinutes = (failures, base = 15, max = 60) => Math.min(max, base * 2 ** Math.max(0, failures - 1));
 
