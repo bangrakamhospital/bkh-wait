@@ -4,6 +4,7 @@ import { Card, StatTile } from "../ui";
 import { OpdClinicTable } from "./OpdClinicTable";
 import { OpdFlowSection } from "./OpdFlowSection";
 import { OpdHourlyChart } from "./OpdHourlyChart";
+import { LabMark } from "./LabMark";
 import { OpdOriginsSection } from "./OpdOriginsSection";
 import { OpdSceneLoader } from "./OpdSceneLoader";
 
@@ -51,7 +52,20 @@ export function OpdView({ board }: { board: OpdBoard }) {
           value={t.longestScreenWaitMinutes === null ? "-" : fmtNum(Math.round(t.longestScreenWaitMinutes))}
           unit={`นาที${hours(t.longestScreenWaitMinutes)}`}
           tone={t.longestScreenWaitMinutes === null ? "slate" : waitTone(t.longestScreenWaitMinutes)}
-          hint="ผู้ที่ซักประวัติแล้วและยังรอพบแพทย์"
+          hint={
+            <>
+              ผู้ที่ซักประวัติแล้วและยังรอพบแพทย์
+              {t.longestScreenWaitLab ? (
+                <>
+                  {" · "}
+                  <LabMark withText />
+                </>
+              ) : null}
+              {t.labWaiting !== null && t.labWaiting > 0 ? (
+                <span className="whitespace-nowrap"> · รอผลแลป {fmtNum(t.labWaiting)} คน</span>
+              ) : null}
+            </>
+          }
         />
       </div>
 

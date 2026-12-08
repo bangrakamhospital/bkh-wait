@@ -34,6 +34,8 @@ interface Row {
   cur_dep_name: string | null;
   lab_pending: boolean;
   xray_ordered: boolean;
+  /** db/018 */
+  lab_pending_since: string | null;
 }
 
 
@@ -53,7 +55,8 @@ export async function getClinicWaiters(clinicCode: string, actor: string): Promi
     if (!clinic) throw new ApiError(404, "NOT_FOUND", "ไม่พบคลินิกนี้");
     const rows = await tx.query<Row>(
       `SELECT hn, queue_no, stage, stale, registered_at, screened_at, minutes_since_registration,
-              minutes_since_screening, cur_dep, cur_dep_name, lab_pending, xray_ordered
+              minutes_since_screening, cur_dep, cur_dep_name, lab_pending, xray_ordered,
+              lab_pending_since
          FROM opd_waiters_for_clinic($1, $2)`,
       [clinicCode, actor],
     );
@@ -73,6 +76,7 @@ export async function getClinicWaiters(clinicCode: string, actor: string): Promi
         curDep: r.cur_dep,
         curDepName: r.cur_dep_name,
         labPending: r.lab_pending,
+        labPendingSince: r.lab_pending ? r.lab_pending_since : null,
         xrayOrdered: r.xray_ordered,
       })),
     };

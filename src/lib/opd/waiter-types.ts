@@ -23,8 +23,14 @@ export type OpdWaiter = {
   /** HOSxP department the visit is at now (cur_dep) and its name. */
   curDep: string | null;
   curDepName: string | null;
-  /** A lab order without a confirmed report. */
+  /**
+   * Waits for a lab result ("รอผลแลป"): a lab order with items whose report
+   * is not confirmed (scripts/lib/hosxp-opd.mjs "Lab pending"; the same flag
+   * as the board's labWaiting).
+   */
   labPending: boolean;
+  /** ISO time of the earliest pending lab order; null when none is pending or the time is unknown. */
+  labPendingSince: string | null;
   /** An X-ray request (not cancelled). */
   xrayOrdered: boolean;
 };

@@ -17,8 +17,8 @@
 // at a screening point without being closed. Per visit:
 //   stage         'doctor' = counted in waitingForDoctor, else 'screening'
 //   queue no.     ovst.oqueue (unique per day, filled for every visit)
-//   labPending    a lab_head of the visit with confirm_report <> 'Y' and
-//                 not rejected (lab_perform_status_id 3)
+//   labPending    the visit's lab_pending (header "Lab pending")
+//   labPendingSince  the earliest order time of its pending lab orders
 //   xrayOrdered   an xray_report of the visit not cancelled (status 4);
 //                 HOSxP here keeps every request at status 2 "รออ่านฟิล์ม"
 //                 with no examined / report time, so "done" is unknown
@@ -174,6 +174,37 @@
 // fasting lab). doctor is the first doctor record only: 302 of 4260 visits
 // had a later one that ended before rx (about 56 min later on average),
 // and for those waitRx includes the time until then.
+//
+// Lab pending (db/018, the hospital's definition "รอผลแลป"; verified with
+// db-cli on HOSxP 2026-12-01 .. 2026-12-08): a visit waits for a lab result
+// when at least one lab_head row with its vn is pending:
+//   item_count > 0           the order has items. HOSxP keeps an empty
+//                            "master" order (form "00 - LAB ...", item_count
+//                            0, no lab_order rows) that its split orders
+//                            link to (link_lab_order_number); it is never
+//                            confirmed, so without this rule many visits
+//                            with a lab would wait for it forever.
+//                            item_count = 0 exactly when there is no
+//                            lab_order row (every order of the days checked).
+//   confirm_report <> 'Y'    the report is not confirmed (NULL = not). The
+//                            report date is set with the confirmation
+//                            (very rare exceptions); lab_perform_status_id
+//                            lags behind (some confirmed orders still have
+//                            1 "รอผล"), so it is not used for this.
+//   not rejected             lab_perform_status_id <> 3 (not used on the
+//                            days checked).
+// One order is enough ("partial": some orders of the visit reported, others
+// not, counts as pending). A specimen not received yet counts as pending.
+// labPendingSince = the earliest TIMESTAMP(order_date, order_time) of the
+// pending orders (null when unknown). lab_pending is read with every visit
+// (one lookup per visit through the lab_head index on vn, like has_lab) and
+// used only live:
+//   labWaiting       of the board's waitingForDoctor, those with a pending
+//                    lab (opd_state.lab_waiting)
+//   longestScreenWaitLab  a visit with the clinic's longestScreenWait has a
+//                    pending lab (on a tie: any of them); null when
+//                    longestScreenWait is null
+//   waiter rows      labPending / labPendingSince (opd_waiter, RESTRICTED)
 //
 // Origins (RESTRICTED, db/012; contract: src/lib/opd/origin-types.ts):
 // aggregateDay also splits every clinic by ovst.main_dep, in the same pass
@@ -373,6 +404,16 @@ const FIRST_DOCTOR = `CASE WHEN o.vn >= :lo AND o.vn < :hi THEN
               FROM ovst_service_time t
              WHERE t.vn = o.vn)
          END`;
+// A pending lab order (header "Lab pending"), for `lab_head lp`.
+const LAB_PENDING = `COALESCE(lp.item_count, 0) > 0 AND COALESCE(lp.confirm_report, '') <> 'Y'
+                     AND COALESCE(lp.lab_perform_status_id, 0) <> 3`;
+// "1|earliest order time of the pending orders" ('' when unknown), "0|" when
+// none is pending, NULL without any lab order. Like the other lookups, the
+// WHERE has only lp.vn = o.vn; the conditions are inside the CASE.
+const LAB_PENDING_STATE = `(SELECT CONCAT(MAX(CASE WHEN ${LAB_PENDING} THEN 1 ELSE 0 END), '|',
+                     COALESCE(MIN(CASE WHEN ${LAB_PENDING} THEN TIMESTAMP(lp.order_date, lp.order_time) END), ''))
+               FROM lab_head lp
+              WHERE lp.vn = o.vn)`;
 // its begin as DATETIME (NULL without a doctor exam)
 const FIRST_DOCTOR_BEGIN = `CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(${FIRST_DOCTOR}, '|', 2), '|', -1) AS DATETIME(6))`;
 
@@ -496,7 +537,8 @@ const VISITS_SQL = `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.ma
               WHERE x.vn = o.vn AND x.rx_dispenser_type_id = :rxType) AS rx_at,
             EXISTS (SELECT 1 FROM opitemrece r JOIN drugitems di ON di.icode = r.icode
                      WHERE r.vn = o.vn) AS has_rx,
-            EXISTS (SELECT 1 FROM lab_head lb WHERE lb.vn = o.vn) AS has_lab
+            EXISTS (SELECT 1 FROM lab_head lb WHERE lb.vn = o.vn) AS has_lab,
+            ${LAB_PENDING_STATE} AS lab_pending
        FROM ovst o
       WHERE o.vstdate = :d`;
 const visitsParams = (date) => ({
@@ -511,7 +553,8 @@ const visitsParams = (date) => ({
  * One row per visit of `date` — ALL ovst rows of the day, ER and off-site
  * included (er / offsite = true; isCounted() skips them) — coded fields only:
  * { vn (in-memory join key, never output), regMs, mainDep, curDep, er, offsite, admitted, screened, docDep,
- *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx, hasLab } (wait segments and service steps: see header).
+ *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx, hasLab, labPending, labPendingSinceMs } (wait segments,
+ *   service steps and lab pending: see header).
  * scr_end = end of the scr_at row, only for visits with a doctor exam.
  * GROUP_CONCAT instead of ORDER BY ... LIMIT 1: the latter may make the
  * optimizer scan an index in that order instead of using ix_vn. Cutting
@@ -522,6 +565,9 @@ export async function fetchVisits(his, date, merge) {
   const rows = await his.query(VISITS_SQL, visitsParams(date));
   return rows.map((r) => {
     const [docDep, docAt, docEnd] = r.doc_first === null || r.doc_first === undefined ? [] : String(r.doc_first).split("|");
+    const [labFlag, labSince] = r.lab_pending === null || r.lab_pending === undefined ? [] : String(r.lab_pending).split("|");
+    const labPending = labFlag === "1";
+    const labSinceMs = labPending && labSince ? hisMs(labSince) : NaN;
     return {
       // join key for fetchWaiterDetails only: never log, print or store it
       vn: code(r.vn),
@@ -540,6 +586,8 @@ export async function fetchVisits(his, date, merge) {
       rxMs: r.rx_at ? hisMs(r.rx_at) : null,
       hasRx: num(r.has_rx) === 1,
       hasLab: num(r.has_lab) === 1,
+      labPending,
+      labPendingSinceMs: Number.isFinite(labSinceMs) ? labSinceMs : null,
     };
   });
 }
@@ -709,12 +757,18 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
     if (!w) continue;
     e.waitingNow += 1;
     if (w.forDoctor) e.waitingForDoctor += 1;
+    if (w.forDoctor && v.labPending) e.labWaiting += 1;
     e.longestWait = Math.max(e.longestWait, w.age);
     if (w.forDoctor) addWaiting(o.waitingDoctor, doctorWaitMinutes(v, w.age, nowMs));
     else addWaiting(o.waitingScreen, w.age);
     if (v.scrMs !== null) {
       const since = Math.round((nowMs - v.scrMs) / 60_000);
-      if (since >= 0 && since <= STALE_WAIT_MINUTES) e.longestScreenWait = Math.max(e.longestScreenWait ?? 0, since);
+      if (since >= 0 && since <= STALE_WAIT_MINUTES) {
+        if (e.longestScreenWait === null || since > e.longestScreenWait) {
+          e.longestScreenWait = since;
+          e.longestScreenWaitLab = v.labPending;
+        } else if (since === e.longestScreenWait && v.labPending) e.longestScreenWaitLab = true;
+      }
     }
   }
   for (const e of out.values()) {
@@ -727,17 +781,20 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
 
 /**
  * Empty per-clinic aggregate: { visits, seen, waits (registration -> doctor,
- * sorted), waitingNow, waitingForDoctor, longestWait, seenLastHour,
+ * sorted), waitingNow, waitingForDoctor, labWaiting (of waitingForDoctor: a
+ * pending lab), longestWait, seenLastHour,
  * screenWaits / rxWaits (segments, sorted), screenExcluded / rxExcluded,
  * seenWithRx, steps (see emptySteps), longestScreenWait (null = nobody
- * screened is waiting),
+ * screened is waiting), longestScreenWaitLab (header "Lab pending"; null
+ * with longestScreenWait null),
  * hourly: 24 x { arrived, seen, waitSum, waitN, screenSum, screenN },
  * origins: Map origin code -> emptyOrigin() (RESTRICTED) }.
  */
 export function emptyAgg() {
   return {
-    visits: 0, seen: 0, waits: [], waitingNow: 0, waitingForDoctor: 0, longestWait: 0, seenLastHour: 0,
+    visits: 0, seen: 0, waits: [], waitingNow: 0, waitingForDoctor: 0, labWaiting: 0, longestWait: 0, seenLastHour: 0,
     screenWaits: [], screenExcluded: 0, rxWaits: [], rxExcluded: 0, seenWithRx: 0, longestScreenWait: null,
+    longestScreenWaitLab: null,
     steps: emptySteps(),
     hourly: Array.from({ length: 24 }, () => ({ arrived: 0, seen: 0, waitSum: 0, waitN: 0, screenSum: 0, screenN: 0 })),
     origins: new Map(),
@@ -911,7 +968,8 @@ export function classifyFlow(visits, clinicSet, route, nowMs) {
  * rows are exactly the board's waitingNow (stage 'doctor' = its
  * waitingForDoctor); stale rows are the same conditions past
  * STALE_WAIT_MINUTES. -> [{ vn, clinic, stage, stale, regMs, scrMs, curDep,
- * minutesSinceRegistration, minutesSinceScreening }] (vn: join key only).
+ * minutesSinceRegistration, minutesSinceScreening, labPending,
+ * labPendingSinceMs }] (vn: join key only).
  */
 export function listWaiters(visits, clinicSet, route, nowMs) {
   const r = router(clinicSet, route);
@@ -939,15 +997,17 @@ export function listWaiters(visits, clinicSet, route, nowMs) {
       curDep: v.curDep || null,
       minutesSinceRegistration: w.age,
       minutesSinceScreening: v.scrMs === null ? null : Math.max(0, Math.round((nowMs - v.scrMs) / 60_000)),
+      labPending: v.labPending === true,
+      labPendingSinceMs: v.labPending === true ? (v.labPendingSinceMs ?? null) : null,
     });
   }
   return out;
 }
 
 /**
- * RESTRICTED: HN, queue number and lab / X-ray state of the given visits
- * (header "Waiters"). Only for wait.opd_waiter; never log or print the
- * result. -> Map vn -> { hn, oqueue, labPending, xrayOrdered }
+ * RESTRICTED: HN, queue number and X-ray state of the given visits
+ * (header "Waiters"; lab pending comes with the visits). Only for
+ * wait.opd_waiter; never log or print the result. -> Map vn -> { hn, oqueue, xrayOrdered }
  */
 export async function fetchWaiterDetails(his, vns) {
   const out = new Map();
@@ -957,9 +1017,6 @@ export async function fetchWaiterDetails(his, vns) {
     const params = Object.fromEntries(chunk.map((vn, j) => [`v${j}`, vn]));
     const rows = await his.query(
       `SELECT o.vn, o.hn, o.oqueue,
-              EXISTS (SELECT 1 FROM lab_head h
-                       WHERE h.vn = o.vn AND coalesce(h.confirm_report, 'N') <> 'Y'
-                         AND coalesce(h.lab_perform_status_id, 0) <> 3) AS lab_pending,
               EXISTS (SELECT 1 FROM xray_report x
                        WHERE x.vn = o.vn AND coalesce(x.xray_status_id, 0) <> 4) AS xray_ordered
          FROM ovst o
@@ -972,7 +1029,6 @@ export async function fetchWaiterDetails(his, vns) {
       out.set(code(r.vn), {
         hn,
         oqueue: r.oqueue === null || r.oqueue === undefined ? null : num(r.oqueue),
-        labPending: num(r.lab_pending) === 1,
         xrayOrdered: num(r.xray_ordered) === 1,
       });
     }
