@@ -92,9 +92,10 @@
 //   screening -> doctor, doctor -> medicine) of the finalized days among
 //   the N days before today (days finalized before db/009). Nothing else
 //   of a finalized day changes.
-// --resteps=N (1-92): recompute ONLY the service-step columns (db/011) and
-//   the origins (db/012) of the finalized days among the N days before
-//   today, both from the SAME recount of what HOSxP holds now and in the
+// --resteps=N (1-92): recompute ONLY the service-step columns (db/011, with
+//   their no-lab total of db/017) and the origins (db/012) of the
+//   finalized days among the N days before today (older days:
+//   scripts/backfill-opd.mjs --steps-only), both from the SAME recount of what HOSxP holds now and in the
 //   same transaction. visits, seen, segments, opd_hourly, finalized_at and
 //   updated_at stay as they are, so steps_n can be higher than the frozen
 //   seen, and the origins' seen (of the recount) can differ from it.
@@ -134,12 +135,11 @@ import {
   checkVisitsPlan,
   FLOW_BUCKETS,
   hisMs,
-  isCounted,
   listWaiters,
   stepStats,
   waitStats,
 } from "./lib/hosxp-opd.mjs";
-import { clinicSetOf, dayRows, LOCK_KEY, writeDay, writeOrigins } from "./lib/opd-write.mjs";
+import { clinicSetOf, dayRows, LOCK_KEY, restepsProblem, writeDay, writeSteps } from "./lib/opd-write.mjs";
 import { backOffGuard, openPg, pgCode, readMergeRules, releaseGuard, tryGuard } from "./lib/pg-sync.mjs";
 
 const ROUTE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -187,15 +187,6 @@ const ts = () => new Date().toISOString();
 function segReport(waits, excluded, base) {
   const { avg, median, p90 } = waitStats(waits);
   return { n: waits.length, excluded, recorded: waits.length + excluded, base, avg, median, p90 };
-}
-
-/** Why the recount of a finalized day may be a bad HOSxP read and is not stored, or null. */
-function restepsProblem(visits, ovstCount, storedSeen) {
-  if (visits.length !== ovstCount) return "COUNT_MISMATCH";
-  if (visits.length === 0) return "NO_VISITS";
-  const exams = visits.filter((v) => v.docDep && !v.er); // off-site too
-  if (!exams.some(isCounted) && exams.length < storedSeen) return "NONE_SEEN";
-  return null;
 }
 
 /**
@@ -562,40 +553,6 @@ async function writeSegments(client, day, rows) {
     [day, hc, hh, hss, hsn],
   );
   return res.rowCount;
-}
-
-/**
- * --resteps: write ONLY the service-step columns (db/011) of a finalized
- * day, in EVERY row of it, and the origins (db/012) of those rows, from the
- * same recount (header).
- * -> number of qualifying visits left out (their clinic has no row)
- */
-async function writeSteps(client, day, rows) {
-  const d = rows.filter((r) => r.e.steps.n > 0);
-  const res = await client.query(
-    `UPDATE opd_daily o
-        SET steps_n = coalesce(x.n, 0), step_wait_screen_sec = coalesce(x.s1, 0), step_screen_sec = coalesce(x.s2, 0),
-            step_wait_doctor_sec = coalesce(x.s3, 0), step_doctor_sec = coalesce(x.s4, 0),
-            step_wait_rx_sec = coalesce(x.s5, 0), steps_at = now(), origins_at = now()
-       FROM opd_daily k
-       LEFT JOIN unnest($2::text[], $3::int[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[])
-              AS x(c, n, s1, s2, s3, s4, s5) ON x.c = k.clinic_code
-      WHERE k.visit_date = $1::date AND k.finalized_at IS NOT NULL
-        AND o.visit_date = k.visit_date AND o.clinic_code = k.clinic_code
-      RETURNING o.clinic_code, o.steps_n`,
-    [
-      day,
-      d.map((r) => r.clinic),
-      d.map((r) => r.e.steps.n),
-      d.map((r) => r.e.steps.waitScreen),
-      d.map((r) => r.e.steps.screen),
-      d.map((r) => r.e.steps.waitDoctor),
-      d.map((r) => r.e.steps.doctor),
-      d.map((r) => r.e.steps.waitRx),
-    ],
-  );
-  await writeOrigins(client, day, rows, res.rows.map((r) => r.clinic_code));
-  return d.reduce((n, r) => n + r.e.steps.n, 0) - res.rows.reduce((n, r) => n + r.steps_n, 0);
 }
 
 async function writePg(client, h, s, startedAt) {

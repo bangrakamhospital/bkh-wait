@@ -3,6 +3,7 @@ import {
   HISTORY_MIN_N,
   SERVICE_STEPS,
   type HistoryChange,
+  type HistoryNoLab,
   type HistoryClinic,
   type HistoryHour,
   type HistorySegment,
@@ -48,6 +49,11 @@ export interface HistoryDayRow {
   step_doctor_sec: number;
   step_wait_rx_sec: number;
   has_steps: boolean;
+  /** Of the steps_n visits, those without a lab order and the sum of their totals (db/017). */
+  steps_nolab_n: number | null;
+  steps_nolab_total_sec: number | null;
+  /** The no-lab figures are valid: computed with these steps (steps_nolab_at = steps_at). */
+  has_nolab: boolean;
 }
 
 export const STEP_COLUMNS = {
@@ -175,6 +181,30 @@ class StepsCell implements SuppressionCell {
   }
 }
 
+/**
+ * The no-lab total of a scope's total. `lab` = the other visits of the
+ * same steps (base - n): never published, but n and base would give it
+ * away, so it is suppressed together with this cell (buildPeriod).
+ */
+class NoLabCell implements SuppressionCell {
+  n = 0;
+  hidden = false;
+  /** steps_n of the same rows. */
+  base = 0;
+  seconds = 0;
+  readonly lab: SuppressionCell = { n: 0, hidden: false };
+
+  add(row: HistoryDayRow): void {
+    // the rows of StepsCell, and only where the no-lab figures are valid
+    if (!row.has_steps || row.seen === 0 || !row.has_nolab) return;
+    const n = row.steps_nolab_n ?? 0;
+    this.n += n;
+    this.seconds += row.steps_nolab_total_sec ?? 0;
+    this.base += Math.max(row.steps_n, n);
+    this.lab.n = this.base - this.n;
+  }
+}
+
 class DataCell {
   seen = 0;
   readonly days = new Set<string>();
@@ -199,6 +229,7 @@ interface HourCell extends SuppressionCell {
 class Scope {
   readonly total = new DataCell();
   readonly steps = new StepsCell();
+  readonly noLab = new NoLabCell();
   readonly trend = new Map<string, DataCell>();
   readonly weekdays = new Map<number, DataCell>();
   readonly hours = new Map<number, HourCell>();
@@ -219,6 +250,7 @@ class Scope {
     const weekdayCell = getOrCreate(this.weekdays, weekday, () => new DataCell());
     for (const cell of [this.total, point, weekdayCell]) cell.add(row);
     this.steps.add(row);
+    this.noLab.add(row);
     if (daily) getOrCreate(this.weekdayPoints, weekday, () => new Map<string, DataCell>()).set(pointKey, point);
   }
 
@@ -275,6 +307,40 @@ export interface PeriodCells {
   clinics: ClinicScope[];
   daysWithoutSegments: number;
   daysWithoutSteps: number;
+  daysWithoutNoLab: number;
+}
+
+/**
+ * Hides no-lab cells (after the steps were decided, which they never
+ * change). Lists: the total of all clinics = sum of the clinics, for the
+ * no-lab visits and for the other (lab) visits of the same steps; cells with
+ * n = 0 are left out of them (a hidden one would count as a hidden cell).
+ * Per scope, the no-lab cell and its lab cell are hidden together (one
+ * gives the other away through the published base), and both are hidden
+ * when the scope's steps are, so a small lab group is never shown by
+ * subtraction either. Repeats until nothing changes.
+ */
+function suppressNoLab(scopes: readonly { steps: SuppressionCell; noLab: NoLabCell }[], all: { noLab: NoLabCell }): void {
+  const cells = scopes.map((s) => s.noLab);
+  const used = (c: SuppressionCell) => c.n > 0;
+  const lists: SuppressionList[] = [
+    { total: all.noLab, cells: cells.filter((c) => c !== all.noLab && used(c)) },
+    { total: all.noLab.lab, cells: cells.filter((c) => c !== all.noLab).map((c) => c.lab).filter(used) },
+  ];
+  for (const s of scopes) {
+    if (s.steps.hidden) s.noLab.hidden = s.noLab.lab.hidden = true;
+  }
+  let changed = true;
+  while (changed) {
+    suppress(lists);
+    changed = false;
+    for (const c of cells) {
+      if (c.hidden !== c.lab.hidden) {
+        c.hidden = c.lab.hidden = true;
+        changed = true;
+      }
+    }
+  }
 }
 
 /** Groups one period into cells and decides which of them are hidden. */
@@ -287,6 +353,7 @@ export function buildPeriod(
   const byCode = new Map<string, ClinicScope>();
   const daysWithoutSegments = new Set<string>();
   const daysWithoutSteps = new Set<string>();
+  const daysWithoutNoLab = new Set<string>();
 
   for (const row of rows) {
     const clinic = getOrCreate(byCode, row.clinic_code, () => ({
@@ -304,6 +371,7 @@ export function buildPeriod(
     clinic.scope.addDay(row);
     if (row.seen > 0 && !row.has_segments) daysWithoutSegments.add(row.visit_date);
     if (row.seen > 0 && !row.has_steps) daysWithoutSteps.add(row.visit_date);
+    if (row.seen > 0 && !(row.has_steps && row.has_nolab)) daysWithoutNoLab.add(row.visit_date);
   }
   for (const row of hours) {
     if (row.seen === 0) continue;
@@ -327,11 +395,13 @@ export function buildPeriod(
   }
   // The steps are published for the total and the clinics only.
   suppress([{ total: all.steps, cells: clinics.map((c) => c.scope.steps) }]);
+  suppressNoLab([all, ...clinics.map((c) => c.scope)], all);
   return {
     all,
     clinics,
     daysWithoutSegments: daysWithoutSegments.size,
     daysWithoutSteps: daysWithoutSteps.size,
+    daysWithoutNoLab: daysWithoutNoLab.size,
   };
 }
 
@@ -392,6 +462,18 @@ export function publishSteps({
   return { steps, totalMinutes, n, base: Math.max(base, n), suppressed: false };
 }
 
+/** Whole minutes of the average total, rounded like the steps' total (roundSteps). */
+export function publishNoLab({
+  n,
+  base,
+  seconds,
+  hidden,
+}: Pick<NoLabCell, "n" | "base" | "seconds" | "hidden">): HistoryNoLab {
+  if (hidden) return { totalMinutes: null, n: null, base: null, suppressed: true };
+  if (n === 0) return { totalMinutes: null, n: 0, base, suppressed: false };
+  return { totalMinutes: Math.round(seconds / (n * 60)), n, base, suppressed: false };
+}
+
 function publishCell(cell: DataCell) {
   return { seen: cell.seen, screenToDoctor: publishSegment(cell.screen), doctorToRx: publishSegment(cell.rx) };
 }
@@ -413,13 +495,14 @@ function publishChange(current: HistorySegment, previous: SegmentCell | undefine
 
 /** A total or clinic row with its change; `previous` null = no previous period. */
 function publishRow(
-  { total, steps }: Scope,
+  { total, steps, noLab }: Scope,
   previous: { cell: DataCell | undefined } | null,
 ): Omit<HistoryClinic, "clinicCode" | "clinicName"> {
   const row = publishCell(total);
   return {
     ...row,
     serviceSteps: publishSteps(steps),
+    serviceStepsNoLab: publishNoLab(noLab),
     screenToDoctorChange: previous && publishChange(row.screenToDoctor, previous.cell?.screen),
     doctorToRxChange: previous && publishChange(row.doctorToRx, previous.cell?.rx),
   };
@@ -435,6 +518,7 @@ export function publishHistory(
   | "daysWithData"
   | "daysWithoutSegments"
   | "daysWithoutSteps"
+  | "daysWithoutNoLab"
   | "totals"
   | "clinics"
   | "trendClinicCode"
@@ -450,6 +534,7 @@ export function publishHistory(
     daysWithData: current.all.total.days.size,
     daysWithoutSegments: current.daysWithoutSegments,
     daysWithoutSteps: current.daysWithoutSteps,
+    daysWithoutNoLab: current.daysWithoutNoLab,
     totals: publishRow(current.all, previous && { cell: previous.all.total }),
     clinics: current.clinics.map((c) => ({
       clinicCode: c.code,

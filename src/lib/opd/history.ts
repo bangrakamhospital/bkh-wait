@@ -88,7 +88,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
     `WITH day AS (
        SELECT visit_date, count(*) AS row_count, max(finalized_at) AS finalized_at,
               max(updated_at) AS updated_at, max(segments_at) AS segments_at,
-              max(steps_at) AS steps_at
+              max(steps_at) AS steps_at, max(steps_nolab_at) AS steps_nolab_at
          FROM opd_daily
         WHERE visit_date >= $1::date AND visit_date < (now() AT TIME ZONE 'Asia/Bangkok')::date
         GROUP BY visit_date
@@ -96,7 +96,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
      )
      SELECT min(visit_date) AS min_date, max(visit_date) AS max_date,
             concat_ws('|', count(*), sum(row_count), max(finalized_at), max(updated_at), max(segments_at),
-                      max(steps_at),
+                      max(steps_at), max(steps_nolab_at),
                       (SELECT md5(coalesce(string_agg(c::text, ',' ORDER BY c.clinic_code), ''))
                          FROM opd_clinic_config c)) AS version,
             ARRAY(SELECT DISTINCT d.clinic_code
@@ -139,7 +139,9 @@ async function loadPeriod(
             d.seen, d.seen_with_rx, d.screen_wait_minutes, d.screen_excluded,
             d.rx_wait_minutes, d.rx_excluded, d.segments_at IS NOT NULL AS has_segments,
             d.steps_n, d.step_wait_screen_sec, d.step_screen_sec, d.step_wait_doctor_sec, d.step_doctor_sec,
-            d.step_wait_rx_sec, d.steps_at IS NOT NULL AS has_steps${FINALIZED_ROWS}`,
+            d.step_wait_rx_sec, d.steps_at IS NOT NULL AS has_steps,
+            d.steps_nolab_n, d.steps_nolab_total_sec,
+            coalesce(d.steps_nolab_n IS NOT NULL AND d.steps_nolab_at = d.steps_at, false) AS has_nolab${FINALIZED_ROWS}`,
     [from, to],
   );
   const hours = await tx.query<HistoryHourRow>(

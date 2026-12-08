@@ -4,9 +4,11 @@ import { useState } from "react";
 import { Download, Loader2 } from "lucide-react";
 import type { Workbook } from "exceljs";
 import {
+  NO_LAB_TOTAL_LABEL,
   SERVICE_STEPS,
   SERVICE_TOTAL_LABEL,
   type HistoryClinic,
+  type HistoryNoLab,
   type HistorySegment,
   type HistorySteps,
   type OpdHistory,
@@ -15,6 +17,7 @@ import { buttonGhostClass } from "../../ui";
 import {
   COUNT_COLUMN_LABEL,
   LOW_SHARE_PERCENT,
+  NO_LAB_MEANING,
   OFFSITE_HISTORY_NOTE,
   SUPPRESSED_TEXT,
   WEEKDAY_NAMES,
@@ -22,6 +25,8 @@ import {
   fmtPeriodRange,
   fmtThaiDate,
   fmtThaiMonth,
+  noLabDaysNote,
+  noLabState,
   sortClinics,
   stepsShare,
 } from "./historyFormat";
@@ -146,6 +151,7 @@ const OTHER_SHEETS_NOTE =
 const STEPS_GROUP_NOTE =
   "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม; จำนวนผู้ป่วยนับเป็นครั้งที่มารับบริการ (มาหลายครั้งนับหลายครั้ง); สัดส่วน = ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย / ผู้ป่วยที่พบแพทย์ ปัดเป็นเปอร์เซ็นต์เต็ม ถ้าต่ำกว่า " + LOW_SHARE_PERCENT + "% ถือว่าข้อมูลน้อย ไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (เกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)";
 const NO_DATA = "ไม่มีข้อมูล";
+const NO_LAB_NOTE = `${NO_LAB_TOTAL_LABEL} = เวลารวมเฉลี่ย (ลงทะเบียน → จ่ายยา) ของผู้ป่วยชุดเดียวกับ "${SERVICE_TOTAL_LABEL}" เฉพาะรายที่ไม่มีแลป; ${NO_LAB_MEANING} (ไม่มีรายการสั่งตรวจแลปของครั้งนั้นเลย); คิดเฉพาะวันที่คำนวณแล้ว`;
 
 /** Rounded whole percentage shown on the page: 0 for n = 0 and < 1%, blank when base = 0, "ปกปิด" when suppressed. */
 function shareCell(s: HistorySteps): Cell {
@@ -153,14 +159,32 @@ function shareCell(s: HistorySteps): Cell {
   return sh.suppressed ? SUPPRESSED_TEXT : sh.percent;
 }
 
-/** One row of the six-line summary: label, five steps, total, n, base, share (numbers stay numbers). */
-function stepsRow(name: string, s: HistorySteps): Cell[] {
-  if (s.suppressed) return [name, ...SERVICE_STEPS.map(() => SUPPRESSED_TEXT), SUPPRESSED_TEXT, SUPPRESSED_TEXT, s.base, shareCell(s)];
+const NOT_CALCULATED = "ยังไม่ได้คำนวณ";
+
+/** "รวม (ไม่มีแลป)", its n and base (numbers stay numbers). */
+function noLabCells(nl: HistoryNoLab): Cell[] {
+  switch (noLabState(nl)) {
+    case "suppressed":
+      return [SUPPRESSED_TEXT, SUPPRESSED_TEXT, SUPPRESSED_TEXT];
+    case "notCalculated":
+      return [NOT_CALCULATED, NOT_CALCULATED, NOT_CALCULATED];
+    case "none":
+      return [NO_DATA, nl.n, nl.base];
+    default:
+      return [nl.totalMinutes, nl.n, nl.base];
+  }
+}
+
+/** One row of the six-line summary: label, five steps, total, no-lab total + n + base, n, base, share. */
+function stepsRow(name: string, s: HistorySteps, nl: HistoryNoLab): Cell[] {
+  if (s.suppressed) {
+    return [name, ...SERVICE_STEPS.map(() => SUPPRESSED_TEXT), SUPPRESSED_TEXT, ...noLabCells(nl), SUPPRESSED_TEXT, s.base, shareCell(s)];
+  }
   if (s.steps === null || s.totalMinutes === null) {
-    return [name, ...SERVICE_STEPS.map(() => NO_DATA), NO_DATA, s.n ?? 0, s.base, shareCell(s)];
+    return [name, ...SERVICE_STEPS.map(() => NO_DATA), NO_DATA, ...noLabCells(nl), s.n ?? 0, s.base, shareCell(s)];
   }
   const steps = s.steps;
-  return [name, ...SERVICE_STEPS.map((x) => steps[x.key]), s.totalMinutes, s.n, s.base, shareCell(s)];
+  return [name, ...SERVICE_STEPS.map((x) => steps[x.key]), s.totalMinutes, ...noLabCells(nl), s.n, s.base, shareCell(s)];
 }
 
 /** First sheet: the hospital's six-line summary, overall and per clinic. */
@@ -171,11 +195,16 @@ function addStepsSheet(wb: Workbook, data: OpdHistory): void {
   if (data.daysWithoutSteps > 0) {
     ws.addRow([`มี ${data.daysWithoutSteps} วันที่ยังไม่ได้คำนวณเวลาตามขั้นตอน จึงไม่นับในชีตนี้`]);
   }
+  const noLabDays = noLabDaysNote(data.daysWithData, data.daysWithoutNoLab);
+  if (noLabDays) ws.addRow([noLabDays]);
   ws.addRow([]);
   const columns = [
     "แผนก",
     ...SERVICE_STEPS.map((s, i) => `${i + 1}. ${s.label} (นาที)`),
     `${SERVICE_TOTAL_LABEL} (นาที)`,
+    `${NO_LAB_TOTAL_LABEL} (นาที)`,
+    "ผู้ป่วยที่ไม่มีแลป (ราย)",
+    `จาก${COUNT_COLUMN_LABEL}ในวันที่คำนวณได้ (ราย)`,
     `${COUNT_COLUMN_LABEL} (ราย)`,
     "ผู้ป่วยที่พบแพทย์ (ราย)",
     "สัดส่วนที่ใช้คำนวณ (%)",
@@ -195,10 +224,10 @@ function addStepsSheet(wb: Workbook, data: OpdHistory): void {
       if (bold) cell.font = { bold: true };
     });
   };
-  add(stepsRow("ภาพรวมทุกแผนก", data.totals.serviceSteps), true);
-  data.clinics.forEach((c) => add(stepsRow(c.clinicName, c.serviceSteps), false));
+  add(stepsRow("ภาพรวมทุกแผนก", data.totals.serviceSteps, data.totals.serviceStepsNoLab), true);
+  data.clinics.forEach((c) => add(stepsRow(c.clinicName, c.serviceSteps, c.serviceStepsNoLab), false));
   ws.addRow([]);
-  [STEPS_GROUP_NOTE, OFFSITE_HISTORY_NOTE, OTHER_SHEETS_NOTE].forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
+  [STEPS_GROUP_NOTE, NO_LAB_NOTE, OFFSITE_HISTORY_NOTE, OTHER_SHEETS_NOTE].forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
   ws.views = [{ state: "frozen", ySplit: head.number, xSplit: 1 }];
   columns.forEach((_, i) => {
     ws.getColumn(i + 1).width = i === 0 ? 26 : 18;

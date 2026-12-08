@@ -87,6 +87,25 @@ export type HistorySteps = {
   suppressed: boolean;
 };
 
+/**
+ * Average total service time (registration -> drugs, as HistorySteps) of
+ * the serviceSteps visits WITHOUT a lab order (no lab_head row of the
+ * visit), pooled over the days where it was computed (db/017). Whole
+ * minutes. Suppressed like serviceSteps, and also when the visits WITH a
+ * lab order (base - n) are a small group, or when serviceSteps is
+ * suppressed: then totalMinutes, n and base are null.
+ */
+export type HistoryNoLab = {
+  totalMinutes: number | null;
+  /** Visits without a lab order; 0 = none; null when suppressed. */
+  n: number | null;
+  /** serviceSteps visits on the days with no-lab data (denominator of n); null when suppressed. */
+  base: number | null;
+  suppressed: boolean;
+};
+
+export const NO_LAB_TOTAL_LABEL = "รวม (ไม่มีแลป)";
+
 /** Same cell in the previous period; change = current - previous (negative = faster). */
 export type HistoryChange = {
   previousAvgMinutes: number | null;
@@ -103,6 +122,8 @@ export type HistoryClinic = {
   doctorToRx: HistorySegment;
   /** The six-line summary: steps + total. */
   serviceSteps: HistorySteps;
+  /** The total of the serviceSteps visits without a lab order. */
+  serviceStepsNoLab: HistoryNoLab;
   /** null when OpdHistory.previous is null. */
   screenToDoctorChange: HistoryChange | null;
   doctorToRxChange: HistoryChange | null;
@@ -147,6 +168,12 @@ export type OpdHistory = {
   daysWithoutSegments: number;
   /** Days with data but without step times (finalized before db/011, not recomputed). */
   daysWithoutSteps: number;
+  /**
+   * Days with data where at least one clinic has no valid no-lab figures
+   * (db/017 not computed yet, or no step times): those rows are left out of
+   * serviceStepsNoLab only. Computed on daysWithData - daysWithoutNoLab days.
+   */
+  daysWithoutNoLab: number;
   totals: Omit<HistoryClinic, "clinicCode" | "clinicName">;
   /** Visible clinics with at least one visit seen, in display order. */
   clinics: HistoryClinic[];

@@ -1,5 +1,28 @@
-import type { HistoryChange, HistorySegment, HistorySteps } from "@/lib/opd/history-types";
+import type { HistoryChange, HistoryNoLab, HistorySegment, HistorySteps } from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
+
+/** What "ไม่มีแลป" means (definitions, notes, Excel). */
+export const NO_LAB_MEANING = "ไม่มีแลป = visit ที่ไม่มีการสั่งตรวจทางห้องปฏิบัติการ";
+
+export type NoLabState = "ok" | "suppressed" | "notCalculated" | "none";
+
+/** Display of "รวม (ไม่มีแลป)": a value, hidden, not computed yet (no day with its data), or no such visit. */
+export function noLabState(s: HistoryNoLab): NoLabState {
+  if (s.suppressed) return "suppressed";
+  if (s.totalMinutes !== null) return "ok";
+  return s.base === 0 ? "notCalculated" : "none";
+}
+
+/** "x จาก y ราย" of "รวม (ไม่มีแลป)", or null when hidden. */
+export function noLabCountText(s: HistoryNoLab): string | null {
+  return s.n === null || s.base === null ? null : `${fmtNum(s.n)} จาก ${fmtNum(s.base)} ราย`;
+}
+
+/** Note when some days have no "รวม (ไม่มีแลป)" yet; null when every day has it. */
+export function noLabDaysNote(daysWithData: number, daysWithoutNoLab: number): string | null {
+  if (daysWithoutNoLab <= 0) return null;
+  return `“รวม (ไม่มีแลป)” คำนวณได้ ${fmtNum(Math.max(0, daysWithData - daysWithoutNoLab))} จาก ${fmtNum(daysWithData)} วัน วันที่เหลือยังไม่ได้คำนวณ จึงไม่นับในช่องนี้`;
+}
 
 export const SUPPRESSED_TEXT = "ปกปิด";
 /** Why a value is hidden: also applies to groups that are not small themselves. */
