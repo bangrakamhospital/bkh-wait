@@ -64,7 +64,7 @@ function RoomDialog({
 }) {
   const { result, refreshing, reload } = useStaffFetch(url, "", isHistoryOrigins, { seed, onReady: onData });
   return (
-    <StaffDialog title={`แผนกต้นทาง · ${target.clinicName}`} subtitle="ระยะเวลาเฉลี่ยของแต่ละขั้นตอน ในช่วงที่เลือก (เฉพาะเจ้าหน้าที่)" onClose={onClose}>
+    <StaffDialog title={`แผนกต้นทาง · ${target.clinicName}`} subtitle="ระยะเวลาเฉลี่ยของแต่ละขั้นตอน ในช่วงที่เลือก ทั้งวัน ทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง (เฉพาะเจ้าหน้าที่)" onClose={onClose}>
       <InternalNotice />
       <StaffBody
         result={result}

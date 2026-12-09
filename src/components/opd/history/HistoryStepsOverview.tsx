@@ -12,7 +12,6 @@ import {
   noLabDaysNote,
   noLabState,
   stepsCoverage,
-  stepsFilterDaysNote,
   stepsFilterLabel,
   stepsShare,
   stepsState,
@@ -20,12 +19,12 @@ import {
 
 /**
  * The hospital's paper form for all clinics: five steps and the total, average minutes, then the total without lab.
- * Follows data.stepsFilter, like "แยกตามแผนก" (its total = the clinics).
+ * Follows data.stepsFilter, like "แยกตามแผนก" (its total = the clinics). The days the filter covers are
+ * said once, in the summary card above.
  */
 export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
   const s = data.totals.serviceSteps;
   const coverage = stepsCoverage(data);
-  const filterNote = stepsFilterDaysNote(data);
   const state = stepsState(s, coverage.daysWithoutSteps);
   const share = stepsShare(s);
   const steps = s.steps;
@@ -40,7 +39,7 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
   return (
     <Card title="ภาพรวมทุกแผนก">
       <p className="mb-3 text-sm text-slate-600">
-        {data.period.label} · <span className="font-medium text-slate-800">ตัวกรอง {stepsFilterLabel(data.stepsFilter)}</span>
+        {data.period.label} · <span className="font-medium text-slate-800">ตามตัวกรอง {stepsFilterLabel(data.stepsFilter)}</span>
       </p>
       {state === "ok" && steps !== null && total !== null ? (
         <>
@@ -122,16 +121,16 @@ export function HistoryStepsOverview({ data }: { data: OpdHistory }) {
         <p role="note" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
           {data.stepsFilter.isDefault
             ? `ช่วงนี้ยังไม่ได้คำนวณเวลาตามขั้นตอนการบริการ (${fmtNum(data.daysWithoutSteps)} วันที่มีข้อมูลแต่ยังไม่มีเวลารายขั้นตอน)`
-            : (filterNote ?? "ตัวกรองนี้ยังไม่มีผู้ป่วยในช่วงนี้")}
+            : "ตัวกรองนี้ยังไม่ได้คำนวณในช่วงนี้ เลือก “ทั้งวัน · ทั้งหมด” เพื่อดูทุกวัน"}
         </p>
       ) : (
         <p className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">
           {data.stepsFilter.isDefault ? "ในช่วงนี้" : "ในตัวกรองนี้"}ยังไม่มีผู้ป่วยรายใดที่มีเวลาครบทุกขั้นตอน (จากผู้ป่วย {fmtNum(s.base)} ราย)
         </p>
       )}
-      {state !== "notCalculated" && (filterNote || (data.stepsFilter.isDefault && data.daysWithoutSteps > 0)) ? (
+      {state !== "notCalculated" && data.stepsFilter.isDefault && data.daysWithoutSteps > 0 ? (
         <p role="note" className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-          {filterNote ?? `มี ${fmtNum(data.daysWithoutSteps)} วันที่ยังไม่ได้คำนวณเวลาตามขั้นตอน จึงไม่นับในตารางสรุป 6 บรรทัดนี้`}
+          มี {fmtNum(data.daysWithoutSteps)} วันที่ยังไม่ได้คำนวณเวลาตามขั้นตอน จึงไม่นับในตารางสรุป 6 บรรทัดนี้
         </p>
       ) : null}
     </Card>

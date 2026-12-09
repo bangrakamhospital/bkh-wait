@@ -1,6 +1,7 @@
 import type { OpdBoard } from "@/lib/opd/types";
 import { AutoRefresh } from "@/components/AutoRefresh";
 import { getOpdBoard } from "@/lib/opd/board";
+import { withClinicDisplayNames } from "@/lib/opd/clinic-name";
 import { OpdTabs } from "@/components/opd/OpdTabs";
 import { OpdView } from "@/components/opd/OpdView";
 import { ErrorState } from "@/components/ui";
@@ -33,7 +34,8 @@ export default async function OpdPage() {
         </h1>
         <AutoRefresh asOf={board.asOf} stale={board.stale} />
       </div>
-      <OpdView board={board} />
+      {/* Display names only (HOSxP notes in brackets left out); the APIs keep the full names. */}
+      <OpdView board={{ ...board, clinics: withClinicDisplayNames(board.clinics) }} />
     </>
   );
 }

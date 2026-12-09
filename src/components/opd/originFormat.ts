@@ -1,3 +1,4 @@
+import { clinicDisplayNames } from "@/lib/opd/clinic-name";
 import type { LiveOrigin, OriginAverage, OriginWaiting } from "@/lib/opd/origin-types";
 
 /** Filter value meaning "everything". */
@@ -24,13 +25,20 @@ export function originOptions(items: { originCode: string; originName: string }[
   return [{ value: ALL, label: allLabel }, ...rest];
 }
 
-/** Rooms that have rows, named and ordered as the API returned them (first appearance); the code stands in for a missing name. */
+/**
+ * Rooms that have rows, ordered as the API returned them (first appearance), with display names (HOSxP
+ * notes in brackets left out, see clinic-name.ts); the code stands in for a missing name.
+ */
 export function clinicOptions(items: { clinicCode: string; clinicName?: string }[], allLabel: string) {
   const rooms = new Map<string, string>();
   for (const i of items) {
     if (!rooms.has(i.clinicCode)) rooms.set(i.clinicCode, i.clinicName?.trim() || i.clinicCode);
   }
-  return [{ value: ALL, label: allLabel }, ...[...rooms].map(([value, label]) => ({ value, label }))];
+  const names = clinicDisplayNames(rooms.values());
+  return [
+    { value: ALL, label: allLabel },
+    ...[...rooms].map(([value, full]) => ({ value, label: names.get(full) ?? full })),
+  ];
 }
 
 /** Keeps a filter value only while it is still one of the options. */

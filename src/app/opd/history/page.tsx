@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
+import { withClinicDisplayNames } from "@/lib/opd/clinic-name";
 import { getOpdHistory } from "@/lib/opd/history";
-import type { OpdHistoryResult } from "@/lib/opd/history-types";
+import type { OpdHistory, OpdHistoryResult } from "@/lib/opd/history-types";
 import { OpdTabs } from "@/components/opd/OpdTabs";
 import { HistoryPeriodPicker } from "@/components/opd/history/HistoryPeriodPicker";
 import { HistoryView } from "@/components/opd/history/HistoryView";
@@ -38,14 +39,9 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
   }
   const baseQuery = query.toString();
   const clinicParam = first(params.clinic) ?? null;
-  // with ?clinic=: what the steps filter keeps when it changes
+  // with ?clinic=: what the steps filter keeps when it changes (the period and the clinic)
   const linkQuery = new URLSearchParams(query);
   if (clinicParam) linkQuery.set("clinic", clinicParam);
-  // the steps filter (?shift= / ?group=, normalized by the server) is kept when the period changes
-  const keep =
-    result?.status === "ok" && !result.data.stepsFilter.isDefault
-      ? { shift: result.data.stepsFilter.shift, group: result.data.stepsFilter.group }
-      : null;
 
   return (
     <>
@@ -77,20 +73,44 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
           ) : null}
         </>
       ) : (
-        <>
-          <HistoryPeriodPicker
-            key={`${result.data.period.mode}-${result.data.period.from}-${result.data.period.to}`}
-            mode={result.data.period.mode}
-            from={result.data.period.from}
-            to={result.data.period.to}
-            minDate={result.data.minDate}
-            maxDate={result.data.maxDate}
-            clinic={clinicParam}
-            stepsFilter={keep}
-          />
-          <HistoryView data={result.data} baseQuery={baseQuery} linkQuery={linkQuery.toString()} />
-        </>
+        <HistoryResult data={result.data} clinicParam={clinicParam} baseQuery={baseQuery} linkQuery={linkQuery.toString()} />
       )}
+    </>
+  );
+}
+
+/**
+ * Filter card (period + steps filter, ?shift= / ?group= normalized by the server and kept when the
+ * period changes) and everything below it. Clinic names are display names (HOSxP bracket notes left
+ * out) for the page and its Excel file; the APIs keep the full names.
+ */
+function HistoryResult({
+  data: raw,
+  clinicParam,
+  baseQuery,
+  linkQuery,
+}: {
+  data: OpdHistory;
+  clinicParam: string | null;
+  baseQuery: string;
+  linkQuery: string;
+}) {
+  const data: OpdHistory = { ...raw, clinics: withClinicDisplayNames(raw.clinics) };
+  const { period, stepsFilter } = data;
+  return (
+    <>
+      <HistoryPeriodPicker
+        key={`${period.mode}-${period.from}-${period.to}-${stepsFilter.shift}-${stepsFilter.group}`}
+        mode={period.mode}
+        from={period.from}
+        to={period.to}
+        minDate={data.minDate}
+        maxDate={data.maxDate}
+        clinic={clinicParam}
+        stepsFilter={{ shift: stepsFilter.shift, group: stepsFilter.group }}
+        linkQuery={linkQuery}
+      />
+      <HistoryView data={data} baseQuery={baseQuery} />
     </>
   );
 }

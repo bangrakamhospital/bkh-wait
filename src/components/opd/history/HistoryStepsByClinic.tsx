@@ -10,21 +10,19 @@ import {
   SUPPRESSED_TEXT,
   noLabDaysNote,
   stepsCoverage,
-  stepsFilterDaysNote,
   stepsFilterLabel,
   stepsShare,
   stepsState,
 } from "./historyFormat";
 
 /**
- * Same six lines per clinic, of data.stepsFilter (HistoryStepsFilterBar). Server order kept; clinics without
- * complete times go to one line below.
+ * Same six lines per clinic, of data.stepsFilter (the filter card). Server order kept; clinics without
+ * complete times go to one line below. The days the filter covers are said once, in the summary card.
  */
 export function HistoryStepsByClinic({ data }: { data: OpdHistory }) {
   const { clinics, daysWithData } = data;
   const filtered = !data.stepsFilter.isDefault;
   const { daysWithoutSteps, daysWithoutNoLab } = stepsCoverage(data);
-  const filterNote = stepsFilterDaysNote(data);
   const rows = clinics.map((c) => ({ c, state: stepsState(c.serviceSteps, daysWithoutSteps) }));
   const shown = rows.filter((r) => r.state === "ok" || r.state === "suppressed");
   const empty = rows.filter((r) => r.state !== "ok" && r.state !== "suppressed");
@@ -38,13 +36,8 @@ export function HistoryStepsByClinic({ data }: { data: OpdHistory }) {
   return (
     <Card title="แยกตามแผนก">
       <p className="mb-2 text-sm text-slate-700">
-        {data.period.label} · <span className="font-medium text-slate-800">ตัวกรอง {stepsFilterLabel(data.stepsFilter)}</span>
+        {data.period.label} · <span className="font-medium text-slate-800">ตามตัวกรอง {stepsFilterLabel(data.stepsFilter)}</span>
       </p>
-      {filterNote ? (
-        <p role="note" className="mb-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-          {filterNote}
-        </p>
-      ) : null}
       {shown.length === 0 ? (
         <p className="text-sm text-slate-700">ยังไม่มีแผนกที่มีเวลาครบทุกขั้นตอน{filtered ? "ในตัวกรองนี้" : "ในช่วงนี้"}</p>
       ) : (

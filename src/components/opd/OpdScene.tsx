@@ -5,6 +5,7 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Html, OrbitControls } from "@react-three/drei";
 import { Color, DynamicDrawUsage, Object3D } from "three";
 import type { Group, InstancedMesh, PerspectiveCamera } from "three";
+import { clinicDisplayNames } from "@/lib/opd/clinic-name";
 import { FLOW_COLOR, FLOW_DEFS } from "@/lib/opd/flow";
 import type { ClinicWait, OpdFlow, OpdFlowKey } from "@/lib/opd/types";
 import { fmtNum, waitTone, type Tone } from "../format";
@@ -130,12 +131,6 @@ type Layout = {
   offsite: number;
 };
 
-/** Display name for the 3D pill: HOSxP names carry notes in brackets, e.g. "(รอพบแพทย์ ห้ามนัด)". */
-function shortName(name: string): string {
-  const s = name.replace(/\s*[(（][^)）]*[)）]/g, "").trim();
-  return s || name;
-}
-
 const isActive = (c: ClinicWait) => c.waitingNow > 0 || c.seenToday > 0;
 
 /**
@@ -171,9 +166,11 @@ function layoutOpd(flow: OpdFlow | null, clinics: ClinicWait[]): Layout {
   // Back wing: every clinic (active first, HOSxP order kept), plus the doctor
   // queue of clinics not on the board so the rooms add up to the bucket.
   type RoomIn = Omit<Room, "x" | "z" | "w" | "shown">;
+  // Names of the pills without the HOSxP notes in brackets (the same helper as the tables).
+  const names = clinicDisplayNames(clinics.map((c) => c.clinicName));
   const list: RoomIn[] = [...clinics.filter(isActive), ...clinics.filter((c) => !isActive(c))].map((c) => ({
     code: c.clinicCode,
-    name: shortName(c.clinicName),
+    name: names.get(c.clinicName) ?? c.clinicName,
     count: c.waitingForDoctor,
     tone: waitTone(c.estimatedDoctorWaitMinutes ?? c.screenToDoctor.medianMinutes ?? c.longestScreenWaitMinutes ?? 0),
     est: c.estimatedDoctorWaitMinutes,
