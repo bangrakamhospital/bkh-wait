@@ -36,6 +36,8 @@ interface Row {
   xray_ordered: boolean;
   /** db/018 */
   lab_pending_since: string | null;
+  /** db/020 */
+  lab_received_at: string | null;
 }
 
 
@@ -56,7 +58,7 @@ export async function getClinicWaiters(clinicCode: string, actor: string): Promi
     const rows = await tx.query<Row>(
       `SELECT hn, queue_no, stage, stale, registered_at, screened_at, minutes_since_registration,
               minutes_since_screening, cur_dep, cur_dep_name, lab_pending, xray_ordered,
-              lab_pending_since
+              lab_pending_since, lab_received_at
          FROM opd_waiters_for_clinic($1, $2)`,
       [clinicCode, actor],
     );
@@ -77,6 +79,7 @@ export async function getClinicWaiters(clinicCode: string, actor: string): Promi
         curDepName: r.cur_dep_name,
         labPending: r.lab_pending,
         labPendingSince: r.lab_pending ? r.lab_pending_since : null,
+        labReceivedAt: r.lab_pending ? r.lab_received_at : null,
         xrayOrdered: r.xray_ordered,
       })),
     };

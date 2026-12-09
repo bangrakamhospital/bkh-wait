@@ -340,6 +340,76 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 020 (lab and X-ray turnaround: `/opd` "รอผลแลป" split, `/opd/history` "เวลาแลป"):
+- 020 is additive. It adds nullable columns to `opd_state`
+  (`lab_not_received`, `lab_in_lab`, `lab_since_sum`, `lab_since_n`,
+  `lab_longest_minutes`; CHECKs: all NULL or all consistent with
+  `lab_waiting`) and `opd_waiter.lab_received_at` (RESTRICTED like the rest
+  of the row), creates `wait.opd_waiters_for_clinic` again with one more
+  output column (`lab_received_at`; same audit row, `EXECUTE` for
+  `bkh_wait_app` only), creates `wait.opd_daily_lab` (aggregates only, at
+  most 4 rows a day: morning/afternoon x appointment; per segment n, the sum
+  in seconds, over 60 / 120 min and dropped) and adds the nullable column
+  `opd_daily.lab_tat_at`. A day's lab turnaround is valid only when every
+  row of the day has `lab_tat_at = steps_at` and the rows of
+  `opd_daily_lab` have `computed_at` equal to it (same pattern as
+  `groups_at`, 019). Grants: `bkh_wait_app` SELECT; the sync role SELECT,
+  INSERT, DELETE (no UPDATE). Nothing is computed by the migration.
+- The old worker, backfill and web app work with 020: they leave the new
+  columns NULL (the new page shows "-"), never write `opd_daily_lab`, and a
+  day they finalize or recount has no valid lab turnaround afterwards. The
+  new worker, backfill and web app need 020 (without it: `PG_42703` /
+  `PG_42P01`, nothing written / 500; the backfill refuses with "migration
+  020 (lab turnaround) is not applied"), so **migrate first**.
+- **Rule change of "รอผลแลป"** (header "Lab pending" of
+  `scripts/lib/hosxp-opd.mjs`): only in-house lab orders count. Orders of
+  the forms "08 - EXTERNAL LAB" and "LAB รายงานผลเอง" (`lab_form_id` 3 and
+  22, `LAB_EXCLUDED_FORM_IDS`) no longer mark a visit as waiting for a lab
+  result, so `labWaiting` on `/opd`, `/api/opd/board` and
+  `/api/v1/opd/current` can be lower than before for the same visits. The
+  waiter list's `labPending` follows the same rule.
+- The visit query adds **no lookup**: `lab_head lp` and `xray_report xr`
+  return one state string each instead of a flag (EXPLAIN through the
+  read-only replica on 2025-10-15, 2026-12-04 and 2026-12-08: unchanged,
+  `DEPENDENT SUBQUERY`, `ref` on `o.vn`, 1 row each; one day of visits took
+  about 0.2 s). The plan check list is unchanged.
+- Deploy after 21:00 or on a day off:
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/020_opd_lab_tat.sql
+npm run db:migrate                # must print "applying 020_opd_lab_tat.sql ... ok"
+# 2. new code (step 3/10 checks the visit plan before anything else reads HOSxP)
+bash scripts/server-upgrade.sh
+# 3. HOSxP only, no writes: live split per clinic, and the turnaround of a closed day
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run | grep -E '"(allMatch|labWaiting|labNotReceived|labInLab|labLongestSinceOrder)"'
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-12-04 | grep -A60 '"labTurnaround"'
+# 4. the stored days, month by month after 21:00 ("Recompute the steps of stored days")
+umask 077 && set -o pipefail
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 --dry-run 2>&1 | tee -a logs/backfill-opd.log
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 2>&1 | tee -a logs/backfill-opd.log
+# ... every month up to yesterday, then check (no rows = every finalized day has a valid lab turnaround):
+sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND lab_tat_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1"
+```
+
+- Until a day is recomputed, the page leaves it out of "เวลาแลป" only and
+  says on how many days it was computed ("ยังไม่คำนวณ" when none). Days
+  finalized by the new worker from step 2 on have it at once; today (not
+  finalized) never has it.
+- Step 4 recounts the steps, the no-lab total, the groups and the origins
+  of these days from what HOSxP holds now, exactly like `--resteps` (run
+  the checks of "Upgrade notes for 012", "017" and "019" afterwards).
+  Without `--redo` it reads only the days whose no-lab figure, groups or
+  lab turnaround are not valid. Each run needs the hospital's approval like
+  the backfill.
+- Rollback: the previous code, **keeping 020** (the old `db:migrate` only
+  warns that it has no file). The board shows "-" for the split until the
+  new code is back, and "รอผลแลป" counts external orders again. Days that
+  the old code finalizes or recounts meanwhile lose their valid lab
+  turnaround; after returning, run step 4 for those dates (without
+  `--redo` it reads only the days that need it).
+
 Upgrade notes for 019 ("แบบจังหวัด", `/opd/history`):
 - 019 creates `wait.opd_daily_group` (aggregates only, at most 32 rows a
   day: day x morning/afternoon x appointment x lab x X-ray x special exam;
@@ -918,14 +988,15 @@ what HOSxP holds now, including later edits.
 ### Recompute the steps of stored days (`backfill-opd.mjs --steps-only`)
 
 For days that are **already stored**, e.g. after a new step figure (017
-"รวม (ไม่มีแลป)", 019 "แบบจังหวัด") or a merge rule, when `sync-opd.mjs --resteps` (92 days)
+"รวม (ไม่มีแลป)", 019 "แบบจังหวัด", 020 "เวลาแลป") or a merge rule, when `sync-opd.mjs --resteps` (92 days)
 does not reach them. It never adds a day. For every day of `--from..--to`
 whose `opd_daily` rows are all finalized, it reads the day from HOSxP like
 the backfill and writes **only** the step columns (db/011), their no-lab
-total (db/017), the provincial groups (db/019) and the origins (db/012) of that day, from that one recount,
+total (db/017), the provincial groups (db/019), the lab turnaround (db/020,
+`opd_daily_lab`) and the origins (db/012) of that day, from that one recount,
 in one short transaction under the sync-opd lock, like `--resteps`:
 `visits`, `seen`, wait segments, `opd_hourly`, `finalized_at` and
-`updated_at` do not change, no row is added or deleted. The origins are
+`updated_at` do not change, no `opd_daily` row is added or deleted. The origins are
 rewritten with the steps because they must add up to them
 (`origins_at = steps_at`).
 
@@ -933,8 +1004,9 @@ rewritten with the steps because they must add up to them
 node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--redo] [--allow-office-hours] [--max-days=N]
 ```
 
-- **Which days:** without `--redo` only the days whose no-lab figures or
-  groups are not valid yet (`steps_nolab_at` or `groups_at` is not
+- **Which days:** without `--redo` only the days whose no-lab figures,
+  groups or lab turnaround are not valid yet (`steps_nolab_at`,
+  `groups_at` or `lab_tat_at` is not
   `steps_at`), so after a stop the
   same command continues; `--redo` recounts every stored finalized day of
   the range. Days without rows (`missing`: use the backfill) and days with
@@ -966,8 +1038,9 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-D
   between days: about the load of one finalized day of the cron worker per
   day read.
 - Afterwards: both SQL checks of "Upgrade notes for 012", and the checks of
-  "Upgrade notes for 017" and "Upgrade notes for 019" (step 4).
-- Refused (exit 2, nothing read) without db/019.
+  "Upgrade notes for 017", "Upgrade notes for 019" and "Upgrade notes for
+  020" (step 4).
+- Refused (exit 2, nothing read) without db/019 or db/020.
 
 ## Migrations
 

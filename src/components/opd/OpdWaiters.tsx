@@ -296,7 +296,8 @@ function WaiterList({
           ยังไม่ซักประวัตินับจากเวลาลงทะเบียน
         </p>
         <p>
-          รอผลแลป = มีใบสั่งแลปของ visit นี้ที่ยังไม่รายงานผล (ไม่นับใบสั่งที่ไม่มีรายการตรวจ) พร้อมเวลาสั่งแลปที่เก่าสุดที่ยังรอผล
+          รอผลแลป = มีใบสั่งแลปของโรงพยาบาลของ visit นี้ที่ยังไม่รายงานผล (ไม่นับใบสั่งที่ไม่มีรายการตรวจ แลปภายนอก และ LAB
+          รายงานผลเอง) พร้อมเวลาสั่งแลปที่เก่าสุดที่ยังรอผล และเวลาที่แลปรับสิ่งส่งตรวจแรกของใบสั่งเหล่านั้น (ยังไม่ได้รับ = ยังไม่มีเวลารับ)
           · X-ray = มีใบสั่ง X-ray วันนี้ · อยู่ที่ = จุดบริการปัจจุบันใน HOSxP
         </p>
         <p className="flex items-center gap-1">
@@ -362,6 +363,7 @@ function WaiterTable({ waiters }: { waiters: OpdWaiter[] }) {
                       <Badge tone="amber">
                         <FlaskConical size={12} className="mr-0.5" aria-hidden />
                         รอผลแลป{w.labPendingSince ? ` · สั่งแลป ${fmtTime(w.labPendingSince)}` : ""}
+                        {w.labReceivedAt ? ` · รับสิ่งส่งตรวจ ${fmtTime(w.labReceivedAt)}` : " · ยังไม่ได้รับสิ่งส่งตรวจ"}
                       </Badge>
                     ) : null}
                     {w.xrayOrdered ? (

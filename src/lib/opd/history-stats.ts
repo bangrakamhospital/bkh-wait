@@ -1,11 +1,18 @@
 import { isoWeekday } from "./history-range";
 import {
   HISTORY_MIN_N,
+  LAB_TAT_ROWS,
+  LAB_TAT_SEGMENTS,
   PROVINCIAL_PERIODS,
   PROVINCIAL_ROWS,
   SERVICE_STEPS,
   type HistoryChange,
+  type HistoryLabTat,
   type HistoryProvincial,
+  type LabTatCell,
+  type LabTatRowKey,
+  type LabTatSegment,
+  type LabTatTable,
   type ProvincialCell,
   type ProvincialPeriodKey,
   type ProvincialRowKey,
@@ -661,6 +668,117 @@ export function buildProvincial(rows: readonly ProvincialGroupRow[], daysWithGro
   });
   return {
     daysWithGroups,
+    periods: { all: publish(cells.all), am: publish(cells.am), pm: publish(cells.pm) },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Lab and X-ray turnaround ("เวลาแลป", db/020)
+// ---------------------------------------------------------------------------
+
+/** Segment kinds of opd_daily_lab: the lab ones, then X-ray (request -> accepted). */
+const TAT_KEYS = [...LAB_TAT_SEGMENTS.map((s) => s.key), "xray"] as const;
+type TatKey = (typeof TAT_KEYS)[number];
+
+/** opd_daily_lab summed over the days of a period with a valid lab turnaround (history.ts), per period and appt. */
+export type LabTatRow = {
+  period: "AM" | "PM";
+  appt: boolean;
+  lab_visits: number;
+  xray_visits: number;
+} & { [K in `${TatKey}_${"n" | "sec" | "over60" | "over120" | "dropped"}`]: number };
+
+class TatSums implements SuppressionCell {
+  n = 0;
+  hidden = false;
+  sec = 0;
+  over60 = 0;
+  over120 = 0;
+  dropped = 0;
+
+  add(r: LabTatRow, k: TatKey): void {
+    this.n += r[`${k}_n`];
+    this.sec += r[`${k}_sec`];
+    this.over60 += r[`${k}_over60`];
+    this.over120 += r[`${k}_over120`];
+    this.dropped += r[`${k}_dropped`];
+  }
+}
+
+class LabTatSums {
+  labVisits = 0;
+  xrayVisits = 0;
+  readonly tat = Object.fromEntries(TAT_KEYS.map((k) => [k, new TatSums()])) as Record<TatKey, TatSums>;
+
+  add(r: LabTatRow): void {
+    this.labVisits += r.lab_visits;
+    this.xrayVisits += r.xray_visits;
+    for (const k of TAT_KEYS) this.tat[k].add(r, k);
+  }
+}
+
+const pct = (part: number, n: number): number => Math.round((part / n) * 100);
+
+function publishTat(t: TatSums): LabTatSegment {
+  if (t.hidden) return { avgMinutes: null, n: null, dropped: null, over60Pct: null, over120Pct: null, suppressed: true };
+  if (t.n === 0) return { avgMinutes: null, n: 0, dropped: t.dropped, over60Pct: null, over120Pct: null, suppressed: false };
+  return {
+    avgMinutes: avg1(t.sec, t.n),
+    n: t.n,
+    dropped: t.dropped,
+    over60Pct: pct(t.over60, t.n),
+    over120Pct: pct(t.over120, t.n),
+    suppressed: false,
+  };
+}
+
+function publishLabTatCell(c: LabTatSums): LabTatCell {
+  return {
+    labVisits: c.labVisits,
+    collect: publishTat(c.tat.collect),
+    process: publishTat(c.tat.process),
+    total: publishTat(c.tat.total),
+    xrayVisits: c.xrayVisits,
+    xray: publishTat(c.tat.xray),
+  };
+}
+
+/**
+ * The three tables (ทั้งวัน = AM + PM; rows นัด / มาเอง, total = both).
+ * Every segment kind is suppressed on its own n (HISTORY_MIN_N, suppress())
+ * with the same lists as "แบบจังหวัด", so no hidden mean can be found by
+ * subtraction within the result: each period: total = the 2 rows; each row
+ * and the total: ทั้งวัน = AM + PM. Visit counts are always shown (like
+ * ProvincialCell.seen).
+ */
+export function buildLabTat(rows: readonly LabTatRow[], daysWithLab: number): HistoryLabTat {
+  const keys = LAB_TAT_ROWS.map((r) => r.key);
+  const make = () => ({ rows: new Map(keys.map((k) => [k, new LabTatSums()])), total: new LabTatSums() });
+  const cells = Object.fromEntries(PROVINCIAL_PERIODS.map((p) => [p.key, make()])) as Record<
+    ProvincialPeriodKey,
+    ReturnType<typeof make>
+  >;
+  for (const r of rows) {
+    const row: LabTatRowKey = r.appt ? "appt" : "walkIn";
+    for (const p of ["all", r.period === "AM" ? "am" : "pm"] as const) {
+      cells[p].rows.get(row)!.add(r);
+      cells[p].total.add(r);
+    }
+  }
+  for (const k of TAT_KEYS) {
+    const of = (c: LabTatSums) => c.tat[k];
+    suppress([
+      ...PROVINCIAL_PERIODS.map((p) => ({ total: of(cells[p.key].total), cells: keys.map((x) => of(cells[p.key].rows.get(x)!)) })),
+      ...keys.map((x) => ({ total: of(cells.all.rows.get(x)!), cells: [of(cells.am.rows.get(x)!), of(cells.pm.rows.get(x)!)] })),
+      { total: of(cells.all.total), cells: [of(cells.am.total), of(cells.pm.total)] },
+    ]);
+  }
+  const publish = (t: ReturnType<typeof make>): LabTatTable => ({
+    rows: Object.fromEntries(keys.map((k) => [k, publishLabTatCell(t.rows.get(k)!)])) as Record<LabTatRowKey, LabTatCell>,
+    total: publishLabTatCell(t.total),
+  });
+  return {
+    daysWithLab,
     periods: { all: publish(cells.all), am: publish(cells.am), pm: publish(cells.pm) },
   };
 }

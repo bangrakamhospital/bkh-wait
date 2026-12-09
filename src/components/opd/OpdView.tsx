@@ -64,6 +64,22 @@ export function OpdView({ board }: { board: OpdBoard }) {
               {t.labWaiting !== null && t.labWaiting > 0 ? (
                 <span className="whitespace-nowrap"> · รอผลแลป {fmtNum(t.labWaiting)} คน</span>
               ) : null}
+              {t.labWaiting !== null && t.labWaiting > 0 && t.labDetail ? (
+                <span className="block">
+                  <span className="whitespace-nowrap">ยังไม่ได้รับสิ่งส่งตรวจ {fmtNum(t.labDetail.notReceived)}</span>
+                  {" · "}
+                  <span className="whitespace-nowrap">แลปกำลังทำ {fmtNum(t.labDetail.inLab)}</span>
+                  {t.labDetail.avgSinceOrderMinutes !== null ? (
+                    <>
+                      {" · "}
+                      <span className="whitespace-nowrap">
+                        หลังสั่งแลป เฉลี่ย {minutesText(t.labDetail.avgSinceOrderMinutes)}
+                      </span>{" "}
+                      <span className="whitespace-nowrap">นานสุด {minutesText(t.labDetail.longestSinceOrderMinutes)}</span>
+                    </>
+                  ) : null}
+                </span>
+              ) : null}
             </>
           }
         />
