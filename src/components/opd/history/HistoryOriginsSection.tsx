@@ -39,7 +39,7 @@ export function HistoryOriginsSection({ baseQuery }: { baseQuery: string }) {
   return (
     <StaffSection
       title="แยกตามแผนกต้นทาง (เฉพาะเจ้าหน้าที่)"
-      intro="ระยะเวลาเฉลี่ยของแต่ละขั้นตอน แยกตามห้องตรวจและแผนกต้นทาง ในช่วงที่เลือก"
+      intro="ระยะเวลาเฉลี่ยของแต่ละขั้นตอน แยกตามห้องตรวจและแผนกต้นทาง ในช่วงที่เลือก (ทั้งวัน ทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง)"
       open={open}
       onToggle={() => setOpen((v) => !v)}
     >

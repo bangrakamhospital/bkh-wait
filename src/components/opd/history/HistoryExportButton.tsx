@@ -275,12 +275,16 @@ function labRow(period: string, group: string, c: LabTatCell): Cell[] {
   ];
 }
 
-/** Third sheet: "เวลาแลป" (db/020), the three periods one below the other, as on the page. */
+/**
+ * Second sheet: "เวลาแลป" (db/020), the three periods one below the other. The page shows only the shift
+ * of the filter; the sheet keeps all three and says so.
+ */
 function addLabSheet(wb: Workbook, data: OpdHistory): void {
   const ws = wb.addWorksheet("เวลาแลป");
   const l = data.labTat;
   ws.addRow(["เวลาแลปและ X-ray เฉลี่ย (นาที) ทั้งโรงพยาบาล"]).font = { bold: true, size: 13 };
   ws.addRow([`${data.period.label} (${fmtPeriodRange(data.period.from, data.period.to)})`]);
+  ws.addRow([labSheetScope(data)]).font = { bold: true };
   const days = labTatDaysNote(data.daysWithData, l.daysWithLab);
   if (l.daysWithLab === 0) ws.addRow(["ยังไม่คำนวณ: ช่วงนี้ยังไม่มีวันที่คำนวณเวลาแลป"]);
   else if (days) ws.addRow([days]);
@@ -335,6 +339,12 @@ function addLabSheet(wb: Workbook, data: OpdHistory): void {
   });
 }
 
+/** The lab sheet's rows against the page's filter. */
+function labSheetScope(data: OpdHistory): string {
+  const shift = PROVINCIAL_PERIODS.find((p) => p.key === data.stepsFilter.shift)?.label ?? data.stepsFilter.shift;
+  return `ชีตนี้แสดงครบทั้ง 3 ช่วง (ทั้งวัน เช้า บ่าย) และทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง (บนหน้าเว็บแสดงเฉพาะช่วง${shift}ตามตัวกรอง)`;
+}
+
 async function buildAndDownload(data: OpdHistory): Promise<void> {
   const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
@@ -348,7 +358,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
     `ปกปิด = ค่านั้นมีผู้ป่วยน้อยหรือถูกปกปิดเพื่อป้องกันการย้อนคำนวณ จึงไม่แสดงตัวเลข (ไม่ใช่ 0); "${NO_TIME}" = ไม่มีข้อมูลเวลา`,
     "ค่าเฉลี่ย มัธยฐาน และ P90 คำนวณจากผู้ป่วยทุกรายที่วัดเวลาได้ ไม่ใช่การเฉลี่ยค่ารายวัน; ค่าที่ติดลบหรือเกิน 480 นาทีไม่นำมาคำนวณ",
     "ตัวเลขคำนวณจากเวลาที่บันทึกในระบบ การบันทึกไม่ครบหรือล่าช้าส่งผลต่อตัวเลข",
-    "แนวโน้ม วันในสัปดาห์ และรายชั่วโมง แสดงตามขอบเขตแผนกที่ระบุ; ตารางแผนกแสดงทุกแผนก",
+    "แนวโน้ม วันในสัปดาห์ และรายชั่วโมง แสดงตามขอบเขตแผนกที่ระบุ; ตารางแผนกแสดงทุกแผนก; ชีตเหล่านี้ไม่ขึ้นกับตัวกรองช่วงที่มาลงทะเบียนและกลุ่มผู้ป่วย",
     OTHER_SHEETS_NOTE,
   ];
 
@@ -366,6 +376,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
     ["จำนวนวันที่มีข้อมูล", data.daysWithData],
     ["วันที่มีข้อมูลแต่ไม่มีเวลารายขั้นตอน", data.daysWithoutSegments],
     ["ตัวกรองเวลาตามขั้นตอนบริการ (ชีตสรุป 6 ขั้นตอน)", stepsFilterLabel(data.stepsFilter)],
+    ["ชีตเวลาแลป", "แสดงครบทั้ง 3 ช่วง (ทั้งวัน เช้า บ่าย) และทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง"],
     ["ขอบเขตแผนก (แนวโน้ม วันในสัปดาห์ รายชั่วโมง)", scope],
     ["เปรียบเทียบกับ", data.previous ? `${data.previous.label} (${fmtPeriodRange(data.previous.from, data.previous.to)})` : "ไม่มีช่วงเปรียบเทียบ"],
     ["ช่วงที่ขอถูกตัดให้เหลือเฉพาะวันที่มีข้อมูล", data.period.clamped ? "ใช่" : "ไม่"],

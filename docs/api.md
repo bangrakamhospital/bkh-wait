@@ -609,6 +609,12 @@ memoised 10 s per process. All minute values are whole minutes (rounded).
 - `clinics`: every visible clinic active in the last 28 days (zeros
   allowed), ordered by `opd_clinic_config.sort_order`, then by today's
   visits (most first), then code.
+- `clinicName` (here and in every other API) is the stored name: the
+  clinic's `display_name`, else the full HOSxP name, including notes for
+  the registration staff in brackets such as "(รอพบแพทย์ ห้ามนัด)". The web
+  pages leave those notes out for display only
+  (`src/lib/opd/clinic-name.ts`; two clinics that would then share a name
+  keep their full names); the APIs are not changed.
 - `hourly`: hours 0–23 of `date` (all 24, zeros allowed), over visible
   clinics: `arrived` = registrations in that hour (visits with a clinic),
   `seen` = doctor exam starts in that hour, `avgWaitMinutes` = mean wait of

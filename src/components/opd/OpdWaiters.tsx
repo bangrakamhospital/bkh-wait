@@ -3,6 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronRight, FlaskConical, ScanLine, ShieldCheck, Users, X } from "lucide-react";
 
+import { clinicDisplayNames } from "@/lib/opd/clinic-name";
 import type { ClinicWaiters, OpdWaiter } from "@/lib/opd/waiter-types";
 import { fmtDateTime, fmtNum, waitTone } from "../format";
 import { Badge, Chip, EmptyState, LoadingState } from "../ui";
@@ -312,6 +313,8 @@ function WaiterList({
 function WaiterTable({ waiters }: { waiters: OpdWaiter[] }) {
   const th = "whitespace-nowrap py-2 pr-3 text-left font-medium";
   const td = "whitespace-nowrap py-2 pr-3";
+  // "อยู่ที่" without the HOSxP notes in brackets (the code follows the name)
+  const depNames = clinicDisplayNames(waiters.flatMap((w) => (w.curDepName ? [w.curDepName] : [])));
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-xs">
@@ -346,7 +349,7 @@ function WaiterTable({ waiters }: { waiters: OpdWaiter[] }) {
                   </Badge>
                 </td>
                 <td className="min-w-32 py-2 pr-3">
-                  {w.curDepName ?? "-"}
+                  {w.curDepName ? (depNames.get(w.curDepName) ?? w.curDepName) : "-"}
                   {w.curDep ? <span className="ml-1 text-slate-400">({w.curDep})</span> : null}
                 </td>
                 <td className={`${td} text-right tabular-nums`}>{fmtTime(w.registeredAt)}</td>

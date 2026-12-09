@@ -6,6 +6,15 @@ import { Loader2 } from "lucide-react";
 import type { HistoryMode } from "@/lib/opd/history-types";
 import { Card, buttonClass, buttonGhostClass, inputClass } from "../../ui";
 import {
+  FILTER_INDENT,
+  FILTER_LABEL,
+  FILTER_ROW,
+  FilterRow,
+  StepsFilterRows,
+  stepsFilterHref,
+  type StepsChoice,
+} from "./HistoryStepsFilter";
+import {
   THAI_MONTHS,
   addDays,
   clampIso,
@@ -33,8 +42,13 @@ type Props = {
   maxDate: string;
   /** Raw ?clinic= value, kept when the period changes. */
   clinic: string | null;
-  /** The steps filter (?shift= / ?group=), kept when the period changes; null = the default. */
-  stepsFilter?: { shift: string; group: string } | null;
+  /**
+   * The steps filter (?shift= / ?group=) of the page: shown below the period and kept when the period
+   * changes. null (nothing to filter, e.g. an invalid period): the filter rows are left out.
+   */
+  stepsFilter?: StepsChoice | null;
+  /** The page's period and ?clinic= parameters, kept when the filter changes. */
+  linkQuery?: string;
 };
 
 const prevMonth = (ym: string): string => {
@@ -42,8 +56,20 @@ const prevMonth = (ym: string): string => {
   return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`;
 };
 
-/** Period picker; the URL is the state. All date arithmetic is UTC / string based. */
-export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxDate, clinic, stepsFilter = null }: Props) {
+/**
+ * Period picker and, below it, the filter of the service steps; the URL is the state. All date
+ * arithmetic is UTC / string based. Mount with a key of the period and the filter.
+ */
+export function HistoryPeriodPicker({
+  mode: initialMode,
+  from,
+  to,
+  minDate,
+  maxDate,
+  clinic,
+  stepsFilter = null,
+  linkQuery = "",
+}: Props) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [mode, setMode] = useState<HistoryMode>(initialMode);
@@ -53,6 +79,8 @@ export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxD
   const [month, setMonth] = useState(clampIso(to, minDate, maxDate).slice(0, 7));
   const [fy, setFy] = useState(fiscalYearOf(clampIso(to, minDate, maxDate)));
   const [year, setYear] = useState(Number(clampIso(to, minDate, maxDate).slice(0, 4)) + 543);
+  // The pressed filter button shows the choice until the page of the new filter arrives.
+  const [choice, setChoice] = useState<StepsChoice | null>(stepsFilter);
 
   const minMonth = minDate.slice(0, 7);
   const maxMonth = maxDate.slice(0, 7);
@@ -71,9 +99,15 @@ export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxD
   const go = (params: Record<string, string>) => {
     const q = new URLSearchParams(params);
     if (clinic) q.set("clinic", clinic);
-    if (stepsFilter && stepsFilter.shift !== "all") q.set("shift", stepsFilter.shift);
-    if (stepsFilter && stepsFilter.group !== "all") q.set("group", stepsFilter.group);
+    if (choice && choice.shift !== "all") q.set("shift", choice.shift);
+    if (choice && choice.group !== "all") q.set("group", choice.group);
     startTransition(() => router.push(`/opd/history?${q.toString()}`));
+  };
+
+  const goFilter = (next: StepsChoice) => {
+    if (choice && next.shift === choice.shift && next.group === choice.group) return;
+    setChoice(next);
+    startTransition(() => router.push(stepsFilterHref(linkQuery, next), { scroll: false }));
   };
 
   const goMode = (m: HistoryMode, over: Partial<{ month: string; fy: number; year: number }> = {}) => {
@@ -142,9 +176,18 @@ export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxD
   const label = "mb-1 block text-xs font-medium text-slate-700";
 
   return (
-    <Card title="เลือกช่วงเวลา">
+    <Card
+      title={stepsFilter ? "เลือกช่วงเวลาและตัวกรอง" : "เลือกช่วงเวลา"}
+      action={
+        pending ? (
+          <span role="status" className="inline-flex items-center gap-1 text-xs text-slate-600">
+            <Loader2 size={14} className="animate-spin" aria-hidden /> กำลังโหลดข้อมูล...
+          </span>
+        ) : null
+      }
+    >
       <div className="space-y-3">
-        <div role="group" aria-label="ประเภทช่วงเวลา" className="flex flex-wrap gap-1">
+        <FilterRow id="hist-mode" label="ช่วงเวลา">
           {MODES.map((m) => (
             <button
               key={m.mode}
@@ -161,230 +204,237 @@ export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxD
               {m.label}
             </button>
           ))}
-        </div>
+        </FilterRow>
 
-        {mode === "day" ? (
-          <form
-            className="flex flex-wrap items-end gap-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              go({ mode: "day", date });
-            }}
-          >
-            <div>
-              <label htmlFor="hist-date" className={label}>
-                วันที่
-              </label>
-              <input
-                id="hist-date"
-                type="date"
-                className={`${inputClass} w-44`}
-                min={minDate}
-                max={maxDate}
-                value={date}
-                onChange={(e) => e.target.value && setDate(clampIso(e.target.value, minDate, maxDate))}
-              />
-            </div>
-            <p className="pb-1 text-sm text-slate-700">วันที่เลือก: {fmtThaiDate(date)}</p>
-            <button type="submit" className={buttonClass} disabled={pending}>
-              แสดงข้อมูล
-            </button>
-          </form>
-        ) : null}
-
-        {mode === "range" ? (
-          <form
-            className="space-y-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!rangeError) go({ mode: "range", from: rangeFrom, to: rangeTo });
-            }}
-          >
-            <div className="flex flex-wrap items-end gap-3">
+        <div className={FILTER_INDENT}>
+          {mode === "day" ? (
+            <form
+              className="flex flex-wrap items-end gap-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                go({ mode: "day", date });
+              }}
+            >
               <div>
-                <label htmlFor="hist-from" className={label}>
-                  ตั้งแต่วันที่
+                <label htmlFor="hist-date" className={label}>
+                  วันที่
                 </label>
                 <input
-                  id="hist-from"
+                  id="hist-date"
                   type="date"
                   className={`${inputClass} w-44`}
                   min={minDate}
                   max={maxDate}
-                  value={rangeFrom}
-                  onChange={(e) => onFrom(e.target.value)}
+                  value={date}
+                  onChange={(e) => e.target.value && setDate(clampIso(e.target.value, minDate, maxDate))}
                 />
               </div>
-              <div>
-                <label htmlFor="hist-to" className={label}>
-                  ถึงวันที่
-                </label>
-                <input
-                  id="hist-to"
-                  type="date"
-                  className={`${inputClass} w-44`}
-                  min={rangeFrom}
-                  max={rangeMax}
-                  value={rangeTo}
-                  onChange={(e) => onTo(e.target.value)}
-                />
-              </div>
-              <button type="submit" className={buttonClass} disabled={pending || rangeError !== null}>
+              <p className="pb-1 text-sm text-slate-700">วันที่เลือก: {fmtThaiDate(date)}</p>
+              <button type="submit" className={buttonClass} disabled={pending}>
                 แสดงข้อมูล
               </button>
-            </div>
-            <p className="text-sm text-slate-700">
-              ช่วงที่เลือก: {fmtThaiDate(rangeFrom)} - {fmtThaiDate(rangeTo)}
-              {rangeError ? null : ` (${rangeDays.toLocaleString("th-TH")} วัน)`}
-            </p>
-            <p className="text-xs text-slate-500">เลือกได้ไม่เกิน {MAX_RANGE_DAYS} วัน</p>
-            {rangeError ? (
-              <p role="alert" className="text-xs text-red-800">
-                {rangeError}
-              </p>
-            ) : null}
-          </form>
-        ) : null}
+            </form>
+          ) : null}
 
-        {mode === "month" ? (
-          <div className="flex flex-wrap items-end gap-3">
-            <div>
-              <label htmlFor="hist-month" className={label}>
-                เดือน
-              </label>
-              <select
-                id="hist-month"
-                className={`${inputClass} w-40`}
-                value={monthNo}
-                disabled={pending}
-                onChange={(e) => setMonthNo(Number(e.target.value))}
-              >
-                {monthsOfYear.map((m) => (
-                  <option key={m} value={m}>
-                    {THAI_MONTHS[m - 1]}
-                  </option>
-                ))}
-              </select>
+          {mode === "range" ? (
+            <form
+              className="space-y-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!rangeError) go({ mode: "range", from: rangeFrom, to: rangeTo });
+              }}
+            >
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label htmlFor="hist-from" className={label}>
+                    ตั้งแต่วันที่
+                  </label>
+                  <input
+                    id="hist-from"
+                    type="date"
+                    className={`${inputClass} w-44`}
+                    min={minDate}
+                    max={maxDate}
+                    value={rangeFrom}
+                    onChange={(e) => onFrom(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="hist-to" className={label}>
+                    ถึงวันที่
+                  </label>
+                  <input
+                    id="hist-to"
+                    type="date"
+                    className={`${inputClass} w-44`}
+                    min={rangeFrom}
+                    max={rangeMax}
+                    value={rangeTo}
+                    onChange={(e) => onTo(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className={buttonClass} disabled={pending || rangeError !== null}>
+                  แสดงข้อมูล
+                </button>
+              </div>
+              <p className="text-sm text-slate-700">
+                ช่วงที่เลือก: {fmtThaiDate(rangeFrom)} - {fmtThaiDate(rangeTo)}
+                {rangeError ? null : ` (${rangeDays.toLocaleString("th-TH")} วัน)`}
+              </p>
+              <p className="text-xs text-slate-500">เลือกได้ไม่เกิน {MAX_RANGE_DAYS} วัน</p>
+              {rangeError ? (
+                <p role="alert" className="text-xs text-red-800">
+                  {rangeError}
+                </p>
+              ) : null}
+            </form>
+          ) : null}
+
+          {mode === "month" ? (
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label htmlFor="hist-month" className={label}>
+                  เดือน
+                </label>
+                <select
+                  id="hist-month"
+                  className={`${inputClass} w-40`}
+                  value={monthNo}
+                  disabled={pending}
+                  onChange={(e) => setMonthNo(Number(e.target.value))}
+                >
+                  {monthsOfYear.map((m) => (
+                    <option key={m} value={m}>
+                      {THAI_MONTHS[m - 1]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="hist-month-year" className={label}>
+                  ปี (พ.ศ.)
+                </label>
+                <select
+                  id="hist-month-year"
+                  className={`${inputClass} w-28`}
+                  value={monthYear}
+                  disabled={pending}
+                  onChange={(e) => setMonthYear(Number(e.target.value))}
+                >
+                  {monthYearList.map((y) => (
+                    <option key={y} value={y}>
+                      {y}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-            <div>
-              <label htmlFor="hist-month-year" className={label}>
-                ปี (พ.ศ.)
+          ) : null}
+
+          {mode === "fy" ? (
+            <div className="max-w-60">
+              <label htmlFor="hist-fy" className={label}>
+                ปีงบประมาณ (พ.ศ.) 1 ต.ค. - 30 ก.ย.
               </label>
               <select
-                id="hist-month-year"
-                className={`${inputClass} w-28`}
-                value={monthYear}
+                id="hist-fy"
+                className={`${inputClass} w-32`}
+                value={fy}
                 disabled={pending}
-                onChange={(e) => setMonthYear(Number(e.target.value))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setFy(v);
+                  goMode("fy", { fy: v });
+                }}
               >
-                {monthYearList.map((y) => (
+                {fyList.map((y) => (
                   <option key={y} value={y}>
                     {y}
                   </option>
                 ))}
               </select>
             </div>
-          </div>
-        ) : null}
+          ) : null}
 
-        {mode === "fy" ? (
-          <div className="max-w-60">
-            <label htmlFor="hist-fy" className={label}>
-              ปีงบประมาณ (พ.ศ.) 1 ต.ค. - 30 ก.ย.
-            </label>
-            <select
-              id="hist-fy"
-              className={`${inputClass} w-32`}
-              value={fy}
-              disabled={pending}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setFy(v);
-                goMode("fy", { fy: v });
-              }}
-            >
-              {fyList.map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-          </div>
-        ) : null}
-
-        {mode === "year" ? (
-          <div className="max-w-60">
-            <label htmlFor="hist-year" className={label}>
-              ปีปฏิทิน (พ.ศ.)
-            </label>
-            <select
-              id="hist-year"
-              className={`${inputClass} w-32`}
-              value={year}
-              disabled={pending}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setYear(v);
-                goMode("year", { year: v });
-              }}
-            >
-              {yearList.map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-          </div>
-        ) : null}
-
-        <div className="flex flex-wrap items-center gap-2 border-t border-brand-100 pt-3">
-          <span className="text-xs text-slate-600">ทางลัด (นับจากวันล่าสุดที่มีข้อมูล):</span>
-          <button
-            type="button"
-            className={buttonGhostClass}
-            disabled={pending}
-            onClick={() => {
-              setMode("month");
-              setMonth(lastMonth);
-              go({ mode: "month", month: lastMonth });
-            }}
-          >
-            เดือนล่าสุด ({fmtThaiMonth(lastMonth)})
-          </button>
-          <button
-            type="button"
-            className={buttonGhostClass}
-            disabled={pending || !canPrevMonth}
-            onClick={() => {
-              setMode("month");
-              setMonth(prevMonthValue);
-              go({ mode: "month", month: prevMonthValue });
-            }}
-          >
-            เดือนก่อนหน้า{canPrevMonth ? ` (${fmtThaiMonth(prevMonthValue)})` : ""}
-          </button>
-          <button
-            type="button"
-            className={buttonGhostClass}
-            disabled={pending}
-            onClick={() => {
-              const f = fiscalYearOf(maxDate);
-              setMode("fy");
-              setFy(f);
-              go({ mode: "fy", y: String(f) });
-            }}
-          >
-            ปีงบประมาณล่าสุด ({fiscalYearOf(maxDate)})
-          </button>
-          {pending ? (
-            <span role="status" className="inline-flex items-center gap-1 text-xs text-slate-600">
-              <Loader2 size={14} className="animate-spin" aria-hidden /> กำลังโหลดข้อมูล...
-            </span>
+          {mode === "year" ? (
+            <div className="max-w-60">
+              <label htmlFor="hist-year" className={label}>
+                ปีปฏิทิน (พ.ศ.)
+              </label>
+              <select
+                id="hist-year"
+                className={`${inputClass} w-32`}
+                value={year}
+                disabled={pending}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setYear(v);
+                  goMode("year", { year: v });
+                }}
+              >
+                {yearList.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </div>
           ) : null}
         </div>
-        <p className="text-xs text-slate-500">
-          ข้อมูลที่มี: {fmtThaiDate(minDate)} - {fmtThaiDate(maxDate)}
+
+        <div className={FILTER_ROW}>
+          <span id="hist-shortcuts" className={FILTER_LABEL}>
+            ทางลัด
+          </span>
+          <div role="group" aria-labelledby="hist-shortcuts" className="flex min-w-0 flex-wrap gap-1">
+            <button
+              type="button"
+              className={buttonGhostClass}
+              disabled={pending}
+              onClick={() => {
+                setMode("month");
+                setMonth(lastMonth);
+                go({ mode: "month", month: lastMonth });
+              }}
+            >
+              เดือนล่าสุด ({fmtThaiMonth(lastMonth)})
+            </button>
+            <button
+              type="button"
+              className={buttonGhostClass}
+              disabled={pending || !canPrevMonth}
+              onClick={() => {
+                setMode("month");
+                setMonth(prevMonthValue);
+                go({ mode: "month", month: prevMonthValue });
+              }}
+            >
+              เดือนก่อนหน้า{canPrevMonth ? ` (${fmtThaiMonth(prevMonthValue)})` : ""}
+            </button>
+            <button
+              type="button"
+              className={buttonGhostClass}
+              disabled={pending}
+              onClick={() => {
+                const f = fiscalYearOf(maxDate);
+                setMode("fy");
+                setFy(f);
+                go({ mode: "fy", y: String(f) });
+              }}
+            >
+              ปีงบประมาณล่าสุด ({fiscalYearOf(maxDate)})
+            </button>
+          </div>
+        </div>
+        <p className={`text-xs text-slate-500 ${FILTER_INDENT}`}>
+          ข้อมูลที่มี: {fmtThaiDate(minDate)} - {fmtThaiDate(maxDate)} · ทางลัดนับจากวันล่าสุดที่มีข้อมูล
         </p>
+
+        {choice ? (
+          <div className="border-t border-brand-100 pt-3">
+            <StepsFilterRows choice={choice} onChange={goFilter} />
+          </div>
+        ) : null}
       </div>
     </Card>
   );

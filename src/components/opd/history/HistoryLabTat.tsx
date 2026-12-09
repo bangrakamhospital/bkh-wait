@@ -1,17 +1,17 @@
-"use client";
-
-import { useState } from "react";
 import {
   LAB_TAT_ROWS,
   LAB_TAT_SEGMENTS,
   PROVINCIAL_PERIODS,
+  STEPS_GROUPS,
   type HistoryLabTat as LabTat,
+  type HistoryStepsFilter,
   type LabTatCell,
+  type LabTatRowKey,
   type LabTatSegment,
-  type ProvincialPeriodKey,
+  type StepsGroupKey,
 } from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
-import { Card, Chip } from "../../ui";
+import { Card } from "../../ui";
 import {
   LAB_TAT_NOTES,
   SUPPRESSED_NOTE,
@@ -73,12 +73,29 @@ function LabRowCells({ c }: { c: LabTatCell }) {
   );
 }
 
-/** One group as a card (phones and tablets). */
-function LabCard({ label, c, total = false }: { label: string; c: LabTatCell; total?: boolean }) {
+/** Marks the row of the patient group chosen in the filter card (it highlights, it does not filter). */
+const MATCH_ROW = "bg-amber-50";
+const MATCH_TEXT = "ตามกลุ่มที่เลือก";
+
+function RowLabel({ label, match }: { label: string; match: boolean }) {
   return (
-    <li className={`rounded-md border p-3 ${total ? "border-brand-200 bg-brand-50" : "border-brand-100"}`}>
+    <>
+      {label}
+      {match ? <span className="block text-xs font-normal text-amber-900">{MATCH_TEXT}</span> : null}
+    </>
+  );
+}
+
+/** One group as a card (phones and tablets). */
+function LabCard({ label, c, total = false, match = false }: { label: string; c: LabTatCell; total?: boolean; match?: boolean }) {
+  return (
+    <li
+      className={`rounded-md border p-3 ${total ? "border-brand-200 bg-brand-50" : match ? `border-amber-300 ${MATCH_ROW}` : "border-brand-100"}`}
+    >
       <div className="flex items-baseline justify-between gap-3">
-        <h3 className={`text-sm ${total ? "font-bold" : "font-semibold"}`}>{label}</h3>
+        <h3 className={`text-sm ${total ? "font-bold" : "font-semibold"}`}>
+          <RowLabel label={label} match={match} />
+        </h3>
         <span className="text-right text-sm">
           <LabCount c={c} />
         </span>
@@ -104,7 +121,7 @@ function LabCard({ label, c, total = false }: { label: string; c: LabTatCell; to
 }
 
 /** X-ray request -> accepted, one line per group (fits a phone). */
-function XrayBlock({ rows }: { rows: { label: string; c: LabTatCell; total?: boolean }[] }) {
+function XrayBlock({ rows }: { rows: { label: string; c: LabTatCell; total?: boolean; match?: boolean }[] }) {
   return (
     <section aria-labelledby="xray-tat-title" className="mt-4 rounded-md border border-brand-100 p-3">
       <h3 id="xray-tat-title" className="text-sm font-semibold">
@@ -130,10 +147,10 @@ function XrayBlock({ rows }: { rows: { label: string; c: LabTatCell; total?: boo
           </tr>
         </thead>
         <tbody className="divide-y divide-brand-100">
-          {rows.map(({ label, c, total }) => (
-            <tr key={label} className={total ? "border-t-2 border-brand-200 bg-brand-50 font-semibold" : undefined}>
+          {rows.map(({ label, c, total, match = false }) => (
+            <tr key={label} className={total ? "border-t-2 border-brand-200 bg-brand-50 font-semibold" : match ? MATCH_ROW : undefined}>
               <th scope="row" className={`px-1.5 py-2 text-left ${total ? "font-bold" : "font-medium"}`}>
-                {label}
+                <RowLabel label={label} match={match} />
               </th>
               <td className={numCell}>{fmtNum(c.xrayVisits)}</td>
               <td className={numCell}>
@@ -148,26 +165,60 @@ function XrayBlock({ rows }: { rows: { label: string; c: LabTatCell; total?: boo
   );
 }
 
+/** Row of the table that holds the filter's group: the LX groups (a lab order is one way in); none for the others. */
+const MATCH: Partial<Record<StepsGroupKey, LabTatRowKey>> = { apptLx: "appt", walkInLx: "walkIn" };
+
+const groupLabel = (g: StepsGroupKey): string => STEPS_GROUPS.find((x) => x.key === g)?.label ?? g;
+
+/** What the group of the filter means for this card (rows are never filtered). */
+function groupNote(group: StepsGroupKey): string | null {
+  if (group === "all") return null;
+  const row = MATCH[group];
+  if (row) {
+    const rowLabel = LAB_TAT_ROWS.find((r) => r.key === row)?.label ?? row;
+    return `กลุ่มที่เลือก “${groupLabel(group)}” อยู่ในแถว “${rowLabel}” (เน้นไว้) ตารางแลปนับเฉพาะ visit ที่มีแลป ส่วน X-ray นับในตาราง X-ray`;
+  }
+  return `กลุ่มที่เลือก “${groupLabel(group)}” คือผู้ป่วยที่ไม่มีแลป X-ray หรือตรวจพิเศษ จึงไม่อยู่ในตารางนี้`;
+}
+
 /**
  * "เวลาแลป": lab turnaround (order -> receipt -> result) and X-ray request -> accepted for the
- * selected period, whole hospital, with the period buttons ทั้งวัน / เช้า / บ่าย (no request).
+ * selected period, whole hospital. Follows the shift of the filter card (ทั้งวัน / เช้า / บ่าย); the
+ * patient group of the filter only highlights its row (นัด / มาเอง), the rows are not filtered.
  */
-export function HistoryLabTat({ data, daysWithData }: { data: LabTat; daysWithData: number }) {
-  const [period, setPeriod] = useState<ProvincialPeriodKey>("all");
+export function HistoryLabTat({
+  data,
+  daysWithData,
+  filter,
+  periodLabel: rangeLabel,
+}: {
+  data: LabTat;
+  daysWithData: number;
+  filter: Pick<HistoryStepsFilter, "shift" | "group">;
+  periodLabel: string;
+}) {
+  const period = filter.shift;
+  const match = MATCH[filter.group] ?? null;
+  const note = groupNote(filter.group);
   const table = data.periods[period];
   const daysNote = labTatDaysNote(daysWithData, data.daysWithLab);
   const cells = [...LAB_TAT_ROWS.map((r) => table.rows[r.key]), table.total];
   const anySuppressed = cells.some((c) => [c.collect, c.process, c.total, c.xray].some((s) => s.suppressed));
   const periodLabel = PROVINCIAL_PERIODS.find((p) => p.key === period)?.label ?? "";
   const rows = [
-    ...LAB_TAT_ROWS.map((r) => ({ label: r.label, c: table.rows[r.key] })),
+    ...LAB_TAT_ROWS.map((r) => ({ label: r.label, c: table.rows[r.key], match: r.key === match })),
     { label: "รวม", c: table.total, total: true },
   ];
 
   return (
     <Card title="เวลาแลป">
-      <p className="mb-2 text-sm text-slate-700">
+      <p className="mb-1 text-sm text-slate-600">
+        {rangeLabel} · <span className="font-medium text-slate-800">ช่วงที่มาลงทะเบียน {periodLabel}</span> (ตามตัวกรอง)
+        · แสดงทุกกลุ่มผู้ป่วย
+      </p>
+      <p className="mb-3 text-xs text-slate-700">
         เวลาเฉลี่ย (นาที) ตั้งแต่สั่งแลปของโรงพยาบาลจนได้ผล ต่อ visit ผู้ป่วยนอกทั้งโรงพยาบาล
+        {note ? <span className="block">{note}</span> : null}
       </p>
       {data.daysWithLab === 0 ? (
         <p role="note" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
@@ -175,13 +226,6 @@ export function HistoryLabTat({ data, daysWithData }: { data: LabTat; daysWithDa
         </p>
       ) : (
         <>
-          <div role="group" aria-label="ช่วงเวลาที่มาลงทะเบียน" className="mb-3 flex flex-wrap gap-1">
-            {PROVINCIAL_PERIODS.map((p) => (
-              <Chip key={p.key} active={period === p.key} onClick={() => setPeriod(p.key)}>
-                {p.label}
-              </Chip>
-            ))}
-          </div>
           {/* Wide screens: table. display:none removes the other layout from assistive technology. */}
           <div className="hidden lg:block">
             <table className="w-full table-fixed border-collapse text-sm">
@@ -219,9 +263,9 @@ export function HistoryLabTat({ data, daysWithData }: { data: LabTat; daysWithDa
               </thead>
               <tbody className="divide-y divide-brand-100">
                 {LAB_TAT_ROWS.map((r) => (
-                  <tr key={r.key}>
+                  <tr key={r.key} className={r.key === match ? MATCH_ROW : undefined}>
                     <th scope="row" className="px-1.5 py-2 text-left font-medium">
-                      {r.label}
+                      <RowLabel label={r.label} match={r.key === match} />
                     </th>
                     <LabRowCells c={table.rows[r.key]} />
                   </tr>
@@ -240,7 +284,7 @@ export function HistoryLabTat({ data, daysWithData }: { data: LabTat; daysWithDa
           {/* Phones and tablets: one card per group. */}
           <ul className="grid gap-3 sm:grid-cols-2 lg:hidden">
             {LAB_TAT_ROWS.map((r) => (
-              <LabCard key={r.key} label={r.label} c={table.rows[r.key]} />
+              <LabCard key={r.key} label={r.label} c={table.rows[r.key]} match={r.key === match} />
             ))}
             <LabCard label="รวม" c={table.total} total />
           </ul>
