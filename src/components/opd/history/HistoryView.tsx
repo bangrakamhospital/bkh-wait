@@ -6,6 +6,7 @@ import { HistoryDefinitions } from "./HistoryDefinitions";
 import { HistoryDetails } from "./HistoryDetails";
 import { HistoryExportButton } from "./HistoryExportButton";
 import { HistoryOriginsSection } from "./HistoryOriginsSection";
+import { HistoryProvincial } from "./HistoryProvincial";
 import { HistoryRoomOriginsProvider } from "./HistoryRoomOrigins";
 import { HistoryStepsByClinic } from "./HistoryStepsByClinic";
 import { HistoryStepsDefinitions } from "./HistoryStepsDefinitions";
@@ -60,6 +61,8 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
           daysWithoutNoLab={data.daysWithoutNoLab}
         />
       </HistoryRoomOriginsProvider>
+
+      <HistoryProvincial data={data.provincial} daysWithData={data.daysWithData} />
 
       <HistoryOriginsSection key={`origins:${baseQuery}`} baseQuery={baseQuery} />
 

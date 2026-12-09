@@ -523,6 +523,11 @@ and other months were not checked. Rounding, suppression and caveats
 (about half of the visits seen are used; `waitRx` includes later doctor
 records): [`opd-history.md`](opd-history.md).
 
+The provincial groups (db/019, `wait.opd_daily_group`: appointment or
+not x lab / X-ray / special exam x morning or afternoon) are shown only on
+`/opd/history` ("แบบจังหวัด") and in its Excel file. **No API returns them**;
+no API output changed.
+
 ### Visit flow (`OpdBoard.flow`, `wait.opd_flow`, db/008)
 
 Starts from the TOTAL: `flow.total` = `COUNT(*) FROM ovst WHERE vstdate = date`

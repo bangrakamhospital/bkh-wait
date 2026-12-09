@@ -340,6 +340,69 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 019 ("แบบจังหวัด", `/opd/history`):
+- 019 creates `wait.opd_daily_group` (aggregates only, at most 32 rows a
+  day: day x morning/afternoon x appointment x lab x X-ray x special exam;
+  visits seen, visits with all six times and the sums in seconds of the five
+  steps; CHECKs like db/011) and adds the nullable column
+  `opd_daily.groups_at`. A day's groups are valid only when every row of
+  the day has `groups_at = steps_at` and the groups' `computed_at` equals
+  it (written in the same transaction as the steps). Grants: `bkh_wait_app`
+  SELECT; the sync role SELECT, INSERT, DELETE (no UPDATE). Nothing is
+  computed by the migration. The old worker, backfill and web app work with
+  019 and never write the groups (a day that they finalize or recount has no
+  valid groups afterwards). The new worker, backfill and web app need 019
+  (without it: `PG_42703` / `PG_42P01`, nothing written / 500; the
+  backfill refuses with "migration 019 (provincial groups) is not
+  applied"), so **migrate first**.
+- The visit query of the worker and the backfill gets `ovst.ovstist` and
+  two more lookups per visit by `vn`: `xray_report xr` (X-ray not
+  cancelled, `xray_status_id <> 4`) and `opitemrece sp` (income `09`).
+  EXPLAIN through the read-only replica, 2026-12-04 and 2026-12-08: `DEPENDENT
+  SUBQUERY`, `ref` on `o.vn` (xr 1 row, sp 2 rows); one day of visits
+  took about 144 ms against about 115 ms before. The plan check now requires
+  exactly these lookups: step 3/10 of `server-upgrade.sh`
+  (`--check-his-limit`) stops with exit 3 if the server plans them
+  otherwise; then roll back and send the EXPLAIN of `VISITS_SQL` to the
+  developers.
+- Rule change: "has lab" (`lb`, db/017 "รวม (ไม่มีแลป)") now needs a
+  `lab_head` row with `item_count > 0` (the rule of db/018); empty master
+  orders no longer count. On 2026-12-01..04 the counts did not change.
+  Stored days keep their figure until they are recounted (step 4).
+- Deploy after 21:00 or on a day off:
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/019_opd_daily_group.sql
+npm run db:migrate                # must print "applying 019_opd_daily_group.sql ... ok"
+# 2. new code (step 3/10 checks the new visit plan before anything else reads HOSxP)
+bash scripts/server-upgrade.sh
+# 3. HOSxP only, no writes: totals.provincialGroups has appt, apptLx, walkIn, walkInLx and all
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-12-04 | grep -A40 '"provincialGroups"'
+# 4. the stored days, month by month after 21:00 ("Recompute the steps of stored days")
+umask 077 && set -o pipefail
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 --dry-run 2>&1 | tee -a logs/backfill-opd.log
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 2>&1 | tee -a logs/backfill-opd.log
+# ... every month up to yesterday, then check (no rows = every finalized day has valid groups):
+sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND groups_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1"
+```
+
+- Until a day is recomputed, the page leaves it out of "แบบจังหวัด" only
+  and says on how many days it was computed ("ยังไม่คำนวณ" when none).
+  Days finalized by the new worker from step 2 on have it at once; today
+  (not finalized) never has groups.
+- Step 4 recounts the steps, the no-lab total and the origins of these days
+  from what HOSxP holds now, exactly like `--resteps` (their figures can
+  change a little: run both SQL checks of "Upgrade notes for 012" and the
+  check of "Upgrade notes for 017" afterwards). Without `--redo` it reads
+  only the days whose no-lab figure or groups are not valid. Each run needs
+  the hospital's approval like the backfill.
+- Rollback: the previous code, **keeping 019** (the old `db:migrate` only
+  warns that it has no file). Days that the old code finalizes or recounts
+  meanwhile lose their valid groups; after returning, run step 4 for those
+  dates (without `--redo` it reads only the days that need it).
+
 Upgrade notes for 018 (waiting for a lab result, `/opd`):
 - 018 adds nullable columns: `opd_state.lab_waiting` (of
   `waiting_for_doctor`, those with a pending lab; CHECK `<= waiting_for_doctor`),
@@ -855,11 +918,11 @@ what HOSxP holds now, including later edits.
 ### Recompute the steps of stored days (`backfill-opd.mjs --steps-only`)
 
 For days that are **already stored**, e.g. after a new step figure (017
-"รวม (ไม่มีแลป)") or a merge rule, when `sync-opd.mjs --resteps` (92 days)
+"รวม (ไม่มีแลป)", 019 "แบบจังหวัด") or a merge rule, when `sync-opd.mjs --resteps` (92 days)
 does not reach them. It never adds a day. For every day of `--from..--to`
 whose `opd_daily` rows are all finalized, it reads the day from HOSxP like
 the backfill and writes **only** the step columns (db/011), their no-lab
-total (db/017) and the origins (db/012) of that day, from that one recount,
+total (db/017), the provincial groups (db/019) and the origins (db/012) of that day, from that one recount,
 in one short transaction under the sync-opd lock, like `--resteps`:
 `visits`, `seen`, wait segments, `opd_hourly`, `finalized_at` and
 `updated_at` do not change, no row is added or deleted. The origins are
@@ -870,8 +933,9 @@ rewritten with the steps because they must add up to them
 node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--redo] [--allow-office-hours] [--max-days=N]
 ```
 
-- **Which days:** without `--redo` only the days whose no-lab figures are
-  not valid yet (`steps_nolab_at` is not `steps_at`), so after a stop the
+- **Which days:** without `--redo` only the days whose no-lab figures or
+  groups are not valid yet (`steps_nolab_at` or `groups_at` is not
+  `steps_at`), so after a stop the
   same command continues; `--redo` recounts every stored finalized day of
   the range. Days without rows (`missing`: use the backfill) and days with
   an open row (`open`: today, or not finalized yet) are not read. The first
@@ -901,8 +965,9 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-D
   lookup by `vn` per table and visit) and one `COUNT(*)`, with a 0.5 s pause
   between days: about the load of one finalized day of the cron worker per
   day read.
-- Afterwards: both SQL checks of "Upgrade notes for 012", and the check of
-  "Upgrade notes for 017" (step 4).
+- Afterwards: both SQL checks of "Upgrade notes for 012", and the checks of
+  "Upgrade notes for 017" and "Upgrade notes for 019" (step 4).
+- Refused (exit 2, nothing read) without db/019.
 
 ## Migrations
 

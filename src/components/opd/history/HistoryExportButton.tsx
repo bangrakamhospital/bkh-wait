@@ -5,6 +5,9 @@ import { Download, Loader2 } from "lucide-react";
 import type { Workbook } from "exceljs";
 import {
   NO_LAB_TOTAL_LABEL,
+  PROVINCIAL_PERIODS,
+  PROVINCIAL_ROWS,
+  PROVINCIAL_TARGET_MINUTES,
   SERVICE_STEPS,
   SERVICE_TOTAL_LABEL,
   type HistoryClinic,
@@ -12,6 +15,7 @@ import {
   type HistorySegment,
   type HistorySteps,
   type OpdHistory,
+  type ProvincialCell,
 } from "@/lib/opd/history-types";
 import { buttonGhostClass } from "../../ui";
 import {
@@ -19,6 +23,8 @@ import {
   LOW_SHARE_PERCENT,
   NO_LAB_MEANING,
   OFFSITE_HISTORY_NOTE,
+  PROVINCIAL_NOTES,
+  PROVINCIAL_VERDICT_TEXT,
   SUPPRESSED_TEXT,
   WEEKDAY_NAMES,
   describeChange,
@@ -27,6 +33,9 @@ import {
   fmtThaiMonth,
   noLabDaysNote,
   noLabState,
+  provincialDaysNote,
+  provincialState,
+  provincialVerdict,
   sortClinics,
   stepsShare,
 } from "./historyFormat";
@@ -147,7 +156,7 @@ const bangkokStamp = (): string => {
 const sanitize = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "");
 
 const OTHER_SHEETS_NOTE =
-  "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
+  "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" และ \"แบบจังหวัด\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
 const STEPS_GROUP_NOTE =
   "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม; จำนวนผู้ป่วยนับเป็นครั้งที่มารับบริการ (มาหลายครั้งนับหลายครั้ง); สัดส่วน = ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย / ผู้ป่วยที่พบแพทย์ ปัดเป็นเปอร์เซ็นต์เต็ม ถ้าต่ำกว่า " + LOW_SHARE_PERCENT + "% ถือว่าข้อมูลน้อย ไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (เกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)";
 const NO_DATA = "ไม่มีข้อมูล";
@@ -234,6 +243,74 @@ function addStepsSheet(wb: Workbook, data: OpdHistory): void {
   });
 }
 
+/** One row of the provincial sheet: period, group, n, seen, 3 waits, total, verdict, screening, doctor. */
+function provincialRow(period: string, group: string, c: ProvincialCell): Cell[] {
+  const state = provincialState(c);
+  if (state === "suppressed") {
+    return [period, group, SUPPRESSED_TEXT, c.seen, ...Array<Cell>(7).fill(SUPPRESSED_TEXT)];
+  }
+  if (state === "none") return [period, group, c.n, c.seen, ...Array<Cell>(7).fill(NO_DATA)];
+  const v = provincialVerdict(c.total);
+  return [period, group, c.n, c.seen, c.waitScreen, c.waitDoctor, c.waitRx, c.total, v ? PROVINCIAL_VERDICT_TEXT[v] : null, c.screen, c.doctor];
+}
+
+/** Second sheet: "แบบจังหวัด" (db/019), the three periods one below the other, as on the page. */
+function addProvincialSheet(wb: Workbook, data: OpdHistory): void {
+  const ws = wb.addWorksheet("แบบจังหวัด");
+  const p = data.provincial;
+  ws.addRow(["เวลารอเฉลี่ยแบบจังหวัด (นาที) ทั้งโรงพยาบาล"]).font = { bold: true, size: 13 };
+  ws.addRow([`${data.period.label} (${fmtPeriodRange(data.period.from, data.period.to)})`]);
+  const days = provincialDaysNote(data.daysWithData, p.daysWithGroups);
+  if (p.daysWithGroups === 0) ws.addRow(["ยังไม่คำนวณ: ช่วงนี้ยังไม่มีวันที่คำนวณตารางแบบจังหวัด"]);
+  else if (days) ws.addRow([days]);
+  ws.addRow([]);
+  const columns = [
+    "ช่วง",
+    "กลุ่ม",
+    "ผู้รับบริการที่มีเวลาครบ (ราย)",
+    "ผู้ป่วยที่พบแพทย์ (ราย)",
+    "รอคัดกรอง (นาที)",
+    "รอพบแพทย์ (นาที)",
+    "รอรับยา (นาที)",
+    "รวม (นาที)",
+    `เกณฑ์ ${PROVINCIAL_TARGET_MINUTES} นาที`,
+    "ซักประวัติ ไม่นับในรวม (นาที)",
+    "แพทย์ตรวจ ไม่นับในรวม (นาที)",
+  ];
+  const head = ws.addRow(columns);
+  head.eachCell((c) => {
+    c.font = { bold: true, color: { argb: "FFFFFFFF" } };
+    c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF115E59" } };
+    c.alignment = { vertical: "middle", wrapText: true };
+  });
+  const add = (vals: Cell[], bold: boolean) => {
+    const row = ws.addRow(vals);
+    row.eachCell({ includeEmpty: true }, (cell, i) => {
+      // Text is stored as a string and never evaluated as a formula, even when it starts with = + - @.
+      if (typeof vals[i - 1] === "string") cell.numFmt = "@";
+      else if (i >= 5 && typeof vals[i - 1] === "number") cell.numFmt = "0.0";
+      cell.border = { top: BORDER, bottom: BORDER, left: BORDER, right: BORDER };
+      if (bold) cell.font = { bold: true };
+    });
+  };
+  if (p.daysWithGroups > 0) {
+    for (const period of PROVINCIAL_PERIODS) {
+      const t = p.periods[period.key];
+      PROVINCIAL_ROWS.forEach((r) => add(provincialRow(period.label, r.label, t.rows[r.key]), false));
+      add(provincialRow(period.label, "รวม", t.total), true);
+    }
+  }
+  ws.addRow([]);
+  PROVINCIAL_NOTES.forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
+  ws.addRow(["ผู้ป่วยที่พบแพทย์ = จำนวนที่พบแพทย์ในกลุ่มนั้น คิดเวลาเฉลี่ยเฉพาะรายที่มีเวลาครบทุกขั้นตอน"]).font = {
+    color: { argb: "FF666666" },
+  };
+  ws.views = [{ state: "frozen", ySplit: head.number, xSplit: 2 }];
+  columns.forEach((_, i) => {
+    ws.getColumn(i + 1).width = i === 1 ? 32 : i === 0 ? 10 : 16;
+  });
+}
+
 async function buildAndDownload(data: OpdHistory): Promise<void> {
   const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
@@ -252,6 +329,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
   ];
 
   addStepsSheet(wb, data);
+  addProvincialSheet(wb, data);
 
   const info = wb.addWorksheet("ช่วงเวลา");
   info.getColumn(1).width = 34;

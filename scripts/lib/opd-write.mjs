@@ -1,11 +1,46 @@
 // Per-day OPD aggregation rows and their PostgreSQL write, shared by
 // scripts/sync-opd.mjs (live, every 5 min) and scripts/backfill-opd.mjs
-// (one-time history). writeDay touches ONLY opd_hourly, opd_daily and
-// opd_daily_origin, writeSteps ONLY the step columns of opd_daily and
-// opd_daily_origin; both must run inside a transaction that holds the
-// advisory lock LOCK_KEY.
+// (one-time history). writeDay touches ONLY opd_hourly, opd_daily,
+// opd_daily_origin and (when it finalizes) opd_daily_group, writeSteps ONLY
+// the step columns of opd_daily, opd_daily_origin and opd_daily_group; both
+// must run inside a transaction that holds the advisory lock LOCK_KEY.
 
 import { emptySteps, isCounted, waitStats } from "./hosxp-opd.mjs";
+
+/**
+ * Replaces the provincial groups (db/019) of a finalized day. Must run in the
+ * transaction that sets steps_at = groups_at = now() in the day's opd_daily
+ * rows, with `groups` = aggregateGroups() of the same visits.
+ */
+export async function writeGroups(client, day, groups) {
+  if (!Array.isArray(groups)) throw new Error("writeGroups needs the groups of the day (aggregateGroups)");
+  await client.query("DELETE FROM opd_daily_group WHERE visit_date = $1::date", [day]);
+  if (groups.length === 0) return;
+  await client.query(
+    `INSERT INTO opd_daily_group (visit_date, period, appt, lab, xray, special, seen, steps_n,
+                                  step_wait_screen_sec, step_screen_sec, step_wait_doctor_sec, step_doctor_sec,
+                                  step_wait_rx_sec, computed_at)
+     SELECT $1::date, x.p, x.a, x.l, x.xr, x.s, x.seen, x.n, x.s1, x.s2, x.s3, x.s4, x.s5, now()
+       FROM unnest($2::text[], $3::boolean[], $4::boolean[], $5::boolean[], $6::boolean[], $7::int[], $8::int[],
+                   $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[])
+            AS x(p, a, l, xr, s, seen, n, s1, s2, s3, s4, s5)`,
+    [
+      day,
+      groups.map((g) => g.period),
+      groups.map((g) => g.appt),
+      groups.map((g) => g.lab),
+      groups.map((g) => g.xray),
+      groups.map((g) => g.special),
+      groups.map((g) => g.seen),
+      groups.map((g) => g.steps.n),
+      groups.map((g) => g.steps.waitScreen),
+      groups.map((g) => g.steps.screen),
+      groups.map((g) => g.steps.waitDoctor),
+      groups.map((g) => g.steps.doctor),
+      groups.map((g) => g.steps.waitRx),
+    ],
+  );
+}
 
 export const LOCK_KEY = 72_517_086; // beds sync uses ...085, migrate ...084
 
@@ -90,20 +125,25 @@ export function restepsProblem(visits, ovstCount, storedSeen) {
 /**
  * Recount of a finalized day: writes ONLY the service-step columns
  * (db/011) and their no-lab total (db/017) in EVERY finalized row of the
- * day, and the origins (db/012) of those rows, all from the same `rows`
- * (one transaction: steps_at = steps_nolab_at = origins_at). visits, seen,
+ * day, the origins (db/012) of those rows, and the provincial groups
+ * (db/019) of the day, all from the same visits: `rows` and `groups`
+ * (aggregateGroups) of one read (one transaction: steps_at = steps_nolab_at
+ * = origins_at = groups_at = computed_at of the groups). visits, seen,
  * segments, opd_hourly, finalized_at and updated_at do not change. A clinic
- * without qualifying visits in the recount gets 0; no row is added.
+ * without qualifying visits in the recount gets 0; no row is added. The
+ * groups cover the whole hospital, so they also hold the visits left out.
  * -> number of qualifying visits left out (their clinic has no row)
  */
-export async function writeSteps(client, day, rows) {
+export async function writeSteps(client, day, rows, groups) {
+  if (!Array.isArray(groups)) throw new Error("writeSteps needs the groups of the day (aggregateGroups)");
   const d = rows.filter((r) => r.e.steps.n > 0);
   const res = await client.query(
     `UPDATE opd_daily o
         SET steps_n = coalesce(x.n, 0), step_wait_screen_sec = coalesce(x.s1, 0), step_screen_sec = coalesce(x.s2, 0),
             step_wait_doctor_sec = coalesce(x.s3, 0), step_doctor_sec = coalesce(x.s4, 0),
             step_wait_rx_sec = coalesce(x.s5, 0), steps_at = now(), origins_at = now(),
-            steps_nolab_n = coalesce(x.nn, 0), steps_nolab_total_sec = coalesce(x.ns, 0), steps_nolab_at = now()
+            steps_nolab_n = coalesce(x.nn, 0), steps_nolab_total_sec = coalesce(x.ns, 0), steps_nolab_at = now(),
+            groups_at = now()
        FROM opd_daily k
        LEFT JOIN unnest($2::text[], $3::int[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[],
                         $9::int[], $10::bigint[])
@@ -125,19 +165,23 @@ export async function writeSteps(client, day, rows) {
     ],
   );
   await writeOrigins(client, day, rows, res.rows.map((r) => r.clinic_code));
+  await writeGroups(client, day, groups);
   return d.reduce((n, r) => n + r.e.steps.n, 0) - res.rows.reduce((n, r) => n + r.steps_n, 0);
 }
 
 /**
  * Replaces the rows of an open day; `finalize` closes it. The service
- * steps (db/011), their no-lab total (db/017) and the origins (db/012) are
- * written only then (before: steps 0, no-lab NULL, no origin rows,
- * steps_at, steps_nolab_at and origins_at NULL). Otherwise older code (a
- * rollback) could finalize the day with steps_at or origins_at set and the
- * figures of only a part of the day. A row that is already finalized keeps
- * its steps and its origins.
+ * steps (db/011), their no-lab total (db/017), the origins (db/012) and the
+ * provincial groups (db/019, `groups` = aggregateGroups of the same visits,
+ * required to finalize) are written only then (before: steps 0, no-lab NULL,
+ * no origin rows, steps_at, steps_nolab_at, origins_at and groups_at NULL).
+ * Otherwise older code (a rollback) could finalize the day with steps_at or
+ * origins_at set and the figures of only a part of the day. A row that is
+ * already finalized keeps its steps and its origins (its groups_at then
+ * differs, so the groups of that day are not valid until a recount).
  */
-export async function writeDay(client, day, rows, finalize) {
+export async function writeDay(client, day, rows, finalize, groups) {
+  if (finalize && !Array.isArray(groups)) throw new Error("writeDay needs the groups of the day to finalize it (aggregateGroups)");
   await client.query("DELETE FROM opd_hourly WHERE visit_date = $1", [day]);
   const hc = [], hh = [], ha = [], hs = [], hws = [], hwn = [], hss = [], hsn = [];
   for (const r of rows) {
@@ -162,7 +206,7 @@ export async function writeDay(client, day, rows, finalize) {
                             screen_wait_minutes, screen_excluded, rx_wait_minutes, rx_excluded, seen_with_rx, segments_at,
                             steps_n, step_wait_screen_sec, step_screen_sec, step_wait_doctor_sec, step_doctor_sec,
                             step_wait_rx_sec, steps_at, origins_at,
-                            steps_nolab_n, steps_nolab_total_sec, steps_nolab_at)
+                            steps_nolab_n, steps_nolab_total_sec, steps_nolab_at, groups_at)
      SELECT $1::date, x.c, x.name, x.v, x.s, x.avg, x.med, x.p90, x.w60,
             CASE WHEN x.waits = '' THEN '{}'::int[] ELSE string_to_array(x.waits, ',')::int[] END,
             CASE WHEN $2::boolean THEN now() END, now(),
@@ -171,7 +215,7 @@ export async function writeDay(client, day, rows, finalize) {
             x.sn, x.s1, x.s2, x.s3, x.s4, x.s5, CASE WHEN $2::boolean THEN now() END,
             CASE WHEN $2::boolean THEN now() END,
             CASE WHEN $2::boolean THEN x.nn END, CASE WHEN $2::boolean THEN x.ns END,
-            CASE WHEN $2::boolean THEN now() END
+            CASE WHEN $2::boolean THEN now() END, CASE WHEN $2::boolean THEN now() END
        FROM unnest($3::text[], $4::text[], $5::int[], $6::int[], $7::numeric[], $8::numeric[], $9::numeric[],
                    $10::numeric[], $11::text[], $12::text[], $13::int[], $14::text[], $15::int[], $16::int[],
                    $17::int[], $18::bigint[], $19::bigint[], $20::bigint[], $21::bigint[], $22::bigint[],
@@ -189,7 +233,7 @@ export async function writeDay(client, day, rows, finalize) {
            step_doctor_sec = EXCLUDED.step_doctor_sec, step_wait_rx_sec = EXCLUDED.step_wait_rx_sec,
            steps_at = EXCLUDED.steps_at, origins_at = EXCLUDED.origins_at,
            steps_nolab_n = EXCLUDED.steps_nolab_n, steps_nolab_total_sec = EXCLUDED.steps_nolab_total_sec,
-           steps_nolab_at = EXCLUDED.steps_nolab_at,
+           steps_nolab_at = EXCLUDED.steps_nolab_at, groups_at = EXCLUDED.groups_at,
            finalized_at = EXCLUDED.finalized_at, updated_at = now()
        WHERE opd_daily.finalized_at IS NULL
      RETURNING clinic_code`,
@@ -228,13 +272,16 @@ export async function writeDay(client, day, rows, finalize) {
               rx_wait_minutes = '{}', rx_excluded = 0, seen_with_rx = 0, segments_at = now(),
               steps_n = 0, step_wait_screen_sec = 0, step_screen_sec = 0, step_wait_doctor_sec = 0,
               step_doctor_sec = 0, step_wait_rx_sec = 0, steps_at = now(),
-              steps_nolab_n = 0, steps_nolab_total_sec = 0, steps_nolab_at = now(),
+              steps_nolab_n = 0, steps_nolab_total_sec = 0, steps_nolab_at = now(), groups_at = now(),
               origins_at = now(), finalized_at = now(), updated_at = now()
         WHERE visit_date = $1 AND finalized_at IS NULL
         RETURNING clinic_code`,
       [day],
     );
-    await writeOrigins(client, day, rows, [...written.rows, ...emptied.rows].map((r) => r.clinic_code));
+    const closed = [...written.rows, ...emptied.rows].map((r) => r.clinic_code);
+    await writeOrigins(client, day, rows, closed);
+    // only when this transaction finalized rows: never replace the groups of a day closed before
+    if (closed.length > 0) await writeGroups(client, day, groups);
   } else {
     await client.query(
       "DELETE FROM opd_daily WHERE visit_date = $1 AND finalized_at IS NULL AND NOT (clinic_code = ANY($2::text[]))",
