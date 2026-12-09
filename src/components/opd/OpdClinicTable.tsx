@@ -51,7 +51,7 @@ function WaitCell({ minutes }: { minutes: number | null }) {
   return <Badge tone={waitTone(minutes)}>{fmtNum(Math.round(minutes))}</Badge>;
 }
 
-/** avg / median / P90 / n-of-base cells of one segment. */
+/** avg / median / n-of-base cells of one segment. */
 function SegmentCells({ s }: { s: WaitSegment }) {
   return (
     <>
@@ -60,9 +60,6 @@ function SegmentCells({ s }: { s: WaitSegment }) {
       </td>
       <td className={cell}>
         <WaitCell minutes={s.medianMinutes} />
-      </td>
-      <td className={cell}>
-        <WaitCell minutes={s.p90Minutes} />
       </td>
       <td
         className={`${cell} text-slate-500`}
@@ -142,10 +139,10 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                   <th rowSpan={2} className={`${cell} align-bottom`}>
                     พบแพทย์แล้ว
                   </th>
-                  <th colSpan={4} className={`${groupHead} text-brand-700`}>
+                  <th colSpan={3} className={`${groupHead} text-brand-700`}>
                     ซักประวัติ → พบแพทย์
                   </th>
-                  <th colSpan={4} className={`${groupHead} text-emerald-700`}>
+                  <th colSpan={3} className={`${groupHead} text-emerald-700`}>
                     พบแพทย์ → รับยา
                   </th>
                   <th rowSpan={2} className={`${cell} align-bottom`}>
@@ -161,11 +158,9 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                 <tr>
                   <th className={cell}>เฉลี่ย</th>
                   <th className={cell}>มัธยฐาน</th>
-                  <th className={cell}>P90</th>
                   <th className={cell}>ราย</th>
                   <th className={cell}>เฉลี่ย</th>
                   <th className={cell}>มัธยฐาน</th>
-                  <th className={cell}>P90</th>
                   <th className={cell}>ราย</th>
                 </tr>
               </thead>
@@ -266,8 +261,7 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
               </p>
               <p>
                 อ้างอิงนิยามเดิม ลงทะเบียน → พบแพทย์ (รวมเวลาไปเจาะเลือด/รอผล Lab ก่อนซักประวัติ): มัธยฐาน{" "}
-                {totals.medianWaitMinutes === null ? "-" : fmtNum(totals.medianWaitMinutes)} นาที, P90{" "}
-                {totals.p90WaitMinutes === null ? "-" : fmtNum(totals.p90WaitMinutes)} นาที
+                {totals.medianWaitMinutes === null ? "-" : fmtNum(totals.medianWaitMinutes)} นาที
               </p>
               <p>
                 visit ที่เจ้าหน้าที่บันทึกใน HOSxP ว่ารับบริการนอกโรงพยาบาล (เช่น ฉีดวัคซีนนอกสถานที่) ไม่นับในเวลารอคอยของตารางนี้

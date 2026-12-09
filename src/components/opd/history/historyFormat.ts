@@ -117,7 +117,7 @@ export function visibleAvg(s: HistorySegment): number | null {
 export const roundMin = (v: number): string => fmtNum(Math.round(v));
 
 /** Text of one statistic: suppressed -> notice, missing -> "-". */
-export function statText(s: HistorySegment, key: "avgMinutes" | "medianMinutes" | "p90Minutes"): string {
+export function statText(s: HistorySegment, key: "avgMinutes" | "medianMinutes"): string {
   if (s.suppressed) return SUPPRESSED_TEXT;
   const v = s[key];
   return v === null ? "-" : roundMin(v);

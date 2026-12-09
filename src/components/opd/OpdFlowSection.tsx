@@ -17,7 +17,7 @@ const definitionOf = new Map(FLOW_DEFS.map((d) => [d.key, d.definition]));
 export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
   if (!flow) {
     return (
-      <Card title="visit ผู้ป่วยนอกวันนี้">
+      <Card title="ผู้ป่วยนอกวันนี้">
         <EmptyState message="ยังไม่มีข้อมูลสถานะ visit วันนี้ (รอการซิงก์รอบถัดไป)" />
       </Card>
     );
@@ -28,9 +28,9 @@ export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
       title={
         <span className="inline-flex items-center gap-2">
           <Users size={18} aria-hidden className="text-brand-600" />
-          visit ผู้ป่วยนอกวันนี้
+          ผู้ป่วยนอกวันนี้
           <span className="text-2xl font-bold text-brand-700 tabular-nums">{fmtNum(flow.total)}</span>
-          <span className="text-sm font-normal text-slate-500">ครั้ง</span>
+          <span className="text-sm font-normal text-slate-500">คน</span>
         </span>
       }
       action={<span className="text-xs text-slate-500">สถานะ ณ {fmtDateTime(flow.asOf)}</span>}
@@ -39,7 +39,7 @@ export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
         <div
           className="flex h-4 w-full overflow-hidden rounded-full bg-slate-200"
           role="img"
-          aria-label={`สัดส่วน visit วันนี้ทั้งหมด ${fmtNum(flow.total)} ครั้ง ตามสถานะปัจจุบัน`}
+          aria-label={`สัดส่วนผู้ป่วยนอกวันนี้ทั้งหมด ${fmtNum(flow.total)} คน ตามสถานะปัจจุบัน`}
         >
           {flow.buckets
             .filter((b) => b.count > 0)
@@ -48,7 +48,7 @@ export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
                 key={b.key}
                 className={bucketColor(b.key)}
                 style={{ width: `${pct(b.count)}%` }}
-                title={`${b.label} ${fmtNum(b.count)} (${fmtPct(pct(b.count))})`}
+                title={`${b.label} ${fmtNum(b.count)} คน (${fmtPct(pct(b.count))})`}
               />
             ))}
         </div>
@@ -62,7 +62,7 @@ export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
               </div>
               <div className="mt-1 text-2xl font-bold tabular-nums">
                 {fmtNum(b.count)}
-                <span className="ml-1 text-xs font-normal text-slate-500">ครั้ง · {fmtPct(pct(b.count))}</span>
+                <span className="ml-1 text-xs font-normal text-slate-500">คน · {fmtPct(pct(b.count))}</span>
               </div>
             </div>
           ))}
@@ -71,7 +71,7 @@ export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
         <details className="text-xs text-slate-600">
           <summary className="inline-flex cursor-pointer items-center gap-1 text-slate-500">
             <Info size={14} aria-hidden />
-            นิยามแต่ละกลุ่ม (1 visit อยู่ได้กลุ่มเดียว ผลรวมเท่ากับ visit ทั้งหมดของวัน)
+            นิยามแต่ละกลุ่ม (แต่ละคนอยู่ได้กลุ่มเดียว ผลรวมเท่ากับผู้ป่วยนอกทั้งหมดของวัน)
           </summary>
           <ul className="mt-2 space-y-1">
             {FLOW_DEFS.map((d) => (
@@ -87,8 +87,9 @@ export function OpdFlowSection({ flow }: { flow: OpdFlow | null }) {
               แต่ไม่นับในเวลารอคอยและไม่แสดงเป็นผู้ป่วยที่อยู่ในโรงพยาบาล
             </li>
             <li className="pt-1 text-slate-500">
-              visit ทั้งหมด = ทุกการลงทะเบียนของวันใน HOSxP (รวม ER, ไม่รวม visit ที่ยกเลิก) ตรงกับ &quot;visit
-              ผู้ป่วยนอก&quot; ของระบบ KPI โรงพยาบาล ถ้าเข้าได้หลายกลุ่ม ใช้ลำดับ: Admit → ER → นอกสถานที่ → กลับบ้าน →
+              ผู้ป่วยนอกทั้งหมด = ทุกการลงทะเบียน (visit) ของวันใน HOSxP (รวม ER, ไม่รวม visit ที่ยกเลิก) นับ 1 คนต่อ 1
+              visit ผู้ที่ลงทะเบียนมากกว่า 1 ครั้งในวันเดียวจึงนับตามจำนวน visit ตรงกับ &quot;visit ผู้ป่วยนอก&quot; ของระบบ KPI
+              โรงพยาบาล ถ้าเข้าได้หลายกลุ่ม ใช้ลำดับ: Admit → ER → นอกสถานที่ → กลับบ้าน →
               ห้องยา/การเงิน → รอซักประวัติ/รอพบแพทย์ → พบแพทย์แล้ว / Lab / บริการอื่น → อื่นๆ
             </li>
           </ul>

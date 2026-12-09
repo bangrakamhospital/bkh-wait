@@ -20,7 +20,7 @@ export function StatValue({
   stat,
 }: {
   segment: HistorySegment;
-  stat: "avgMinutes" | "medianMinutes" | "p90Minutes";
+  stat: "avgMinutes" | "medianMinutes";
 }) {
   const text = statText(segment, stat);
   if (segment.suppressed) return <span className="text-xs text-slate-500">{text}</span>;
