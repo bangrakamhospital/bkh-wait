@@ -95,8 +95,8 @@
 //   the N days before today (days finalized before db/009). Nothing else
 //   of a finalized day changes.
 // --resteps=N (1-92): recompute ONLY the service-step columns (db/011, with
-//   their no-lab total of db/017) and the origins (db/012) of the
-//   finalized days among the N days before today (older days:
+//   their no-lab total of db/017), the origins (db/012) and the provincial
+//   groups (db/019) of the finalized days among the N days before today (older days:
 //   scripts/backfill-opd.mjs --steps-only), both from the SAME recount of what HOSxP holds now and in the
 //   same transaction. visits, seen, segments, opd_hourly, finalized_at and
 //   updated_at stay as they are, so steps_n can be higher than the frozen
@@ -121,6 +121,7 @@ import {
   addDays,
   addSteps,
   aggregateDay,
+  aggregateGroups,
   classifyFlow,
   emptyAgg,
   emptySteps,
@@ -263,9 +264,11 @@ function summarize(h) {
     doctorsActive: h.doctors.get(r.clinic) ?? 0,
     estimatedWait: nowMs === null ? null : estimateWait(r.e.waitingNow, r.e.seenLastHour),
   }));
+  // groups (db/019): the same visits and clinic set as the rows of the day
   const closing = h.closing.map((c) => ({
     day: c.day,
     rows: dayRows(aggregateDay(c.visits, clinicSet, route, null), h.names),
+    groups: aggregateGroups(c.visits, clinicSet),
   }));
   const reseg = h.reseg.map((c) => ({
     day: c.day,
@@ -273,10 +276,10 @@ function summarize(h) {
   }));
   // Own clinic set per day: a clinic that only an old day has must not be
   // added to his_opd_clinic or change the other days.
-  const restep = h.restep.map((c) => ({
-    day: c.day,
-    rows: dayRows(aggregateDay(c.visits, clinicSetOf(h.routes.clinics, c.visits), route, null), h.names),
-  }));
+  const restep = h.restep.map((c) => {
+    const set = clinicSetOf(h.routes.clinics, c.visits);
+    return { day: c.day, rows: dayRows(aggregateDay(c.visits, set, route, null), h.names), groups: aggregateGroups(c.visits, set) };
+  });
   // The flow is always "now": cur_dep is HOSxP's current state (also for --date).
   const flow = classifyFlow(h.visits, clinicSet, route, hisMs(h.clock.now));
   const waiters = nowMs === null ? [] : listWaiters(h.visits, clinicSet, route, nowMs);
@@ -386,6 +389,33 @@ function originReport(s) {
   };
 }
 
+/**
+ * Provincial groups of the day (db/019, aggregates only): seen and n of all groups (seen = totals.seen
+ * when every clinic is in the board), and per row of the page (appointment x lab / X-ray / special).
+ */
+function groupsReport(groups) {
+  const lx = (g) => g.lab || g.xray || g.special;
+  const pick = (f) => {
+    const steps = emptySteps();
+    let seen = 0;
+    for (const g of groups.filter(f)) {
+      seen += g.seen;
+      addSteps(steps, g.steps);
+    }
+    const st = stepStats(steps, seen);
+    const total = st.n ? Math.round(((steps.waitScreen + steps.waitDoctor + steps.waitRx) / st.n / 60) * 10) / 10 : null;
+    return { seen, n: st.n, waitScreen: st.waitScreen, waitDoctor: st.waitDoctor, waitRx: st.waitRx, total };
+  };
+  return {
+    rows: groups.length,
+    appt: pick((g) => g.appt && !lx(g)),
+    apptLx: pick((g) => g.appt && lx(g)),
+    walkIn: pick((g) => !g.appt && !lx(g)),
+    walkInLx: pick((g) => !g.appt && lx(g)),
+    all: pick(() => true),
+  };
+}
+
 function dryRunReport(h, s) {
   const all = s.today.flatMap((r) => r.waits).sort((a, b) => a - b);
   const sum = (k) => s.today.reduce((n, r) => n + r.e[k], 0);
@@ -441,6 +471,7 @@ function dryRunReport(h, s) {
         sum("seenWithRx"),
       ),
       serviceSteps: stepStats(steps, sum("seen")),
+      provincialGroups: groupsReport(aggregateGroups(h.visits, s.clinicSet)),
       longestScreenWait: s.today.reduce((m, r) => (r.e.longestScreenWait === null ? m : Math.max(m ?? 0, r.e.longestScreenWait)), null),
     },
     flow: {
@@ -718,10 +749,10 @@ async function writePg(client, h, s, startedAt) {
     [h.today, run.id, FLOW_BUCKETS, FLOW_BUCKETS.map((b) => s.flow.counts[b])],
   );
 
-  for (const c of s.closing) await writeDay(client, c.day, c.rows, true);
+  for (const c of s.closing) await writeDay(client, c.day, c.rows, true, c.groups);
   for (const c of s.reseg) await writeSegments(client, c.day, c.rows);
   let stepsLeftOut = 0;
-  for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows);
+  for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows, c.groups);
   await writeDay(client, h.today, s.today, false);
 
   await client.query("COMMIT");

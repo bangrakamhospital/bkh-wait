@@ -163,13 +163,31 @@
 // no limit of its own. All steps use the same visits: about half of those
 // seen in November 2026 (none without drugs or without screening).
 // No-lab total (db/017): of the same qualifying visits, those WITHOUT a lab
-// order, i.e. no lab_head row with their vn (any department, time or
-// state; has_lab, one lookup through the lab_head index on vn). nolabN =
-// their number, nolabSec = the sum of their totals (seconds), so nolabN <=
-// n always. Orders are not filtered by state: rejection
+// order, i.e. no lab_head row with their vn and item_count > 0 (any
+// department, time or state; has_lab, one lookup through the lab_head index
+// on vn). Since db/019 the empty "master" orders (item_count 0, header "Lab
+// pending") no longer count; on 2026-12-01 .. 04 this changed no count.
+// nolabN = their number, nolabSec = the sum of their totals (seconds), so
+// nolabN <= n always. Orders are not filtered by state: rejection
 // (lab_perform_status_id 3, lab_head_reject_type) was not used on any day
 // checked (2025-10 .. 2026-12), a deleted order has no row, and an order
 // whose specimen was never received (a few % of the orders) still counts.
+// Provincial groups (db/019, /opd/history "แบบจังหวัด", grouped like the
+// provincial dashboard datacenter.plkhealth.go.th/opd-wait): the same seen
+// visits and the same qualifying steps, for the whole hospital (all
+// clinics, also hidden or merged ones; not split by clinic), by
+//   period    AM when vsttime < 12:00:00 (MORNING_END_HOUR), else PM
+//   appt      ovst.ovstist = '02' (APPOINTMENT_OVSTIST, "นัด"); any other
+//             value or NULL = walk-in ("มาเอง")
+//   lab       has_lab above (a lab_head row of the vn with item_count > 0)
+//   xray      an xray_report row of the vn with xray_status_id <> 4 (not
+//             cancelled; the waiter list's xrayOrdered rule)
+//   special   an opitemrece row of the vn with income '09' (SPECIAL_INCOME,
+//             ตรวจพิเศษ)
+// One lookup per visit for xray and special too (indexes on vn). The
+// provincial "LX" = lab OR xray OR special: the flags are stored apart so
+// the page can combine them. Per group: seen, and n + the five step sums of
+// the qualifying visits. aggregateGroups; at most 32 groups a day.
 // Caveats: waitScreen includes everything before screening (possibly
 // fasting lab). doctor is the first doctor record only: 302 of 4260 visits
 // had a later one that ended before rx (about 56 min later on average),
@@ -297,6 +315,12 @@ export const LONG_WAIT_MINUTES = 180;
 export const STEP_KEYS = ["waitScreen", "screen", "waitDoctor", "doctor", "waitRx"];
 /** rx_dispenser_type_id of the pharmacist who handed the drugs over (ผู้จ่ายยา). */
 export const RX_DISPENSE_TYPE = 4;
+/** Provincial groups (header "Service steps"): ovst.ovstist of an appointment ("นัด"). */
+export const APPOINTMENT_OVSTIST = "02";
+/** Provincial groups: opitemrece.income of special examinations (ตรวจพิเศษ). */
+export const SPECIAL_INCOME = "09";
+/** Provincial groups: registered before this Bangkok hour = AM (vsttime < 12:00:00). */
+export const MORNING_END_HOUR = 12;
 export const ER_DEP = "011";
 /** Departments that are not doctor-exam clinics even with OPD-DOCTOR rows. */
 export const NON_DOCTOR_DEPS = [
@@ -537,8 +561,12 @@ const VISITS_SQL = `SELECT o.vn, TIMESTAMP(o.vstdate, o.vsttime) AS reg_at, o.ma
               WHERE x.vn = o.vn AND x.rx_dispenser_type_id = :rxType) AS rx_at,
             EXISTS (SELECT 1 FROM opitemrece r JOIN drugitems di ON di.icode = r.icode
                      WHERE r.vn = o.vn) AS has_rx,
-            EXISTS (SELECT 1 FROM lab_head lb WHERE lb.vn = o.vn) AS has_lab,
-            ${LAB_PENDING_STATE} AS lab_pending
+            EXISTS (SELECT 1 FROM lab_head lb WHERE lb.vn = o.vn AND lb.item_count > 0) AS has_lab,
+            ${LAB_PENDING_STATE} AS lab_pending,
+            o.ovstist,
+            EXISTS (SELECT 1 FROM xray_report xr
+                     WHERE xr.vn = o.vn AND COALESCE(xr.xray_status_id, 0) <> 4) AS has_xray,
+            EXISTS (SELECT 1 FROM opitemrece sp WHERE sp.vn = o.vn AND sp.income = :specialIncome) AS has_special
        FROM ovst o
       WHERE o.vstdate = :d`;
 const visitsParams = (date) => ({
@@ -547,14 +575,15 @@ const visitsParams = (date) => ({
   hi: vnPrefix(addDays(date, 1)),
   nonDoctor: NON_DOCTOR_CSV,
   rxType: RX_DISPENSE_TYPE,
+  specialIncome: SPECIAL_INCOME,
 });
 
 /**
  * One row per visit of `date` — ALL ovst rows of the day, ER and off-site
  * included (er / offsite = true; isCounted() skips them) — coded fields only:
  * { vn (in-memory join key, never output), regMs, mainDep, curDep, er, offsite, admitted, screened, docDep,
- *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx, hasLab, labPending, labPendingSinceMs } (wait segments,
- *   service steps and lab pending: see header).
+ *   docMs, docEndMs, scrMs, scrEndMs, rxMs, hasRx, hasLab, labPending, labPendingSinceMs, appt, hasXray,
+ *   hasSpecial } (wait segments, service steps, lab pending and provincial groups: see header).
  * scr_end = end of the scr_at row, only for visits with a doctor exam.
  * GROUP_CONCAT instead of ORDER BY ... LIMIT 1: the latter may make the
  * optimizer scan an index in that order instead of using ix_vn. Cutting
@@ -588,6 +617,9 @@ export async function fetchVisits(his, date, merge) {
       hasLab: num(r.has_lab) === 1,
       labPending,
       labPendingSinceMs: Number.isFinite(labSinceMs) ? labSinceMs : null,
+      appt: code(r.ovstist) === APPOINTMENT_OVSTIST,
+      hasXray: num(r.has_xray) === 1,
+      hasSpecial: num(r.has_special) === 1,
     };
   });
 }
@@ -894,6 +926,43 @@ export function stepStats(steps, base) {
   out.nolabN = steps.nolabN;
   out.nolabTotal = steps.nolabN ? round1(steps.nolabSec / steps.nolabN / 60) : null;
   return out;
+}
+
+/** The provincial group of a counted visit with a registration time (header "Service steps"). */
+export function groupOf(v) {
+  return {
+    period: bkkHour(v.regMs) < MORNING_END_HOUR ? "AM" : "PM",
+    appt: v.appt === true,
+    lab: v.hasLab === true,
+    xray: v.hasXray === true,
+    special: v.hasSpecial === true,
+  };
+}
+
+const groupKey = (g) => [g.period, g.appt, g.lab, g.xray, g.special].map((x) => (x === true ? 1 : x === false ? 0 : x)).join("|");
+
+/**
+ * Provincial groups of one closed day (header "Service steps"): the visits
+ * that aggregateDay counts as seen (same clinicSet), for the whole hospital.
+ * -> [{ period: "AM" | "PM", appt, lab, xray, special, seen, steps (emptySteps shape) }],
+ * only groups with seen > 0, in a fixed order (period, then the flags).
+ */
+export function aggregateGroups(visits, clinicSet) {
+  const out = new Map();
+  for (const v of visits) {
+    if (!isCounted(v) || v.regMs === null || !isSeen(v, clinicSet)) continue;
+    const g = groupOf(v);
+    const key = groupKey(g);
+    let e = out.get(key);
+    if (!e) {
+      e = { ...g, seen: 0, steps: emptySteps() };
+      out.set(key, e);
+    }
+    e.seen += 1;
+    const steps = serviceSteps(v);
+    if (steps) addSteps(e.steps, steps);
+  }
+  return [...out].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, e]) => e);
 }
 
 /** Seen by a doctor at a clinic (the board's definition). */

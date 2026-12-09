@@ -1,4 +1,11 @@
-import type { HistoryChange, HistoryNoLab, HistorySegment, HistorySteps } from "@/lib/opd/history-types";
+import {
+  PROVINCIAL_TARGET_MINUTES,
+  type HistoryChange,
+  type HistoryNoLab,
+  type HistorySegment,
+  type HistorySteps,
+  type ProvincialCell,
+} from "@/lib/opd/history-types";
 import { fmtNum } from "../../format";
 
 /** What "ไม่มีแลป" means (definitions, notes, Excel). */
@@ -213,3 +220,74 @@ export const LOW_SHARE_LABEL = "ข้อมูลน้อย";
 export const LOW_SHARE_NOTE = `${LOW_SHARE_LABEL} = ใช้คิดเวลาเฉลี่ยได้ไม่ถึง ${LOW_SHARE_PERCENT}% ของผู้ป่วยที่พบแพทย์ จึงไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (${LOW_SHARE_PERCENT}% เป็นเกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)`;
 export const COUNT_COLUMN_LABEL = "ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย";
 export const COUNT_EXPLAIN = `ช่อง “${COUNT_COLUMN_LABEL}” บอกว่าเวลาเฉลี่ยคิดจากผู้ป่วยกี่ราย จากผู้ป่วยที่พบแพทย์ทั้งหมด (นับเป็นครั้งที่มารับบริการ) ผู้ป่วยที่มีเวลาไม่ครบทุกขั้นตอนจะไม่อยู่ในค่าเฉลี่ย`;
+
+// ---------------------------------------------------------------------------
+// "แบบจังหวัด" (provincial groups, db/019): page, notes and Excel share these
+// ---------------------------------------------------------------------------
+
+const oneDecimal = new Intl.NumberFormat("th-TH", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+/** 63.1 -> "63.1", 63 -> "63.0" (the provincial table always shows one decimal). */
+export const fmtMin1 = (v: number): string => oneDecimal.format(v);
+
+/** "(1 ชม. 3 นาที)" text of a one-decimal average of 60 minutes or more, else null. */
+export const hoursText1 = (v: number): string | null => hoursMinutesText(Math.round(v));
+
+export type ProvincialVerdict = "pass" | "fail";
+
+/** Against the provincial target, judged on the SHOWN one-decimal total (120.0 passes, 120.1 does not). */
+export function provincialVerdict(total: number | null): ProvincialVerdict | null {
+  if (total === null) return null;
+  return Number(total.toFixed(1)) <= PROVINCIAL_TARGET_MINUTES ? "pass" : "fail";
+}
+
+export const PROVINCIAL_VERDICT_TEXT: Record<ProvincialVerdict, string> = {
+  pass: `ไม่เกิน ${PROVINCIAL_TARGET_MINUTES}`,
+  fail: `เกิน ${PROVINCIAL_TARGET_MINUTES}`,
+};
+
+export type ProvincialState = "ok" | "suppressed" | "none";
+
+/** A value, hidden, or no visit with all times in the group. */
+export function provincialState(c: ProvincialCell): ProvincialState {
+  if (c.suppressed) return "suppressed";
+  return c.total === null ? "none" : "ok";
+}
+
+export const PROVINCIAL_WAIT_LABELS = {
+  waitScreen: "รอคัดกรอง",
+  waitDoctor: "รอพบแพทย์",
+  waitRx: "รอรับยา",
+} as const;
+
+export const PROVINCIAL_WAIT_KEYS = ["waitScreen", "waitDoctor", "waitRx"] as const;
+
+/** Definitions (page footnotes and Excel), in this order. */
+export const PROVINCIAL_NOTES = [
+  "เช้า = ลงทะเบียนก่อน 12:00 น. บ่าย = ลงทะเบียนตั้งแต่ 12:00 น. ทั้งวัน = เช้า + บ่าย",
+  "นัด = HOSxP บันทึกประเภทการมาว่ามาตามนัด (ovstist 02) ค่าอื่นหรือไม่ได้บันทึก = มาเอง",
+  "มี LAB/X-RAY/ตรวจพิเศษ = มีอย่างน้อยหนึ่งอย่างใน visit นั้น: สั่งตรวจแลปที่มีรายการตรวจ, สั่ง X-ray ที่ไม่ถูกยกเลิก หรือมีค่าตรวจพิเศษ (หมวดค่าใช้จ่าย 09)",
+  "รอคัดกรอง = ลงทะเบียน → เริ่มซักประวัติ, รอพบแพทย์ = ซักประวัติเสร็จ → แพทย์เริ่มตรวจ, รอรับยา = แพทย์ตรวจเสร็จ → เภสัชกรจ่ายยาให้ผู้ป่วย",
+  `รวม = รอคัดกรอง + รอพบแพทย์ + รอรับยา เกณฑ์ไม่เกิน ${PROVINCIAL_TARGET_MINUTES} นาที ตัดสินจากค่าที่แสดง (ทศนิยม 1 ตำแหน่ง)`,
+  "ค่าเฉลี่ยถ่วงตามจำนวนครั้ง (ผลรวมเวลาของทุกครั้ง ÷ จำนวนครั้ง) แต่ละช่องปัดแยกกัน รวมจึงอาจต่างจากผลบวกของสามช่องได้ 0.1 นาที",
+  "นับทุกห้องตรวจของโรงพยาบาล (รวมห้องที่ไม่แสดงในตารางแผนก) ไม่รวม ER และผู้รับบริการนอกสถานที่ ตัวเลขจึงอาจต่างจากภาพรวมทุกแผนกด้านบน",
+] as const;
+
+/** Footnote: the two steps that are not in the total, with their averages when shown. */
+export function provincialLeftOutNote(c: ProvincialCell): string {
+  const v = (x: number | null) => (x === null ? "" : ` (เฉลี่ย ${fmtMin1(x)} นาที)`);
+  return `เวลาซักประวัติ${v(c.screen)} และเวลาที่แพทย์ตรวจ${v(c.doctor)} ไม่นับใน “รวม”`;
+}
+
+/** Footnote: visits with all times vs visits seen; null when hidden. */
+export function provincialCountNote(c: ProvincialCell): string | null {
+  if (c.n === null) return null;
+  const pct = c.seen > 0 ? Math.round((c.n / c.seen) * 100) : null;
+  return `คิดเฉพาะผู้ป่วยที่มีเวลาครบทุกขั้นตอน ${fmtNum(c.n)} จาก ${fmtNum(c.seen)} รายที่พบแพทย์${pct === null ? "" : ` (${fmtNum(pct)}%)`}`;
+}
+
+/** Note when some days have no groups yet; null when every day has them. */
+export function provincialDaysNote(daysWithData: number, daysWithGroups: number): string | null {
+  if (daysWithGroups >= daysWithData) return null;
+  return `ตารางแบบจังหวัดคำนวณได้ ${fmtNum(daysWithGroups)} จาก ${fmtNum(daysWithData)} วัน วันที่เหลือยังไม่ได้คำนวณ จึงไม่นับในตารางนี้`;
+}

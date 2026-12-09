@@ -106,6 +106,67 @@ export type HistoryNoLab = {
 
 export const NO_LAB_TOTAL_LABEL = "รวม (ไม่มีแลป)";
 
+/** Provincial target of the total wait (รอคัดกรอง + รอพบแพทย์ + รอรับยา), minutes. */
+export const PROVINCIAL_TARGET_MINUTES = 120;
+
+/**
+ * Rows of the provincial table (db/019, grouped like the provincial dashboard
+ * datacenter.plkhealth.go.th/opd-wait). "LX" = a lab order with items, a
+ * non-cancelled X-ray, or a special examination (opitemrece income 09).
+ */
+export const PROVINCIAL_ROWS = [
+  { key: "appt", label: "นัด" },
+  { key: "apptLx", label: "นัด + มี LAB/X-RAY/ตรวจพิเศษ" },
+  { key: "walkIn", label: "มาเอง" },
+  { key: "walkInLx", label: "มาเอง + มี LAB/X-RAY/ตรวจพิเศษ" },
+] as const;
+
+export type ProvincialRowKey = (typeof PROVINCIAL_ROWS)[number]["key"];
+
+/** ทั้งวัน = am + pm (added up when read), เช้า = registered before 12:00, บ่าย = from 12:00. */
+export const PROVINCIAL_PERIODS = [
+  { key: "all", label: "ทั้งวัน" },
+  { key: "am", label: "เช้า" },
+  { key: "pm", label: "บ่าย" },
+] as const;
+
+export type ProvincialPeriodKey = (typeof PROVINCIAL_PERIODS)[number]["key"];
+
+/**
+ * One cell of the provincial table: average minutes over the n visits with
+ * all six times (the service-step visits), ONE decimal, weighted by visit
+ * (sum of seconds / n). total = waitScreen + waitDoctor + waitRx, rounded
+ * once from the seconds (it can differ by 0.1 from the sum of the shown
+ * waits). screen / doctor: the two steps NOT in the total. When
+ * `suppressed` (rules as HistorySegment) or n = 0, every average is null.
+ */
+export type ProvincialCell = {
+  /** Visits used; null when suppressed. */
+  n: number | null;
+  /** Visits seen by a doctor in the group (denominator of n), always shown. */
+  seen: number;
+  waitScreen: number | null;
+  waitDoctor: number | null;
+  waitRx: number | null;
+  total: number | null;
+  screen: number | null;
+  doctor: number | null;
+  suppressed: boolean;
+};
+
+export type ProvincialTable = { rows: Record<ProvincialRowKey, ProvincialCell>; total: ProvincialCell };
+
+/**
+ * The whole hospital (all clinics, also hidden ones: the groups are not
+ * split by clinic), only the days with valid groups (computed with the
+ * day's steps). Days with data but without groups are left out of every
+ * cell: daysWithGroups of OpdHistory.daysWithData.
+ */
+export type HistoryProvincial = {
+  daysWithGroups: number;
+  periods: Record<ProvincialPeriodKey, ProvincialTable>;
+};
+
 /** Same cell in the previous period; change = current - previous (negative = faster). */
 export type HistoryChange = {
   previousAvgMinutes: number | null;
@@ -174,6 +235,8 @@ export type OpdHistory = {
    * serviceStepsNoLab only. Computed on daysWithData - daysWithoutNoLab days.
    */
   daysWithoutNoLab: number;
+  /** "แบบจังหวัด" (db/019). */
+  provincial: HistoryProvincial;
   totals: Omit<HistoryClinic, "clinicCode" | "clinicName">;
   /** Visible clinics with at least one visit seen, in display order. */
   clinics: HistoryClinic[];

@@ -1,8 +1,15 @@
 import { isoWeekday } from "./history-range";
 import {
   HISTORY_MIN_N,
+  PROVINCIAL_PERIODS,
+  PROVINCIAL_ROWS,
   SERVICE_STEPS,
   type HistoryChange,
+  type HistoryProvincial,
+  type ProvincialCell,
+  type ProvincialPeriodKey,
+  type ProvincialRowKey,
+  type ProvincialTable,
   type HistoryNoLab,
   type HistoryClinic,
   type HistoryHour,
@@ -547,5 +554,113 @@ export function publishHistory(
       ([weekday, cell]): HistoryWeekday => ({ weekday, days: cell.days.size, ...publishCell(cell) }),
     ),
     hours: byKey(scope.hours).map(([hour, cell]) => publishHour(hour, cell)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Provincial groups ("แบบจังหวัด", db/019)
+// ---------------------------------------------------------------------------
+
+/** opd_daily_group summed over the days of a period with valid groups (history.ts), per group. */
+export interface ProvincialGroupRow {
+  period: "AM" | "PM";
+  appt: boolean;
+  lab: boolean;
+  xray: boolean;
+  special: boolean;
+  seen: number;
+  steps_n: number;
+  step_wait_screen_sec: number;
+  step_screen_sec: number;
+  step_wait_doctor_sec: number;
+  step_doctor_sec: number;
+  step_wait_rx_sec: number;
+}
+
+/** The provincial "LX": a lab order with items, a non-cancelled X-ray or a special examination. */
+export const hasLx = (g: Pick<ProvincialGroupRow, "lab" | "xray" | "special">): boolean => g.lab || g.xray || g.special;
+
+/** The table row of a group. */
+export function provincialRowOf(g: Pick<ProvincialGroupRow, "appt" | "lab" | "xray" | "special">): ProvincialRowKey {
+  if (g.appt) return hasLx(g) ? "apptLx" : "appt";
+  return hasLx(g) ? "walkInLx" : "walkIn";
+}
+
+class ProvincialSums implements SuppressionCell {
+  n = 0;
+  hidden = false;
+  seen = 0;
+  waitScreen = 0;
+  screen = 0;
+  waitDoctor = 0;
+  doctor = 0;
+  waitRx = 0;
+
+  add(r: ProvincialGroupRow): void {
+    this.seen += r.seen;
+    this.n += r.steps_n;
+    this.waitScreen += r.step_wait_screen_sec;
+    this.screen += r.step_screen_sec;
+    this.waitDoctor += r.step_wait_doctor_sec;
+    this.doctor += r.step_doctor_sec;
+    this.waitRx += r.step_wait_rx_sec;
+  }
+}
+
+/** Average minutes with one decimal from a sum of seconds over n > 0 visits. */
+const avg1 = (seconds: number, n: number): number => Math.round((seconds / n / 60) * 10) / 10;
+
+function publishProvincialCell(c: ProvincialSums): ProvincialCell {
+  const empty = { waitScreen: null, waitDoctor: null, waitRx: null, total: null, screen: null, doctor: null };
+  if (c.hidden) return { n: null, seen: c.seen, ...empty, suppressed: true };
+  if (c.n === 0) return { n: 0, seen: c.seen, ...empty, suppressed: false };
+  return {
+    n: c.n,
+    seen: Math.max(c.seen, c.n),
+    waitScreen: avg1(c.waitScreen, c.n),
+    waitDoctor: avg1(c.waitDoctor, c.n),
+    waitRx: avg1(c.waitRx, c.n),
+    total: avg1(c.waitScreen + c.waitDoctor + c.waitRx, c.n),
+    screen: avg1(c.screen, c.n),
+    doctor: avg1(c.doctor, c.n),
+    suppressed: false,
+  };
+}
+
+/**
+ * The three tables (ทั้งวัน = AM + PM). Suppression (HISTORY_MIN_N, suppress()) of n, for all of
+ * these lists at once, so no cell can be found by subtraction within the result:
+ *   each period: total = the 4 rows; each row and the total: ทั้งวัน = AM + PM.
+ */
+export function buildProvincial(rows: readonly ProvincialGroupRow[], daysWithGroups: number): HistoryProvincial {
+  const keys = PROVINCIAL_ROWS.map((r) => r.key);
+  const make = () => ({ rows: new Map(keys.map((k) => [k, new ProvincialSums()])), total: new ProvincialSums() });
+  const cells = Object.fromEntries(PROVINCIAL_PERIODS.map((p) => [p.key, make()])) as Record<
+    ProvincialPeriodKey,
+    ReturnType<typeof make>
+  >;
+  for (const r of rows) {
+    const row = provincialRowOf(r);
+    for (const p of ["all", r.period === "AM" ? "am" : "pm"] as const) {
+      cells[p].rows.get(row)!.add(r);
+      cells[p].total.add(r);
+    }
+  }
+  const lists: SuppressionList[] = [
+    ...PROVINCIAL_PERIODS.map((p) => ({ total: cells[p.key].total, cells: keys.map((k) => cells[p.key].rows.get(k)!) })),
+    ...keys.map((k) => ({ total: cells.all.rows.get(k)!, cells: [cells.am.rows.get(k)!, cells.pm.rows.get(k)!] })),
+    { total: cells.all.total, cells: [cells.am.total, cells.pm.total] },
+  ];
+  suppress(lists);
+  const publish = (t: ReturnType<typeof make>): ProvincialTable => ({
+    rows: Object.fromEntries(keys.map((k) => [k, publishProvincialCell(t.rows.get(k)!)])) as Record<
+      ProvincialRowKey,
+      ProvincialCell
+    >,
+    total: publishProvincialCell(t.total),
+  });
+  return {
+    daysWithGroups,
+    periods: { all: publish(cells.all), am: publish(cells.am), pm: publish(cells.pm) },
   };
 }

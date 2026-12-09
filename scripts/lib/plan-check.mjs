@@ -11,7 +11,10 @@
 // 2026-12): the visits of some days (PRIMARY o, range / ref), then one
 // DEPENDENT SUBQUERY per lookup, each by the visit (ref o.vn), and drugitems
 // by the icode of opitemrece (lab_head lb, db/017, and lab_head lp, db/018: checked
-// 2026-12-08, both ref on o.vn through the index on vn). After a server upgrade or a changed query,
+// 2026-12-08, both ref on o.vn through the index on vn; xray_report xr and
+// opitemrece sp, db/019: checked 2026-12-08 on 2025-10-15, 2026-12-04 and
+// 2026-12-08, ref on o.vn through ix_ix_vn / ix_vn, 1-2 rows, "Using
+// where"). After a server upgrade or a changed query,
 // run EXPLAIN by hand (README "HOSxP query safety") and change them here
 // deliberately.
 
@@ -37,13 +40,16 @@ export const routePlan = (days) => visitsPlan(days, [{ tables: ["t"], min: 1, ma
 /**
  * VISITS_SQL (one day): lookups in ovst_service_time (t, s), rx (x), opitemrece (r), drugitems (di)
  * and exactly two in lab_head, each by the visit like the others: lb (has_lab, db/017) and
- * lp (lab_pending, db/018).
+ * lp (lab_pending, db/018). db/019 (provincial groups) adds exactly one lookup in xray_report
+ * (xr, has_xray) and one more in opitemrece (sp, has_special): both only `ref` on the visit.
  */
 export const VISITS_PLAN = visitsPlan(1, [
   { tables: ["t", "s", "x", "r"], min: 4, max: 12 },
   { tables: ["di"], min: 1, max: 1, ref: BY_ICODE, types: ["eq_ref"] },
   { tables: ["lb"], min: 1, max: 1 },
   { tables: ["lp"], min: 1, max: 1 },
+  { tables: ["xr"], min: 1, max: 1, types: ["ref"] },
+  { tables: ["sp"], min: 1, max: 1, types: ["ref"] },
 ]);
 
 const EXTRAS = new Set([
