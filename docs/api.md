@@ -456,7 +456,8 @@ only logged-in staff can read.
 | wait (seen) | doctor exam start − registration, minutes (negative → 0). Waits over 720 min (doctor screen opened on a later day) are left out of the averages. |
 | waiting now (`waitingNow`) | visit of today with a clinic, no doctor exam start yet, not admitted (`ovst.an` empty), `cur_dep` not pharmacy `013` / cashier `014` / home `999` / IPD `010` / ER `011`, and registered at most **480 min** ago (older ones are treated as stale — the patient left or the doctor never opened the screen). |
 | `waitingForDoctor` | of those: already screened (`OPD-SCREEN` row) or `cur_dep` is the clinic itself — waiting in front of the doctor room. |
-| `labWaiting` (db/018) | of `waitingForDoctor`: the visits waiting for a lab result (รอผลแลป) — at least one `lab_head` row of the visit with `item_count > 0`, `confirm_report <> 'Y'` and not rejected (`lab_perform_status_id <> 3`). Orders without items are the empty "master" orders that HOSxP links its split orders to; they are never confirmed and do not count. `null` when the last sync was made by code from before db/018. `totals.labWaiting` = the sum, `null` when any clinic's is `null`. Definition: `scripts/lib/hosxp-opd.mjs` "Lab pending". |
+| `labWaiting` (db/018) | of `waitingForDoctor`: the visits waiting for a lab result (รอผลแลป) — at least one `lab_head` row of the visit with `item_count > 0`, `confirm_report <> 'Y'` and not rejected (`lab_perform_status_id <> 3`). Orders without items are the empty "master" orders that HOSxP links its split orders to; they are never confirmed and do not count. **Since db/020 in-house orders only:** orders of the forms "08 - EXTERNAL LAB" and "LAB รายงานผลเอง" (`lab_form_id` 3 and 22) no longer count, so the value can be lower than before for the same visits. `null` when the last sync was made by code from before db/018. `totals.labWaiting` = the sum, `null` when any clinic's is `null`. Definition: `scripts/lib/hosxp-opd.mjs` "Lab pending". |
+| `labDetail` (db/020) | split of `labWaiting`: `{ notReceived, inLab, avgSinceOrderMinutes, longestSinceOrderMinutes }`. `notReceived` = no specimen of the visit's pending orders received yet (ยังไม่ได้รับสิ่งส่งตรวจ), `inLab` = at least one received, report not confirmed (แลปกำลังทำ); `notReceived + inLab = labWaiting`. The minutes are now − the earliest pending order time (from registration when the order is earlier), whole minutes, over the visits with an order time; `null` when none has one. `null` when the last sync was made by code from before db/020 (or `labWaiting` is `null`). `totals.labDetail`: over all clinics (mean over all their visits, not of the clinic means), `null` when any clinic's is `null`. Counts and minutes only, no visit. |
 | `longestWaitMinutes` | longest registration → now among `waitingNow` (0 when none) |
 | `seenToday`, `avg/median/p90WaitMinutes` | visits whose doctor exam start is today, at this clinic; wait stats over those (null when none) |
 | `seenLastHour` | doctor exam starts in the last 60 min |
@@ -527,6 +528,10 @@ The provincial groups (db/019, `wait.opd_daily_group`: appointment or
 not x lab / X-ray / special exam x morning or afternoon) are shown only on
 `/opd/history` ("แบบจังหวัด") and in its Excel file. **No API returns them**;
 no API output changed.
+
+The lab and X-ray turnaround (db/020, `wait.opd_daily_lab`: morning or
+afternoon x appointment) is likewise shown only on `/opd/history`
+("เวลาแลป") and in its Excel file; no API returns it.
 
 ### Visit flow (`OpdBoard.flow`, `wait.opd_flow`, db/008)
 
@@ -654,7 +659,8 @@ Types: `src/lib/opd/waiter-types.ts` (`ClinicWaiters`, `OpdWaiter`).
       "registeredAt": "2026-11-27T01:35:00.000Z", "screenedAt": "2026-11-27T01:50:00.000Z",
       "minutesSinceRegistration": 380, "minutesSinceScreening": 305,
       "curDep": "061", "curDepName": "จุดซักประวัติตรวจโรคทั่วไป",
-      "labPending": true, "labPendingSince": "2026-11-27T01:15:00.000Z", "xrayOrdered": false }
+      "labPending": true, "labPendingSince": "2026-11-27T01:15:00.000Z",
+      "labReceivedAt": "2026-11-27T01:40:00.000Z", "xrayOrdered": false }
   ]
 }
 ```
@@ -672,7 +678,11 @@ Types: `src/lib/opd/waiter-types.ts` (`ClinicWaiters`, `OpdWaiter`).
   without a confirmed report, empty master orders included).
   `labPendingSince` (db/018) = the earliest order time
   (`order_date` + `order_time`) of the pending orders; `null` when none is
-  pending, the time is missing, or the row was written by older code. `xrayOrdered` = an X-ray request (not
+  pending, the time is missing, or the row was written by older code.
+  `labReceivedAt` (db/020) = the earliest receive time of the pending
+  orders' specimens; `null` when none is received yet ("ยังไม่ได้รับ"),
+  when not pending, or when the row was written by code from before db/020.
+  Since db/020 `labPending` counts in-house orders only (see `labWaiting`). `xrayOrdered` = an X-ray request (not
   cancelled); HOSxP here does not record when the film was taken.
 - Minutes are as of `asOf` (the OPD sync, every 5 min). Order: non-stale
   first, longest wait (since screening, else since registration) first.
@@ -829,6 +839,16 @@ Same auth / rate limit / audit as the other `/api/v1` endpoints.
 - `totals` and `clinics` no longer include off-site visits in any figure
   (waiting, seen, averages, active doctors, estimates). They can be lower
   than before for the same day. The field names did not change.
+
+**Changed with db/020 (lab turnaround):**
+- `labWaiting` (clinics and totals) counts in-house lab orders only:
+  external orders ("08 - EXTERNAL LAB", "LAB รายงานผลเอง") no longer
+  count, so it can be lower than before for the same visits.
+- New field `labDetail` in each clinic and in `totals` (see the board
+  table above; `null` until the new worker has run). Clients must accept
+  fields they do not know.
+- The history of the lab turnaround (`wait.opd_daily_lab`, "เวลาแลป" on
+  `/opd/history`) is not in any `/api/v1` endpoint.
 
 ### Central API: `GET /api/v1/opd/daily?from=YYYY-MM-DD&to=YYYY-MM-DD`
 

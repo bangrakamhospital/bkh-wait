@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Download, Loader2 } from "lucide-react";
 import type { Workbook } from "exceljs";
 import {
+  LAB_TAT_ROWS,
   NO_LAB_TOTAL_LABEL,
   PROVINCIAL_PERIODS,
   PROVINCIAL_ROWS,
@@ -14,12 +15,15 @@ import {
   type HistoryNoLab,
   type HistorySegment,
   type HistorySteps,
+  type LabTatCell,
+  type LabTatSegment,
   type OpdHistory,
   type ProvincialCell,
 } from "@/lib/opd/history-types";
 import { buttonGhostClass } from "../../ui";
 import {
   COUNT_COLUMN_LABEL,
+  LAB_TAT_NOTES,
   LOW_SHARE_PERCENT,
   NO_LAB_MEANING,
   OFFSITE_HISTORY_NOTE,
@@ -27,10 +31,12 @@ import {
   PROVINCIAL_VERDICT_TEXT,
   SUPPRESSED_TEXT,
   WEEKDAY_NAMES,
+  XRAY_TAT_NOTES,
   describeChange,
   fmtPeriodRange,
   fmtThaiDate,
   fmtThaiMonth,
+  labTatDaysNote,
   noLabDaysNote,
   noLabState,
   provincialDaysNote,
@@ -156,7 +162,7 @@ const bangkokStamp = (): string => {
 const sanitize = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "");
 
 const OTHER_SHEETS_NOTE =
-  "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" และ \"แบบจังหวัด\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
+  "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" \"แบบจังหวัด\" และ \"เวลาแลป\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
 const STEPS_GROUP_NOTE =
   "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม; จำนวนผู้ป่วยนับเป็นครั้งที่มารับบริการ (มาหลายครั้งนับหลายครั้ง); สัดส่วน = ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย / ผู้ป่วยที่พบแพทย์ ปัดเป็นเปอร์เซ็นต์เต็ม ถ้าต่ำกว่า " + LOW_SHARE_PERCENT + "% ถือว่าข้อมูลน้อย ไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (เกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)";
 const NO_DATA = "ไม่มีข้อมูล";
@@ -311,6 +317,89 @@ function addProvincialSheet(wb: Workbook, data: OpdHistory): void {
   });
 }
 
+/** Average, n and the over-60 / over-120 shares of one segment ("ปกปิด" / "ไม่มีข้อมูล" without a value). */
+function tatCells(s: LabTatSegment, shares: boolean): Cell[] {
+  const hidden = (k: number) => Array<Cell>(k).fill(SUPPRESSED_TEXT);
+  if (s.suppressed) return hidden(shares ? 4 : 2);
+  const v = s.avgMinutes === null ? NO_DATA : s.avgMinutes;
+  return shares ? [v, s.n, s.over60Pct ?? NO_DATA, s.over120Pct ?? NO_DATA] : [v, s.n];
+}
+
+/** One row of the lab sheet: period, group, lab visits, 3 segments, shares, dropped, X-ray. */
+function labRow(period: string, group: string, c: LabTatCell): Cell[] {
+  return [
+    period,
+    group,
+    c.labVisits,
+    ...tatCells(c.collect, false),
+    ...tatCells(c.process, false),
+    ...tatCells(c.total, true),
+    c.total.suppressed ? SUPPRESSED_TEXT : c.total.dropped,
+    c.xrayVisits,
+    ...tatCells(c.xray, true).slice(0, 3),
+  ];
+}
+
+/** Third sheet: "เวลาแลป" (db/020), the three periods one below the other, as on the page. */
+function addLabSheet(wb: Workbook, data: OpdHistory): void {
+  const ws = wb.addWorksheet("เวลาแลป");
+  const l = data.labTat;
+  ws.addRow(["เวลาแลปและ X-ray เฉลี่ย (นาที) ทั้งโรงพยาบาล"]).font = { bold: true, size: 13 };
+  ws.addRow([`${data.period.label} (${fmtPeriodRange(data.period.from, data.period.to)})`]);
+  const days = labTatDaysNote(data.daysWithData, l.daysWithLab);
+  if (l.daysWithLab === 0) ws.addRow(["ยังไม่คำนวณ: ช่วงนี้ยังไม่มีวันที่คำนวณเวลาแลป"]);
+  else if (days) ws.addRow([days]);
+  ws.addRow([]);
+  const columns = [
+    "ช่วง",
+    "กลุ่ม",
+    "ผู้ป่วยที่มีแลป (ราย)",
+    "รอรับสิ่งส่งตรวจ (นาที)",
+    "รอรับสิ่งส่งตรวจ (ราย)",
+    "แลปดำเนินการ (นาที)",
+    "แลปดำเนินการ (ราย)",
+    "รวม สั่ง→ได้ผล (นาที)",
+    "รวม สั่ง→ได้ผล (ราย)",
+    "รวมเกิน 60 นาที (%)",
+    "รวมเกิน 120 นาที (%)",
+    "รวม: ตัดออก ติดลบหรือเกิน 8 ชม. (ราย)",
+    "ผู้ป่วยที่สั่ง X-ray (ราย)",
+    "X-ray ขอ→รับเข้าห้อง (นาที)",
+    "X-ray ขอ→รับเข้าห้อง (ราย)",
+    "X-ray เกิน 60 นาที (%)",
+  ];
+  const head = ws.addRow(columns);
+  head.eachCell((c) => {
+    c.font = { bold: true, color: { argb: "FFFFFFFF" } };
+    c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF115E59" } };
+    c.alignment = { vertical: "middle", wrapText: true };
+  });
+  const decimals = new Set([4, 6, 8, 14]);
+  const add = (vals: Cell[], bold: boolean) => {
+    const row = ws.addRow(vals);
+    row.eachCell({ includeEmpty: true }, (cell, i) => {
+      // Text is stored as a string and never evaluated as a formula, even when it starts with = + - @.
+      if (typeof vals[i - 1] === "string") cell.numFmt = "@";
+      else if (decimals.has(i) && typeof vals[i - 1] === "number") cell.numFmt = "0.0";
+      cell.border = { top: BORDER, bottom: BORDER, left: BORDER, right: BORDER };
+      if (bold) cell.font = { bold: true };
+    });
+  };
+  if (l.daysWithLab > 0) {
+    for (const period of PROVINCIAL_PERIODS) {
+      const t = l.periods[period.key];
+      LAB_TAT_ROWS.forEach((r) => add(labRow(period.label, r.label, t.rows[r.key]), false));
+      add(labRow(period.label, "รวม", t.total), true);
+    }
+  }
+  ws.addRow([]);
+  [...LAB_TAT_NOTES, ...XRAY_TAT_NOTES].forEach((n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }));
+  ws.views = [{ state: "frozen", ySplit: head.number, xSplit: 2 }];
+  columns.forEach((_, i) => {
+    ws.getColumn(i + 1).width = i === 1 ? 14 : i === 0 ? 10 : 16;
+  });
+}
+
 async function buildAndDownload(data: OpdHistory): Promise<void> {
   const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
@@ -330,6 +419,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
 
   addStepsSheet(wb, data);
   addProvincialSheet(wb, data);
+  addLabSheet(wb, data);
 
   const info = wb.addWorksheet("ช่วงเวลา");
   info.getColumn(1).width = 34;

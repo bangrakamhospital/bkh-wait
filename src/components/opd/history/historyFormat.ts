@@ -291,3 +291,33 @@ export function provincialDaysNote(daysWithData: number, daysWithGroups: number)
   if (daysWithGroups >= daysWithData) return null;
   return `ตารางแบบจังหวัดคำนวณได้ ${fmtNum(daysWithGroups)} จาก ${fmtNum(daysWithData)} วัน วันที่เหลือยังไม่ได้คำนวณ จึงไม่นับในตารางนี้`;
 }
+
+// ---------------------------------------------------------------------------
+// "เวลาแลป" (lab and X-ray turnaround, db/020): page, notes and Excel share these
+// ---------------------------------------------------------------------------
+
+/** Whole percent as "12%", "-" without a value. */
+export const pctText = (v: number | null): string => (v === null ? "-" : `${fmtNum(v)}%`);
+
+/** Note when some days have no lab turnaround yet; null when every day has it. */
+export function labTatDaysNote(daysWithData: number, daysWithLab: number): string | null {
+  if (daysWithLab >= daysWithData) return null;
+  return `เวลาแลปคำนวณได้ ${fmtNum(daysWithLab)} จาก ${fmtNum(daysWithData)} วัน วันที่เหลือยังไม่ได้คำนวณ จึงไม่นับในตารางนี้`;
+}
+
+/** Definitions of the lab table (page footnotes and Excel), in this order. */
+export const LAB_TAT_NOTES = [
+  "นับทุก visit ผู้ป่วยนอกที่มีใบสั่งแลปของโรงพยาบาล ทั้งที่พบแพทย์และไม่พบแพทย์ (เช่น มาเจาะเลือดอย่างเดียว) ไม่ใช่เฉพาะผู้ที่มีเวลาครบทุกขั้นตอน ไม่รวม ER และผู้รับบริการนอกสถานที่",
+  "ไม่นับใบสั่งที่ไม่มีรายการตรวจ ใบสั่งที่ถูก reject ใบสั่ง “08 - EXTERNAL LAB” (ส่งตรวจภายนอก ได้ผลเป็นวัน) และ “LAB รายงานผลเอง” (หน่วยงานบันทึกผลเอง)",
+  "คิดต่อ visit: รอรับสิ่งส่งตรวจ = เวลาสั่งแลปแรก → เวลาที่แลปรับสิ่งส่งตรวจแรก, แลปดำเนินการ = รับสิ่งส่งตรวจแรก → ยืนยันผลรายการสุดท้าย, รวม = สั่งแลปแรก → ยืนยันผลรายการสุดท้าย",
+  "เวลาได้ผล = เวลารายงานผลที่ยืนยันใน HOSxP (ไม่ใช้เวลาล็อกผลอัตโนมัติ) visit ที่ไม่มีเวลาใดเวลาหนึ่งไม่นับในช่องนั้น จำนวนรายจึงต่างกันได้ในแต่ละช่อง",
+  "ตัดค่าที่ติดลบหรือเกิน 8 ชั่วโมงออก (นับไว้ใน “ตัดออก”) ค่าเฉลี่ยถ่วงตามจำนวนครั้ง (ผลรวมเวลาของทุกครั้ง ÷ จำนวนครั้ง)",
+  "เกิน 60 / 120 นาที = ร้อยละของ visit ที่ “รวม สั่ง→ได้ผล” นานกว่า 60 / 120 นาที",
+  "เช้า = ลงทะเบียนก่อน 12:00 น. บ่าย = ตั้งแต่ 12:00 น. นัด = HOSxP บันทึกว่ามาตามนัด (ovstist 02) ค่าอื่น = มาเอง",
+] as const;
+
+/** Definitions of the X-ray block (page and Excel). */
+export const XRAY_TAT_NOTES = [
+  "ขอ → รับเข้าห้อง X-ray = เวลาที่ส่งคำขอ X-ray แรกของ visit → เวลาที่ HOSxP บันทึกว่ารับคำขอ (accept) ล่าสุด ยังไม่ได้ยืนยันว่าเป็นเวลาที่ถ่ายภาพจริง ไม่นับคำขอที่ถูกยกเลิก",
+  "HOSxP ของโรงพยาบาลยังไม่มีเวลาได้ผล X-ray (เวลาถ่ายเสร็จ เวลาอ่านผล และเวลาจาก PACS ว่างทั้งหมด) จึงวัดถึงได้ผลไม่ได้ หากต้องการวัด ต้องบันทึกเวลาถ่ายเสร็จ (examined) และเวลารายงานผล (report) ใน HOSxP หรือเชื่อมเวลาจาก PACS",
+] as const;

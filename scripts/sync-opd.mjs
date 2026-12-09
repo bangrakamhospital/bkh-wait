@@ -22,15 +22,18 @@
 //      visits of every open earlier day (to finalize it)
 //   3. PostgreSQL, ONE transaction (advisory lock): his_opd_clinic,
 //      opd_route (when refreshed), sync_run (job 'opd'), opd_state
-//      (replaced; with lab_waiting / longest_screen_wait_lab, db/018),
+//      (replaced; with lab_waiting / longest_screen_wait_lab, db/018, and
+//      its split lab_not_received / lab_in_lab / lab_since_* /
+//      lab_longest_minutes, db/020),
 //      opd_state_origin (RESTRICTED, replaced: opd_state split
 //      by origin department, from the same visits, db/012), opd_hourly + opd_daily of today (replaced / upserted),
 //      opd_flow of today (replaced: where every visit of the day is now,
 //      the buckets sum to COUNT(*) FROM ovst), opd_waiter (RESTRICTED,
 //      replaced: HN + queue number of the visits waiting now, db/010,
-//      with lab_pending_since of db/018 —
+//      with lab_pending_since of db/018 and lab_received_at of db/020 —
 //      write-only for this role, never printed or logged), earlier open
-//      days recomputed and finalized (with their opd_daily_origin)
+//      days recomputed and finalized (with their opd_daily_origin,
+//      opd_daily_group and opd_daily_lab, db/019 / db/020)
 //   4. on failure: rollback, a sync_run row (job 'opd', ok = false, short
 //      error code only), exit code 1
 // Re-running is safe: every write is an upsert / replace.
@@ -95,8 +98,8 @@
 //   the N days before today (days finalized before db/009). Nothing else
 //   of a finalized day changes.
 // --resteps=N (1-92): recompute ONLY the service-step columns (db/011, with
-//   their no-lab total of db/017), the origins (db/012) and the provincial
-//   groups (db/019) of the finalized days among the N days before today (older days:
+//   their no-lab total of db/017), the origins (db/012), the provincial
+//   groups (db/019) and the lab turnaround (db/020) of the finalized days among the N days before today (older days:
 //   scripts/backfill-opd.mjs --steps-only), both from the SAME recount of what HOSxP holds now and in the
 //   same transaction. visits, seen, segments, opd_hourly, finalized_at and
 //   updated_at stay as they are, so steps_n can be higher than the frozen
@@ -122,6 +125,7 @@ import {
   addSteps,
   aggregateDay,
   aggregateGroups,
+  aggregateLab,
   classifyFlow,
   emptyAgg,
   emptySteps,
@@ -138,6 +142,7 @@ import {
   checkVisitsPlan,
   FLOW_BUCKETS,
   hisMs,
+  LAB_SEGMENTS,
   listWaiters,
   stepStats,
   waitStats,
@@ -269,6 +274,7 @@ function summarize(h) {
     day: c.day,
     rows: dayRows(aggregateDay(c.visits, clinicSet, route, null), h.names),
     groups: aggregateGroups(c.visits, clinicSet),
+    lab: aggregateLab(c.visits),
   }));
   const reseg = h.reseg.map((c) => ({
     day: c.day,
@@ -278,7 +284,12 @@ function summarize(h) {
   // added to his_opd_clinic or change the other days.
   const restep = h.restep.map((c) => {
     const set = clinicSetOf(h.routes.clinics, c.visits);
-    return { day: c.day, rows: dayRows(aggregateDay(c.visits, set, route, null), h.names), groups: aggregateGroups(c.visits, set) };
+    return {
+      day: c.day,
+      rows: dayRows(aggregateDay(c.visits, set, route, null), h.names),
+      groups: aggregateGroups(c.visits, set),
+      lab: aggregateLab(c.visits),
+    };
   });
   // The flow is always "now": cur_dep is HOSxP's current state (also for --date).
   const flow = classifyFlow(h.visits, clinicSet, route, hisMs(h.clock.now));
@@ -311,6 +322,7 @@ function waiterRows(s, details, names) {
       curDepName: w.curDep ? (names.get(w.curDep) ?? `แผนก ${w.curDep}`).slice(0, 120) : null,
       labPending: w.labPending,
       labPendingSince: w.labPendingSinceMs === null ? null : new Date(w.labPendingSinceMs).toISOString(),
+      labReceivedAt: w.labReceivedMs === null ? null : new Date(w.labReceivedMs).toISOString(),
       xrayOrdered: d.xrayOrdered,
     });
   }
@@ -318,7 +330,7 @@ function waiterRows(s, details, names) {
 }
 
 const emptyWaiterCount = () => ({
-  waiters: 0, waitersForDoctor: 0, labWaiting: 0, stale: 0, labPending: 0, xrayOrdered: 0, over180: 0, longestScreen: null,
+  waiters: 0, waitersForDoctor: 0, labWaiting: 0, labNotReceived: 0, stale: 0, labPending: 0, xrayOrdered: 0, over180: 0, longestScreen: null,
 });
 
 /** Waiter COUNTS per clinic vs the board (dry run; no HN, no VN). */
@@ -330,7 +342,10 @@ function waiterReport(s, rows) {
     else {
       e.waiters += 1;
       if (w.stage === "doctor") e.waitersForDoctor += 1;
-      if (w.stage === "doctor" && w.labPending) e.labWaiting += 1;
+      if (w.stage === "doctor" && w.labPending) {
+        e.labWaiting += 1;
+        if (w.labReceivedAt === null) e.labNotReceived += 1;
+      }
       if (w.minScr !== null && w.minScr <= 480) e.longestScreen = Math.max(e.longestScreen ?? 0, w.minScr);
     }
     if (w.labPending) e.labPending += 1;
@@ -348,11 +363,13 @@ function waiterReport(s, rows) {
         boardWaitingForDoctor: r.e.waitingForDoctor,
         boardLongestScreenWait: r.e.longestScreenWait,
         boardLabWaiting: r.e.labWaiting,
+        boardLabNotReceived: r.e.labNotReceived,
         ...e,
         match:
           e.waiters === r.e.waitingNow &&
           e.waitersForDoctor === r.e.waitingForDoctor &&
           e.labWaiting === r.e.labWaiting &&
+          e.labNotReceived === r.e.labNotReceived &&
           e.longestScreen === r.e.longestScreenWait,
       };
     });
@@ -416,6 +433,30 @@ function groupsReport(groups) {
   };
 }
 
+/** Lab and X-ray turnaround of the day (db/020, aggregates only): per row of the page and in all. */
+function labReport(lab) {
+  const avg = (t) => (t.n ? Math.round((t.sec / t.n / 60) * 10) / 10 : null);
+  const seg = (t) => ({ n: t.n, avg: avg(t), over60: t.over60, over120: t.over120, dropped: t.dropped });
+  const pick = (f) => {
+    const sum = { labVisits: 0, xrayVisits: 0 };
+    const tats = Object.fromEntries([...LAB_SEGMENTS, "xray"].map((k) => [k, { n: 0, sec: 0, over60: 0, over120: 0, dropped: 0 }]));
+    for (const r of lab.filter(f)) {
+      sum.labVisits += r.labVisits;
+      sum.xrayVisits += r.xrayVisits;
+      for (const [k, t] of Object.entries(tats)) for (const x of Object.keys(t)) t[x] += r[k][x];
+    }
+    return { ...sum, ...Object.fromEntries(Object.entries(tats).map(([k, t]) => [k, seg(t)])) };
+  };
+  return {
+    rows: lab.length,
+    appt: pick((r) => r.appt),
+    walkIn: pick((r) => !r.appt),
+    am: pick((r) => r.period === "AM"),
+    pm: pick((r) => r.period === "PM"),
+    all: pick(() => true),
+  };
+}
+
 function dryRunReport(h, s) {
   const all = s.today.flatMap((r) => r.waits).sort((a, b) => a - b);
   const sum = (k) => s.today.reduce((n, r) => n + r.e[k], 0);
@@ -441,6 +482,10 @@ function dryRunReport(h, s) {
         waitingNow: r.e.waitingNow,
         waitingForDoctor: r.e.waitingForDoctor,
         labWaiting: r.e.labWaiting,
+        labNotReceived: r.e.labNotReceived,
+        labInLab: r.e.labInLab,
+        labAvgSinceOrder: r.e.labSinceN ? Math.round((r.e.labSinceSum / r.e.labSinceN) * 10) / 10 : null,
+        labLongestSinceOrder: r.e.labLongest,
         longestWait: r.e.longestWait,
         seenLastHour: r.e.seenLastHour,
         doctorsActive: r.doctorsActive,
@@ -459,6 +504,10 @@ function dryRunReport(h, s) {
       waitingNow: sum("waitingNow"),
       waitingForDoctor: sum("waitingForDoctor"),
       labWaiting: sum("labWaiting"),
+      labNotReceived: sum("labNotReceived"),
+      labInLab: sum("labInLab"),
+      labAvgSinceOrder: sum("labSinceN") ? Math.round((sum("labSinceSum") / sum("labSinceN")) * 10) / 10 : null,
+      labLongestSinceOrder: s.today.reduce((m, r) => (r.e.labLongest === null ? m : Math.max(m ?? 0, r.e.labLongest)), null),
       regToDoctor: waitStats(all),
       screenToDoctor: segReport(
         s.today.flatMap((r) => r.e.screenWaits).sort((a, b) => a - b),
@@ -472,6 +521,7 @@ function dryRunReport(h, s) {
       ),
       serviceSteps: stepStats(steps, sum("seen")),
       provincialGroups: groupsReport(aggregateGroups(h.visits, s.clinicSet)),
+      labTurnaround: labReport(aggregateLab(h.visits)),
       longestScreenWait: s.today.reduce((m, r) => (r.e.longestScreenWait === null ? m : Math.max(m ?? 0, r.e.longestScreenWait)), null),
     },
     flow: {
@@ -640,15 +690,17 @@ async function writePg(client, h, s, startedAt) {
     `INSERT INTO opd_state (clinic_code, sync_run_id, visit_date, waiting_now, waiting_for_doctor, longest_wait_minutes,
                             seen_today, visits_today, seen_last_hour, doctors_active, wait_minutes,
                             screen_wait_minutes, screen_excluded, rx_wait_minutes, rx_excluded, seen_with_rx,
-                            longest_screen_wait_minutes, lab_waiting, longest_screen_wait_lab)
+                            longest_screen_wait_minutes, lab_waiting, longest_screen_wait_lab,
+                            lab_not_received, lab_in_lab, lab_since_sum, lab_since_n, lab_longest_minutes)
      SELECT x.c, $1::bigint, $2::date, x.wn, x.wfd, x.lw, x.st, x.vt, x.slh, x.da,
             CASE WHEN x.waits = '' THEN '{}'::int[] ELSE string_to_array(x.waits, ',')::int[] END,
             CASE WHEN x.sw = '' THEN '{}'::int[] ELSE string_to_array(x.sw, ',')::int[] END, x.sx,
             CASE WHEN x.rw = '' THEN '{}'::int[] ELSE string_to_array(x.rw, ',')::int[] END, x.rx, x.swr, x.lsw,
-            x.lab, x.lsl
+            x.lab, x.lsl, x.lnr, x.lil, x.lss, x.lsn, x.llm
        FROM unnest($3::text[], $4::int[], $5::int[], $6::int[], $7::int[], $8::int[], $9::int[], $10::int[], $11::text[],
-                   $12::text[], $13::int[], $14::text[], $15::int[], $16::int[], $17::int[], $18::int[], $19::boolean[])
-            AS x(c, wn, wfd, lw, st, vt, slh, da, waits, sw, sx, rw, rx, swr, lsw, lab, lsl)`,
+                   $12::text[], $13::int[], $14::text[], $15::int[], $16::int[], $17::int[], $18::int[], $19::boolean[],
+                   $20::int[], $21::int[], $22::int[], $23::int[], $24::int[])
+            AS x(c, wn, wfd, lw, st, vt, slh, da, waits, sw, sx, rw, rx, swr, lsw, lab, lsl, lnr, lil, lss, lsn, llm)`,
     [
       run.id,
       h.today,
@@ -669,6 +721,11 @@ async function writePg(client, h, s, startedAt) {
       t.map((r) => r.e.longestScreenWait),
       t.map((r) => r.e.labWaiting),
       t.map((r) => r.e.longestScreenWaitLab),
+      t.map((r) => r.e.labNotReceived),
+      t.map((r) => r.e.labInLab),
+      t.map((r) => r.e.labSinceSum),
+      t.map((r) => r.e.labSinceN),
+      t.map((r) => r.e.labLongest),
     ],
   );
 
@@ -716,12 +773,13 @@ async function writePg(client, h, s, startedAt) {
   await client.query(
     `INSERT INTO opd_waiter (visit_date, clinic_code, hn, queue_no, stage, stale, registered_at, screened_at,
                              minutes_since_registration, minutes_since_screening, cur_dep, cur_dep_name,
-                             lab_pending, xray_ordered, sync_run_id, lab_pending_since)
+                             lab_pending, xray_ordered, sync_run_id, lab_pending_since, lab_received_at)
      SELECT $1::date, x.c, x.hn, x.q, x.st, x.stale, x.reg, x.scr, x.mr, x.ms, x.dep, x.depn, x.lab, x.xr, $2::bigint,
-            x.labs
+            x.labs, x.labr
        FROM unnest($3::text[], $4::text[], $5::int[], $6::text[], $7::boolean[], $8::timestamptz[], $9::timestamptz[],
-                   $10::int[], $11::int[], $12::text[], $13::text[], $14::boolean[], $15::boolean[], $16::timestamptz[])
-            AS x(c, hn, q, st, stale, reg, scr, mr, ms, dep, depn, lab, xr, labs)`,
+                   $10::int[], $11::int[], $12::text[], $13::text[], $14::boolean[], $15::boolean[], $16::timestamptz[],
+                   $17::timestamptz[])
+            AS x(c, hn, q, st, stale, reg, scr, mr, ms, dep, depn, lab, xr, labs, labr)`,
     [
       h.today,
       run.id,
@@ -739,6 +797,7 @@ async function writePg(client, h, s, startedAt) {
       w.map((x) => x.labPending),
       w.map((x) => x.xrayOrdered),
       w.map((x) => x.labPendingSince),
+      w.map((x) => x.labReceivedAt),
     ],
   );
 
@@ -749,10 +808,10 @@ async function writePg(client, h, s, startedAt) {
     [h.today, run.id, FLOW_BUCKETS, FLOW_BUCKETS.map((b) => s.flow.counts[b])],
   );
 
-  for (const c of s.closing) await writeDay(client, c.day, c.rows, true, c.groups);
+  for (const c of s.closing) await writeDay(client, c.day, c.rows, true, c.groups, c.lab);
   for (const c of s.reseg) await writeSegments(client, c.day, c.rows);
   let stepsLeftOut = 0;
-  for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows, c.groups);
+  for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows, c.groups, c.lab);
   await writeDay(client, h.today, s.today, false);
 
   await client.query("COMMIT");

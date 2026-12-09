@@ -6,7 +6,7 @@ import { ApiError } from "@/lib/http";
 import { FLOW_DEFS } from "./flow";
 import { SHOWN_BY_CATALOG } from "./shown";
 import { mean, median, mergeSorted, percentile, roundOrNull, segment } from "./stats";
-import type { ClinicWait, OpdBoard, OpdFlow, OpdHourPoint } from "./types";
+import type { ClinicWait, LabWaitDetail, OpdBoard, OpdFlow, OpdHourPoint } from "./types";
 
 export { mean, median, mergeSorted, percentile, segment } from "./stats";
 
@@ -68,6 +68,36 @@ interface StateRow {
   /** db/018; NULL from a sync by older code */
   lab_waiting: number | null;
   longest_screen_wait_lab: boolean | null;
+  /** db/020; NULL from a sync by older code */
+  lab_not_received: number | null;
+  lab_in_lab: number | null;
+  lab_since_sum: number | null;
+  lab_since_n: number | null;
+  lab_longest_minutes: number | null;
+}
+
+/**
+ * The split of "รอผลแลป" over some state rows (db/020): null when any row
+ * is from a sync without it. Mean = all minutes / all visits with an order time.
+ */
+export function labDetailOf(
+  rows: readonly Pick<StateRow, "lab_not_received" | "lab_in_lab" | "lab_since_sum" | "lab_since_n" | "lab_longest_minutes">[],
+): LabWaitDetail | null {
+  if (rows.some((r) => r.lab_not_received === null || r.lab_in_lab === null || r.lab_since_sum === null || r.lab_since_n === null)) {
+    return null;
+  }
+  const n = rows.reduce((s, r) => s + (r.lab_since_n ?? 0), 0);
+  const sum = rows.reduce((s, r) => s + (r.lab_since_sum ?? 0), 0);
+  const longest = rows.reduce<number | null>(
+    (m, r) => (r.lab_longest_minutes === null ? m : Math.max(m ?? 0, r.lab_longest_minutes)),
+    null,
+  );
+  return {
+    notReceived: rows.reduce((s, r) => s + (r.lab_not_received ?? 0), 0),
+    inLab: rows.reduce((s, r) => s + (r.lab_in_lab ?? 0), 0),
+    avgSinceOrderMinutes: n > 0 ? Math.round(sum / n) : null,
+    longestSinceOrderMinutes: n > 0 ? longest : null,
+  };
 }
 
 interface HourRow {
@@ -101,7 +131,8 @@ async function buildBoard(): Promise<OpdBoard> {
         `SELECT s.clinic_code, c.clinic_name, s.waiting_now, s.waiting_for_doctor, s.longest_wait_minutes,
                 s.seen_today, s.visits_today, s.seen_last_hour, s.doctors_active, s.wait_minutes,
                 s.screen_wait_minutes, s.screen_excluded, s.rx_wait_minutes, s.rx_excluded, s.seen_with_rx,
-                s.longest_screen_wait_minutes, s.lab_waiting, s.longest_screen_wait_lab
+                s.longest_screen_wait_minutes, s.lab_waiting, s.longest_screen_wait_lab,
+                s.lab_not_received, s.lab_in_lab, s.lab_since_sum, s.lab_since_n, s.lab_longest_minutes
            FROM opd_state s
            JOIN opd_clinic_catalog c ON c.clinic_code = s.clinic_code
           WHERE ${SHOWN_BY_CATALOG} AND (c.active OR s.visits_today > 0 OR s.waiting_now > 0)
@@ -146,6 +177,7 @@ async function buildBoard(): Promise<OpdBoard> {
           waitingNow: r.waiting_now,
           waitingForDoctor: r.waiting_for_doctor,
           labWaiting: r.lab_waiting,
+          labDetail: r.lab_waiting === null ? null : labDetailOf([r]),
           longestWaitMinutes: r.longest_wait_minutes,
           seenToday: r.seen_today,
           avgWaitMinutes: roundOrNull(mean(waits)),
@@ -192,6 +224,7 @@ async function buildBoard(): Promise<OpdBoard> {
           waitingNow: sum("waiting_now"),
           waitingForDoctor: sum("waiting_for_doctor"),
           labWaiting: rows.some((r) => r.lab_waiting === null) ? null : rows.reduce((n, r) => n + (r.lab_waiting ?? 0), 0),
+          labDetail: rows.some((r) => r.lab_waiting === null) ? null : labDetailOf(rows),
           seenToday: sum("seen_today"),
           avgWaitMinutes: roundOrNull(mean(all)),
           medianWaitMinutes: roundOrNull(median(all)),

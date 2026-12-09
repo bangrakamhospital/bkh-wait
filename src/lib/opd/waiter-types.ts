@@ -24,13 +24,18 @@ export type OpdWaiter = {
   curDep: string | null;
   curDepName: string | null;
   /**
-   * Waits for a lab result ("รอผลแลป"): a lab order with items whose report
-   * is not confirmed (scripts/lib/hosxp-opd.mjs "Lab pending"; the same flag
-   * as the board's labWaiting).
+   * Waits for a lab result ("รอผลแลป"): an in-house lab order with items
+   * whose report is not confirmed (scripts/lib/hosxp-opd.mjs "Lab pending";
+   * the same flag as the board's labWaiting).
    */
   labPending: boolean;
   /** ISO time of the earliest pending lab order; null when none is pending or the time is unknown. */
   labPendingSince: string | null;
+  /**
+   * ISO time the lab received the first specimen of the pending orders
+   * (db/020); null: none received yet ("ยังไม่ได้รับสิ่งส่งตรวจ") or not pending.
+   */
+  labReceivedAt: string | null;
   /** An X-ray request (not cancelled). */
   xrayOrdered: boolean;
 };

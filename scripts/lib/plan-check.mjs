@@ -42,6 +42,9 @@ export const routePlan = (days) => visitsPlan(days, [{ tables: ["t"], min: 1, ma
  * and exactly two in lab_head, each by the visit like the others: lb (has_lab, db/017) and
  * lp (lab_pending, db/018). db/019 (provincial groups) adds exactly one lookup in xray_report
  * (xr, has_xray) and one more in opitemrece (sp, has_special): both only `ref` on the visit.
+ * db/020 (lab and X-ray turnaround) adds no lookup: lp and xr now return one state string each
+ * (lab_state, xray_state) from the same single lookup by the visit (EXPLAIN checked 2026-12-09
+ * on 2025-10-15, 2026-12-04 and 2026-12-08: unchanged).
  */
 export const VISITS_PLAN = visitsPlan(1, [
   { tables: ["t", "s", "x", "r"], min: 4, max: 12 },

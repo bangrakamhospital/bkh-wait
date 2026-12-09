@@ -167,6 +167,68 @@ export type HistoryProvincial = {
   periods: Record<ProvincialPeriodKey, ProvincialTable>;
 };
 
+/**
+ * Lab turnaround segments ("เวลาแลป", db/020 opd_daily_lab), per visit with
+ * an in-house lab order: earliest order, earliest receipt of a specimen,
+ * latest confirmed report (scripts/lib/hosxp-opd.mjs "Lab and X-ray
+ * turnaround").
+ */
+export const LAB_TAT_SEGMENTS = [
+  { key: "collect", label: "รอรับสิ่งส่งตรวจ", detail: "สั่งแลป → แลปรับสิ่งส่งตรวจ" },
+  { key: "process", label: "แลปดำเนินการ", detail: "รับสิ่งส่งตรวจ → ยืนยันผล" },
+  { key: "total", label: "รวม สั่ง→ได้ผล", detail: "สั่งแลป → ยืนยันผลรายการสุดท้าย" },
+] as const;
+
+export type LabTatKey = (typeof LAB_TAT_SEGMENTS)[number]["key"];
+
+/** Rows of the "เวลาแลป" table (นัด / มาเอง as in "แบบจังหวัด"); the total row is LabTatTable.total. */
+export const LAB_TAT_ROWS = [
+  { key: "appt", label: "นัด" },
+  { key: "walkIn", label: "มาเอง" },
+] as const;
+
+export type LabTatRowKey = (typeof LAB_TAT_ROWS)[number]["key"];
+
+/**
+ * One measured segment of a cell: the mean over the n visits with both times
+ * (ONE decimal, sum of seconds / n), and the share of them over 60 / 120 min
+ * (whole percent). Suppressed like HistorySegment (then every value is
+ * null); n = 0: no value.
+ */
+export type LabTatSegment = {
+  avgMinutes: number | null;
+  /** Visits measured; null when suppressed. */
+  n: number | null;
+  /** Negative or over 480 min, left out of n; null when suppressed. */
+  dropped: number | null;
+  over60Pct: number | null;
+  over120Pct: number | null;
+  suppressed: boolean;
+};
+
+export type LabTatCell = {
+  /** Visits with an in-house lab order (not ER, not off-site; seen or not), always shown. */
+  labVisits: number;
+  collect: LabTatSegment;
+  process: LabTatSegment;
+  total: LabTatSegment;
+  /** Visits with a non-cancelled X-ray request, always shown. */
+  xrayVisits: number;
+  /** X-ray request -> accepted (HOSxP has no result time). */
+  xray: LabTatSegment;
+};
+
+export type LabTatTable = { rows: Record<LabTatRowKey, LabTatCell>; total: LabTatCell };
+
+/**
+ * The whole hospital, only the days with a valid lab turnaround (computed
+ * with the day's steps). Periods as HistoryProvincial (ทั้งวัน = เช้า + บ่าย).
+ */
+export type HistoryLabTat = {
+  daysWithLab: number;
+  periods: Record<ProvincialPeriodKey, LabTatTable>;
+};
+
 /** Same cell in the previous period; change = current - previous (negative = faster). */
 export type HistoryChange = {
   previousAvgMinutes: number | null;
@@ -237,6 +299,8 @@ export type OpdHistory = {
   daysWithoutNoLab: number;
   /** "แบบจังหวัด" (db/019). */
   provincial: HistoryProvincial;
+  /** "เวลาแลป" (db/020). */
+  labTat: HistoryLabTat;
   totals: Omit<HistoryClinic, "clinicCode" | "clinicName">;
   /** Visible clinics with at least one visit seen, in display order. */
   clinics: HistoryClinic[];

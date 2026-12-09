@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Users } from "lucide-react";
-import type { ClinicWait, OpdBoard, WaitSegment } from "@/lib/opd/types";
+import type { ClinicWait, LabWaitDetail, OpdBoard, WaitSegment } from "@/lib/opd/types";
 import { fmtNum, fmtPct, waitTone } from "../format";
 import { Badge, Card, EmptyState } from "../ui";
 import { LabMark } from "./LabMark";
@@ -19,6 +19,32 @@ const fillPct = (s: WaitSegment): number | null => (s.base > 0 ? ((s.n + s.exclu
 
 /** A count, or "-" when it is not known (a sync before db/018). */
 const countOrDash = (n: number | null): string => (n === null ? "-" : fmtNum(n));
+
+/**
+ * Under the "รอผลแลป" count (db/020): who waits for the specimen to be
+ * received / for the lab, and minutes since the order (mean, longest).
+ * Nothing when nobody waits or the sync predates db/020.
+ */
+function LabDetailLines({ count, d }: { count: number | null; d: LabWaitDetail | null }) {
+  if (d === null || count === null || count <= 0) return null;
+  const since =
+    d.avgSinceOrderMinutes === null
+      ? null
+      : `เฉลี่ย ${fmtNum(d.avgSinceOrderMinutes)} · นานสุด ${fmtNum(d.longestSinceOrderMinutes ?? d.avgSinceOrderMinutes)} น.`;
+  return (
+    <span
+      className="mt-0.5 block whitespace-nowrap font-normal text-slate-500"
+      title={`ยังไม่ได้รับสิ่งส่งตรวจ ${d.notReceived} คน, แลปกำลังทำ ${d.inLab} คน${
+        since ? `; นับจากเวลาสั่งแลป เฉลี่ย ${d.avgSinceOrderMinutes} นาที นานสุด ${d.longestSinceOrderMinutes} นาที` : ""
+      }`}
+    >
+      <span className="block">
+        ยังไม่รับ {fmtNum(d.notReceived)} · ทำอยู่ {fmtNum(d.inLab)}
+      </span>
+      {since ? <span className="block">{since}</span> : null}
+    </span>
+  );
+}
 
 function WaitCell({ minutes }: { minutes: number | null }) {
   if (minutes === null) return <>-</>;
@@ -168,6 +194,7 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                       <WaitersCell c={c} filter="lab" what="ผู้รอพบแพทย์ที่รอผลแลป" value={c.labWaiting}>
                         {countOrDash(c.labWaiting)}
                       </WaitersCell>
+                      <LabDetailLines count={c.labWaiting} d={c.labDetail} />
                     </td>
                     <td className={cell}>{fmtNum(c.seenToday)}</td>
                     <SegmentCells s={c.screenToDoctor} />
@@ -191,7 +218,10 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                   <td className={cell}>{fmtNum(totals.waitingNow)}</td>
                   <td className={cell}>{fmtNum(waitingScreen(totals))}</td>
                   <td className={cell}>{fmtNum(totals.waitingForDoctor)}</td>
-                  <td className={cell}>{countOrDash(totals.labWaiting)}</td>
+                  <td className={cell}>
+                    {countOrDash(totals.labWaiting)}
+                    <LabDetailLines count={totals.labWaiting} d={totals.labDetail} />
+                  </td>
                   <td className={cell}>{fmtNum(totals.seenToday)}</td>
                   <SegmentCells s={totals.screenToDoctor} />
                   <SegmentCells s={totals.doctorToRx} />
@@ -224,8 +254,10 @@ export function OpdClinicTable({ clinics, totals, asOf }: { clinics: ClinicWait[
                 <FillNote label="วันนี้" s={totals.doctorToRx} />
               </p>
               <p>
-                <span className="font-medium text-slate-600">รอผลแลป</span> = ผู้รอพบแพทย์ที่มีแลปซึ่งยังไม่รายงานผล
-                (มีใบสั่งแลปของ visit นี้ที่ยังไม่ยืนยันผล ไม่นับใบสั่งที่ไม่มีรายการตรวจหรือถูก reject) นับอยู่ในรอพบแพทย์แล้ว ·{" "}
+                <span className="font-medium text-slate-600">รอผลแลป</span> = ผู้รอพบแพทย์ที่มีแลปของโรงพยาบาลซึ่งยังไม่รายงานผล
+                (มีใบสั่งแลปของ visit นี้ที่ยังไม่ยืนยันผล ไม่นับใบสั่งที่ไม่มีรายการตรวจหรือถูก reject ใบสั่งแลปภายนอก
+                &quot;08 - EXTERNAL LAB&quot; และ &quot;LAB รายงานผลเอง&quot;) นับอยู่ในรอพบแพทย์แล้ว · ใต้ตัวเลข: ยังไม่รับ =
+                แลปยังไม่ได้รับสิ่งส่งตรวจ, ทำอยู่ = รับสิ่งส่งตรวจแล้วแต่ยังไม่ยืนยันผล, เฉลี่ย / นานสุด = นาทีนับจากเวลาสั่งแลปที่เก่าสุดที่ยังรอผล ·{" "}
                 <LabMark /> ที่รอนานสุด = ผู้ที่รอนานสุดกำลังรอผลแลป
               </p>
               <p>

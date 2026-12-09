@@ -14,11 +14,13 @@ import {
   type HistoryRequest,
 } from "./history-range";
 import {
+  buildLabTat,
   buildPeriod,
   buildProvincial,
   publishHistory,
   type HistoryDayRow,
   type HistoryHourRow,
+  type LabTatRow,
   type PeriodCells,
   type ProvincialGroupRow,
 } from "./history-stats";
@@ -27,7 +29,7 @@ import { SHOWN_BY_CONFIG } from "./shown";
 
 /**
  * OPD waiting-time history (/opd/history, public), read ONLY from PostgreSQL
- * (wait.opd_daily / opd_hourly / opd_daily_group / opd_clinic_config). Contract:
+ * (wait.opd_daily / opd_hourly / opd_daily_group / opd_daily_lab / opd_clinic_config). Contract:
  * history-types.ts; definitions and suppression: docs/opd-history.md.
  *
  * - Only days where every opd_daily row is finalized (hidden clinics too),
@@ -91,7 +93,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
        SELECT visit_date, count(*) AS row_count, max(finalized_at) AS finalized_at,
               max(updated_at) AS updated_at, max(segments_at) AS segments_at,
               max(steps_at) AS steps_at, max(steps_nolab_at) AS steps_nolab_at,
-              max(groups_at) AS groups_at
+              max(groups_at) AS groups_at, max(lab_tat_at) AS lab_tat_at
          FROM opd_daily
         WHERE visit_date >= $1::date AND visit_date < (now() AT TIME ZONE 'Asia/Bangkok')::date
         GROUP BY visit_date
@@ -99,7 +101,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
      )
      SELECT min(visit_date) AS min_date, max(visit_date) AS max_date,
             concat_ws('|', count(*), sum(row_count), max(finalized_at), max(updated_at), max(segments_at),
-                      max(steps_at), max(steps_nolab_at), max(groups_at),
+                      max(steps_at), max(steps_nolab_at), max(groups_at), max(lab_tat_at),
                       (SELECT md5(coalesce(string_agg(c::text, ',' ORDER BY c.clinic_code), ''))
                          FROM opd_clinic_config c)) AS version,
             ARRAY(SELECT DISTINCT d.clinic_code
@@ -200,6 +202,40 @@ async function loadProvincial(tx: Queryable, { from, to }: DateRange) {
   return buildProvincial(rows, count.days);
 }
 
+/**
+ * Lab and X-ray turnaround (db/020) of one period: the days chosen as for
+ * loadProvincial, with lab_tat_at = steps_at in every row instead of
+ * groups_at, and only rows computed with those steps (computed_at = steps_at).
+ */
+async function loadLabTat(tx: Queryable, { from, to }: DateRange) {
+  const valid = `
+    WITH day AS (
+      SELECT d.visit_date, min(d.steps_at) AS steps_at
+        FROM opd_daily d
+        LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
+       WHERE d.visit_date BETWEEN $1::date AND $2::date
+       GROUP BY d.visit_date
+      HAVING bool_and(d.finalized_at IS NOT NULL)
+         AND bool_or(${SHOWN_BY_CONFIG})
+         AND bool_and(d.steps_at IS NOT NULL AND d.lab_tat_at IS NOT NULL AND d.lab_tat_at = d.steps_at)
+         AND min(d.steps_at) = max(d.steps_at)
+    )`;
+  const [count] = await tx.query<{ days: number }>(`${valid} SELECT count(*)::int AS days FROM day`, [from, to]);
+  const sums = ["collect", "process", "total", "xray"]
+    .flatMap((k) => ["n", "sec", "over60", "over120", "dropped"].map((f) => `sum(l.${k}_${f}) AS ${k}_${f}`))
+    .join(", ");
+  const rows = await tx.query<LabTatRow>(
+    `${valid}
+     SELECT l.period, l.appt, sum(l.lab_visits) AS lab_visits, sum(l.xray_visits) AS xray_visits, ${sums}
+       FROM opd_daily_lab l
+       JOIN day ON day.visit_date = l.visit_date AND l.computed_at = day.steps_at
+      GROUP BY l.period, l.appt
+      ORDER BY l.period, l.appt`,
+    [from, to],
+  );
+  return buildLabTat(rows, count.days);
+}
+
 const granularityOf = ({ from, to }: DateRange): OpdHistory["granularity"] =>
   countDays(from, to) <= 62 ? "day" : "month";
 
@@ -220,6 +256,7 @@ function compute(request: HistoryRequest, clinicCode: string | null): Promise<Op
       const current = await loadPeriod(tx, period, granularity);
       const before = previous && (await loadPeriod(tx, previous, granularityOf(previous)));
       const provincial = await loadProvincial(tx, period);
+      const labTat = await loadLabTat(tx, period);
       return {
         status: "ok",
         data: {
@@ -233,6 +270,7 @@ function compute(request: HistoryRequest, clinicCode: string | null): Promise<Op
           },
           granularity,
           provincial,
+          labTat,
           ...publishHistory(current, before, clinicCode),
         },
       };

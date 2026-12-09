@@ -7,12 +7,13 @@
 //        [--dry-run] [--allow-office-hours] [--max-days=N] [--steps-only [--redo]]
 //
 // --steps-only: do NOT add days. Recompute only the service steps (db/011),
-// their no-lab total (db/017), the origins (db/012) and the provincial
-// groups (db/019) of days that are ALREADY stored and completely finalized,
+// their no-lab total (db/017), the origins (db/012), the provincial
+// groups (db/019) and the lab turnaround (db/020) of days that are ALREADY
+// stored and completely finalized,
 // like `sync-opd.mjs --resteps` but for any range (resteps reaches only 92
 // days back). Header "Steps only" below. --redo: also the days whose no-lab
-// figures and groups are already valid (default: only the days without
-// them, so a stopped run continues where it stopped).
+// figures, groups and lab turnaround are already valid (default: only the
+// days without them, so a stopped run continues where it stopped).
 //
 // HOSxP is the live hospital server. A run of more than DEFAULT_MAX_DAYS
 // days (--max-days, up to MAX_DAYS), dry runs included, needs the
@@ -23,9 +24,9 @@
 // rules of db/014, and writes nothing).
 //
 // Safety:
-// - Writes ONLY opd_daily, opd_hourly, opd_daily_origin and opd_daily_group
-//   (writeDay, scripts/lib/opd-write.mjs). A real run refuses to start
-//   without db/019 (exit 2). No sync_run row: the board and the central
+// - Writes ONLY opd_daily, opd_hourly, opd_daily_origin, opd_daily_group
+//   and opd_daily_lab (writeDay, scripts/lib/opd-write.mjs). A real run
+//   refuses to start without db/019 and db/020 (exit 2). No sync_run row: the board and the central
 //   API take the newest ok 'opd' run as "last sync", so one from here would
 //   hide a stale board.
 // - A day with ANY opd_daily row (finalized or open) is never touched: it is
@@ -84,15 +85,16 @@
 // Steps only (--steps-only, README "Recompute the steps of stored days"):
 // - Days: those of --from..--to that have opd_daily rows, all finalized.
 //   Without --redo, a day whose rows all have valid no-lab figures
-//   (steps_nolab_at = steps_at) and valid groups (groups_at = steps_at,
-//   db/019) is skipped ("done"). Days without rows are
+//   (steps_nolab_at = steps_at), valid groups (groups_at = steps_at,
+//   db/019) and a valid lab turnaround (lab_tat_at = steps_at, db/020) is
+//   skipped ("done"). Days without rows are
 //   "missing" and days with an open row "open": neither is read or written.
 //   The dry run reads PostgreSQL for this list too (read-only).
 // - Per day the same read as a backfilled day (EXPLAIN check, then the
 //   visit query and COUNT(*) of ovst; no route query: seen visits need no
 //   route), then writeSteps (scripts/lib/opd-write.mjs, as --resteps): the
 //   step columns, their no-lab total and the origins of EVERY finalized row
-//   of the day, and the provincial groups of the day, from this one recount, in one transaction under the
+//   of the day, and the provincial groups and the lab turnaround of the day, from this one recount, in one transaction under the
 //   sync-opd lock (only tried, as above). visits, seen, segments, opd_hourly,
 //   finalized_at and updated_at do not change; no row is added or deleted.
 //   The origins are rewritten because their steps must add up to the room's
@@ -118,6 +120,7 @@ import {
   addSteps,
   aggregateDay,
   aggregateGroups,
+  aggregateLab,
   emptySteps,
   fetchDepartmentNames,
   checkMergeRules,
@@ -327,13 +330,23 @@ async function readRules(client) {
   return rules;
 }
 
-/** Refuses (exit 2) without db/019: the writes need opd_daily.groups_at and opd_daily_group. */
+/**
+ * Refuses (exit 2) without db/019 or db/020: the writes need opd_daily.groups_at, opd_daily_group,
+ * opd_daily.lab_tat_at and opd_daily_lab.
+ */
 async function requireGroups(client) {
   try {
     await client.query("SELECT groups_at FROM opd_daily WHERE false");
     await client.query("SELECT 1 FROM opd_daily_group WHERE false");
   } catch (err) {
     if (err?.code === "42703" || err?.code === "42P01") throw new UsageError("refused: migration 019 (provincial groups) is not applied");
+    throw err;
+  }
+  try {
+    await client.query("SELECT lab_tat_at FROM opd_daily WHERE false");
+    await client.query("SELECT 1 FROM opd_daily_lab WHERE false");
+  } catch (err) {
+    if (err?.code === "42703" || err?.code === "42P01") throw new UsageError("refused: migration 020 (lab turnaround) is not applied");
     throw err;
   }
 }
@@ -376,12 +389,15 @@ async function underLock(client, sleep, fn) {
   }
 }
 
-/** One day, one transaction (groups: aggregateGroups of the same visits). -> "written" | "exists"; throws LOCK_BUSY after LOCK_TRIES. */
-export function writeClosedDay(client, day, rows, groups, sleep) {
+/**
+ * One day, one transaction (groups / lab: aggregateGroups / aggregateLab of the same visits).
+ * -> "written" | "exists"; throws LOCK_BUSY after LOCK_TRIES.
+ */
+export function writeClosedDay(client, day, rows, groups, lab, sleep) {
   return underLock(client, sleep, async () => {
     const have = await client.query("SELECT 1 FROM opd_daily WHERE visit_date = $1::date LIMIT 1", [day]);
     if (have.rows.length > 0) return { commit: false, result: "exists" };
-    await writeDay(client, day, rows, true, groups);
+    await writeDay(client, day, rows, true, groups, lab);
     return { commit: true, result: "written" };
   });
 }
@@ -389,7 +405,8 @@ export function writeClosedDay(client, day, rows, groups, sleep) {
 /**
  * --steps-only: the stored days of from..to. -> { today, days: Map day ->
  * { seen, open (a row is not finalized), valid (every row has valid no-lab
- * figures, steps_nolab_at = steps_at, and valid groups, groups_at = steps_at) } }. Read-only.
+ * figures, steps_nolab_at = steps_at, valid groups, groups_at = steps_at, and a valid lab
+ * turnaround, lab_tat_at = steps_at) } }. Read-only.
  */
 export async function readStoredDays(client, from, to) {
   await requireGroups(client);
@@ -400,7 +417,8 @@ export async function readStoredDays(client, from, to) {
       `SELECT visit_date::text AS d, coalesce(sum(seen), 0)::int AS seen,
               NOT bool_and(finalized_at IS NOT NULL) AS open,
               bool_and(steps_at IS NOT NULL AND steps_nolab_at IS NOT NULL AND steps_nolab_at = steps_at
-                       AND groups_at IS NOT NULL AND groups_at = steps_at) AS valid
+                       AND groups_at IS NOT NULL AND groups_at = steps_at
+                       AND lab_tat_at IS NOT NULL AND lab_tat_at = steps_at) AS valid
          FROM opd_daily
         WHERE visit_date BETWEEN $1::date AND $2::date
         GROUP BY visit_date
@@ -415,18 +433,19 @@ export async function readStoredDays(client, from, to) {
 }
 
 /**
- * --steps-only: one day, one transaction (writeSteps; groups: aggregateGroups of the same visits).
+ * --steps-only: one day, one transaction (writeSteps; groups / lab: aggregateGroups / aggregateLab of the
+ * same visits).
  * -> { result: "written" | "open", leftOut }.
  * The day is checked again under the lock: still stored and completely finalized.
  */
-export function writeStepsDay(client, day, rows, groups, sleep) {
+export function writeStepsDay(client, day, rows, groups, lab, sleep) {
   return underLock(client, sleep, async () => {
     const state = await client.query(
       "SELECT bool_and(finalized_at IS NOT NULL) AS fin FROM opd_daily WHERE visit_date = $1::date",
       [day],
     );
     if (state.rows[0]?.fin !== true) return { commit: false, result: { result: "open", leftOut: 0 } };
-    const leftOut = await writeSteps(client, day, rows, groups);
+    const leftOut = await writeSteps(client, day, rows, groups, lab);
     return { commit: true, result: { result: "written", leftOut } };
   });
 }
@@ -568,6 +587,7 @@ async function runStepsOnly(opts, deps) {
       const set = clinicSetOf(new Map(), visits);
       const rows = dayRows(aggregateDay(visits, set, new Map(), null), names);
       const groups = aggregateGroups(visits, set);
+      const lab = aggregateLab(visits);
       const totals = dayTotals(ovstCount, visits, rows);
       const problem = restepsProblem(visits, ovstCount, stored.days.get(day).seen);
       let result = "would write";
@@ -575,10 +595,10 @@ async function runStepsOnly(opts, deps) {
       if (problem) result = "check";
       else if (!opts.dryRun) {
         stage = "pg";
-        ({ result, leftOut } = await withPg(deps, (client) => writeStepsDay(client, day, rows, groups, deps.sleep)));
+        ({ result, leftOut } = await withPg(deps, (client) => writeStepsDay(client, day, rows, groups, lab, deps.sleep)));
       }
       deps.log(
-        `${day} steps ${result}${problem ? ` (${problem})` : ""}: clinics=${rows.length} groups=${groups.length} ${stepsText(totals)}` +
+        `${day} steps ${result}${problem ? ` (${problem})` : ""}: clinics=${rows.length} groups=${groups.length} lab=${lab.length} ${stepsText(totals)}` +
           `${leftOut ? ` leftOut=${leftOut}` : ""}; read=${Math.round(readMs)} ms`,
       );
       if (result === "check") checks.push(`${day} ${problem} (read=${visits.length} ovst=${ovstCount})`);
@@ -747,6 +767,7 @@ export async function run(argv, overrides = {}) {
       const clinicSet = clinicSetOf(window.clinics, visits);
       const rows = dayRows(aggregateDay(visits, clinicSet, window.route, null), names);
       const groups = aggregateGroups(visits, clinicSet);
+      const lab = aggregateLab(visits);
       const verdict = judgeDay(day, visits, ovstCount, rows);
       const totals = dayTotals(ovstCount, visits, rows);
       // what writeOrigins inserts
@@ -757,14 +778,14 @@ export async function run(argv, overrides = {}) {
         result = "would write";
         if (!opts.dryRun) {
           stage = "pg";
-          result = await withPg(deps, (client) => writeClosedDay(client, day, rows, groups, deps.sleep));
+          result = await withPg(deps, (client) => writeClosedDay(client, day, rows, groups, lab, deps.sleep));
         }
       }
       if (result === "exists") {
         count.skipped += 1;
         deps.log(`${day} exists: skipped`);
       } else {
-        deps.log(`${day} ${result}${verdict.reason ? ` (${verdict.reason})` : ""}: clinics=${rows.length} originRows=${originRows} groups=${groups.length} ${totalsText(totals)}; read=${Math.round(readMs)} ms`);
+        deps.log(`${day} ${result}${verdict.reason ? ` (${verdict.reason})` : ""}: clinics=${rows.length} originRows=${originRows} groups=${groups.length} lab=${lab.length} ${totalsText(totals)}; read=${Math.round(readMs)} ms`);
         if (result === "empty") count.empty += 1;
         else if (result === "check") checks.push(`${day} ${verdict.reason} (read=${visits.length} ovst=${ovstCount})`);
         else {

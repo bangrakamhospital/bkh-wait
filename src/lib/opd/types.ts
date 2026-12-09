@@ -25,6 +25,21 @@ export type WaitSegment = {
   base: number;
 };
 
+/**
+ * Who of labWaiting waits for what (db/020, scripts/lib/hosxp-opd.mjs "Lab
+ * pending"). notReceived + inLab = labWaiting.
+ */
+export type LabWaitDetail = {
+  /** No specimen of the pending orders received by the lab yet ("ยังไม่ได้รับสิ่งส่งตรวจ"). */
+  notReceived: number;
+  /** Specimen received, report not confirmed yet ("แลปกำลังทำ"). */
+  inLab: number;
+  /** Mean whole minutes since the earliest pending order (now - order), null when no order time is known. */
+  avgSinceOrderMinutes: number | null;
+  /** Longest of those, null as avgSinceOrderMinutes. */
+  longestSinceOrderMinutes: number | null;
+};
+
 /** One OPD clinic / examination department (HOSxP kskdepartment or clinic). */
 export type ClinicWait = {
   clinicCode: string;
@@ -35,11 +50,14 @@ export type ClinicWait = {
   waitingForDoctor: number;
   /**
    * Of waitingForDoctor, how many wait for a lab result ("รอผลแลป"): the
-   * visit has a lab order with items whose report is not confirmed (db/018,
-   * scripts/lib/hosxp-opd.mjs "Lab pending"). null: not known (a sync by
-   * code from before db/018).
+   * visit has an in-house lab order with items whose report is not
+   * confirmed (db/018; external and self-reported forms left out since
+   * db/020, scripts/lib/hosxp-opd.mjs "Lab pending"). null: not known (a
+   * sync by code from before db/018).
    */
   labWaiting: number | null;
+  /** Split of labWaiting; null: not known (a sync by code from before db/020). */
+  labDetail: LabWaitDetail | null;
   /** Minutes the longest-waiting current patient has waited (registration → now). */
   longestWaitMinutes: number;
   /** Patients who saw a doctor today. */
@@ -129,6 +147,8 @@ export type OpdBoard = {
     waitingForDoctor: number;
     /** Sum over the clinics; null when any clinic's labWaiting is null. */
     labWaiting: number | null;
+    /** Over all clinics (mean over all their visits); null when any clinic's labDetail is null. */
+    labDetail: LabWaitDetail | null;
     seenToday: number;
     /** Registration → doctor (kept for compatibility). */
     avgWaitMinutes: number | null;
