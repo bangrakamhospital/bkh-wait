@@ -355,9 +355,17 @@ Notes for the แบบจังหวัด tab (`/opd/province`, no migration)
   after the 021 step-4 recompute. Check (no rows = every finalized day has
   valid groups):
   `SELECT visit_date FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND groups_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1`
-- One computation per data version (every month and day of the window,
-  suppressed together), cached 10 min, sharing the 2 compute slots of
-  `/opd/history`.
+- One computation per data version (every month and day of the window),
+  cached 10 min, sharing the 2 compute slots of `/opd/history`.
+- Suppression (own rule, not the /opd/history one): each row (day, month,
+  the window) and each period (ทั้งวัน / เช้า / บ่าย) is decided on its own
+  over รวม = the 4 groups. Cells with n 1-4 are hidden; when exactly one
+  group is hidden under a shown รวม, the smallest other non-empty group is
+  hidden too. There is no link ทั้งวัน = เช้า + บ่าย, month = its days or
+  window = its months, so a small group never hides a large cell of another
+  row or period. Accepted risk: a hidden cell can be estimated by
+  subtracting across periods or rows (mean waits only, no identities; the
+  provincial site shows even single-visit cells). See docs/opd-history.md.
 - Also in this version: the /opd visit card counts in "คน" (same numbers),
   and P90 is no longer shown on /opd, /opd/history or in the Excel file
   (the APIs still return it).

@@ -1,4 +1,5 @@
-import { suppress, type SuppressionCell, type SuppressionList } from "./history-stats";
+import type { SuppressionCell } from "./history-stats";
+import { HISTORY_MIN_N } from "./history-types";
 import {
   PROVINCE_GROUPS,
   PROVINCE_MAX_MONTHS,
@@ -17,10 +18,11 @@ import {
  *
  * buildProvince() sums the hospital-wide groups (db/019) of every valid day
  * of the window into days, months and the whole window, for the three
- * periods and the five groups, decides which cells are hidden for ALL of
- * them at once, and publishes every cell. provinceView() then picks what one
- * request shows; it never computes anything, so every request of the same
- * data version sees the same hidden cells.
+ * periods and the five groups, decides which cells are hidden (each row and
+ * period on its own, suppressProvinceRow) and publishes every cell.
+ * provinceView() then picks what one request shows; it never computes
+ * anything, so every request of the same data version sees the same hidden
+ * cells.
  */
 
 /** opd_daily_group of one valid day summed per period, appointment and LX (lab OR xray OR special). */
@@ -56,6 +58,7 @@ export function provinceWindowStart(lastDay: string): string {
 }
 
 class Sums implements SuppressionCell {
+  /** Measured visits (steps_n). */
   n = 0;
   hidden = false;
   seen = 0;
@@ -102,20 +105,37 @@ function addRow(scope: Scope, r: ProvinceGroupRow): void {
   }
 }
 
-/** Within one scope: each period: รวม = the 4 groups; each group (and รวม): ทั้งวัน = เช้า + บ่าย. */
-function scopeLists(s: Scope): SuppressionList[] {
-  const groups = GROUP_KEYS.filter((g) => g !== "total");
-  return [
-    ...PERIOD_KEYS.map((p) => ({ total: s.periods[p].total, cells: groups.map((g) => s.periods[p][g]) })),
-    ...GROUP_KEYS.map((g) => ({ total: s.periods.all[g], cells: [s.periods.am[g], s.periods.pm[g]] })),
-  ];
-}
+const SPLIT_KEYS = GROUP_KEYS.filter((g) => g !== "total");
 
-/** Between scopes: each period and group of the parent = the sum of the same cell of its children. */
-function childLists(parent: Scope, children: readonly Scope[]): SuppressionList[] {
-  return PERIOD_KEYS.flatMap((p) =>
-    GROUP_KEYS.map((g) => ({ total: parent.periods[p][g], cells: children.map((c) => c.periods[p][g]) })),
-  );
+/**
+ * Small-cell suppression of ONE row (a day, a month or the window) and ONE
+ * period, over its only list: รวม = the 4 groups (docs/opd-history.md
+ * "แท็บแบบจังหวัด"):
+ *   1. a cell (a group or รวม) with 1..HISTORY_MIN_N-1 visits is hidden;
+ *      n = 0 is empty, never hidden;
+ *   2. when exactly one group is hidden and รวม is shown, the smallest other
+ *      non-empty group is hidden too (else รวม - the shown groups would give
+ *      it away); of equal ones the first in PROVINCE_GROUPS order. รวม is
+ *      never hidden by this rule.
+ * Nothing else is linked: not ทั้งวัน = เช้า + บ่าย, not a month = its days,
+ * not the window = its months, so a small group never hides a cell of
+ * another row or period. Accepted leftover risk: a hidden cell can be
+ * estimated by subtraction across periods or rows (ทั้งวัน - เช้า, a month -
+ * its other days, the window - the other months). The figures are mean
+ * waits without identities, and the provincial site itself shows even
+ * single-visit cells. The result depends only on the five sums, so the same
+ * data always hide the same cells, whatever the order of the input rows.
+ */
+export function suppressProvinceRow(cells: Groups<SuppressionCell>): void {
+  for (const g of GROUP_KEYS) cells[g].hidden = cells[g].n > 0 && cells[g].n < HISTORY_MIN_N;
+  if (cells.total.hidden) return;
+  const groups = SPLIT_KEYS.map((g) => cells[g]);
+  if (groups.filter((c) => c.hidden).length !== 1) return;
+  let partner: SuppressionCell | undefined;
+  for (const c of groups) {
+    if (c.n > 0 && !c.hidden && (!partner || c.n < partner.n)) partner = c;
+  }
+  if (partner) partner.hidden = true;
 }
 
 /** Average minutes with one decimal from a sum of seconds over n > 0 visits. */
@@ -158,13 +178,9 @@ export interface ProvinceComputed {
 }
 
 /**
- * Sums, suppresses (HISTORY_MIN_N, suppress() of history-stats) and
- * publishes the window. Lists, all decided together, so that no hidden cell
- * can be found by subtraction from what any request of this result shows:
- *   every day, month and the window: each period: รวม = the 4 groups;
- *     each group and รวม: ทั้งวัน = เช้า + บ่าย;
- *   each month: every period and group = the sum of its days;
- *   the window: every period and group = the sum of its months.
+ * Sums, suppresses and publishes the window. Suppression (HISTORY_MIN_N,
+ * suppressProvinceRow) runs for every day, month and the window and every
+ * period on its own: no list links periods, days, months or the window.
  * `days`: the finalized days of the window (valid or not, any order);
  * `rows`: the group rows of the valid days. Returns null without a valid day.
  */
@@ -200,13 +216,9 @@ export function buildProvince(days: readonly ProvinceDay[], rows: readonly Provi
 
   // Months without a valid day are left out everywhere (their days are in no total).
   const used = [...months.values()].filter((m) => m.scope.days > 0);
-  const lists: SuppressionList[] = [...scopeLists(all), ...childLists(all, used.map((m) => m.scope))];
-  for (const m of used) {
-    const dayScopes = [...m.days.values()];
-    lists.push(...scopeLists(m.scope), ...childLists(m.scope, dayScopes));
-    for (const d of dayScopes) lists.push(...scopeLists(d));
+  for (const scope of [all, ...used.flatMap((m) => [m.scope, ...m.days.values()])]) {
+    for (const p of PERIOD_KEYS) suppressProvinceRow(scope.periods[p]);
   }
-  suppress(lists);
 
   return {
     months: used

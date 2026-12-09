@@ -28,8 +28,9 @@ import { SHOWN_BY_CONFIG } from "./shown";
  *   with computed_at = that steps_at are read (the rules of db/019).
  * - At most PROVINCE_MAX_MONTHS calendar months, ending with the month of
  *   the latest finalized day: one computation of every period, month and
- *   day of the window per data version, suppressed together, cached and
- *   shared by every request (each request only picks its slice).
+ *   day of the window per data version (each row and period suppressed
+ *   on its own, province-stats.ts), cached and shared by every request
+ *   (each request only picks its slice).
  * - The computation takes a slot of history.ts (at most 2 at once, the
  *   others wait without a database connection).
  */
