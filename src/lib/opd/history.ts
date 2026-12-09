@@ -16,26 +16,37 @@ import {
 import {
   buildLabTat,
   buildPeriod,
-  buildProvincial,
+  buildStepsFilters,
   publishHistory,
+  stepsFilterKey,
+  type ClinicGroupRow,
   type HistoryDayRow,
   type HistoryHourRow,
   type LabTatRow,
   type PeriodCells,
-  type ProvincialGroupRow,
+  type StepsFilters,
 } from "./history-stats";
-import { HISTORY_MIN_DATE, type OpdHistory, type OpdHistoryResult } from "./history-types";
+import {
+  HISTORY_MIN_DATE,
+  PROVINCIAL_PERIODS,
+  STEPS_GROUPS,
+  type HistoryStepsFilter,
+  type OpdHistory,
+  type OpdHistoryResult,
+} from "./history-types";
 import { SHOWN_BY_CONFIG } from "./shown";
 
 /**
  * OPD waiting-time history (/opd/history, public), read ONLY from PostgreSQL
- * (wait.opd_daily / opd_hourly / opd_daily_group / opd_daily_lab / opd_clinic_config). Contract:
+ * (wait.opd_daily / opd_hourly / opd_daily_clinic_group / opd_daily_lab / opd_clinic_config). Contract:
  * history-types.ts; definitions and suppression: docs/opd-history.md.
  *
  * - Only days where every opd_daily row is finalized (hidden clinics too),
  *   never today. Hidden and merged clinics (shown.ts) appear nowhere else; clinics that closed
  *   since then are kept (his_opd_clinic is not read).
- * - Results are suppressed before they are cached or returned.
+ * - Results are suppressed before they are cached or returned. Every filter
+ *   of the service steps (?shift= / ?group=) is computed and suppressed
+ *   together in one cached result; a request gets the one it asks for.
  * - Public page: results are cached, identical requests share one
  *   computation, and at most MAX_COMPUTING run at once. The others wait
  *   WITHOUT a database connection, so the pool (max 8) stays free for the
@@ -56,17 +67,25 @@ interface Meta {
   clinicCodes: string[];
 }
 
+/** One computed result with every filter of the service steps (null when not "ok"). */
+interface Computed {
+  result: OpdHistoryResult;
+  filters: StepsFilters | null;
+}
+
 interface HistoryStore {
   meta?: { at: number; value: Promise<Meta> };
   /** Finished results by key, least recently used first. */
-  results: Map<string, { at: number; value: OpdHistoryResult }>;
-  computing: Map<string, Promise<OpdHistoryResult>>;
+  results: Map<string, { at: number; value: Computed }>;
+  computing: Map<string, Promise<Computed>>;
   running: number;
   waiting: (() => void)[];
 }
 
-const globalStore = globalThis as unknown as { __waitOpdHistory?: HistoryStore };
-const store: HistoryStore = (globalStore.__waitOpdHistory ??= {
+// Own name since the results hold every steps filter (Computed): a store of the
+// older shape (kept by a dev server across a reload) is never read as this one.
+const globalStore = globalThis as unknown as { __waitOpdHistoryComputed?: HistoryStore };
+const store: HistoryStore = (globalStore.__waitOpdHistoryComputed ??= {
   results: new Map(),
   computing: new Map(),
   running: 0,
@@ -93,7 +112,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
        SELECT visit_date, count(*) AS row_count, max(finalized_at) AS finalized_at,
               max(updated_at) AS updated_at, max(segments_at) AS segments_at,
               max(steps_at) AS steps_at, max(steps_nolab_at) AS steps_nolab_at,
-              max(groups_at) AS groups_at, max(lab_tat_at) AS lab_tat_at
+              max(clinic_groups_at) AS clinic_groups_at, max(lab_tat_at) AS lab_tat_at
          FROM opd_daily
         WHERE visit_date >= $1::date AND visit_date < (now() AT TIME ZONE 'Asia/Bangkok')::date
         GROUP BY visit_date
@@ -101,7 +120,7 @@ export async function readMeta(db: Queryable): Promise<Meta> {
      )
      SELECT min(visit_date) AS min_date, max(visit_date) AS max_date,
             concat_ws('|', count(*), sum(row_count), max(finalized_at), max(updated_at), max(segments_at),
-                      max(steps_at), max(steps_nolab_at), max(groups_at), max(lab_tat_at),
+                      max(steps_at), max(steps_nolab_at), max(clinic_groups_at), max(lab_tat_at),
                       (SELECT md5(coalesce(string_agg(c::text, ',' ORDER BY c.clinic_code), ''))
                          FROM opd_clinic_config c)) AS version,
             ARRAY(SELECT DISTINCT d.clinic_code
@@ -167,13 +186,15 @@ async function loadPeriod(
 }
 
 /**
- * Provincial groups (db/019) of one period: only days where every opd_daily
- * row is finalized, at least one row is of a shown clinic (as daysWithData),
- * and every row has groups_at = steps_at, all with the same steps_at; and
- * only group rows computed with those steps (computed_at = steps_at). Rows
- * of all clinics: the groups are of the whole hospital.
+ * Per-clinic groups (db/021) of one period, for the filters of the service
+ * steps: only days where every opd_daily row is finalized, at least one row
+ * is of a shown clinic (as daysWithData), and every row has clinic_groups_at
+ * = steps_at, all with the same steps_at; and only group rows computed with
+ * those steps (computed_at = steps_at), of shown clinics, on clinic-days
+ * with seen > 0 (as StepsCell). Summed per clinic, period, appointment, lab
+ * and LX (lab OR xray OR special).
  */
-async function loadProvincial(tx: Queryable, { from, to }: DateRange) {
+async function loadClinicGroups(tx: Queryable, { from, to }: DateRange) {
   const valid = `
     WITH day AS (
       SELECT d.visit_date, min(d.steps_at) AS steps_at
@@ -183,29 +204,33 @@ async function loadProvincial(tx: Queryable, { from, to }: DateRange) {
        GROUP BY d.visit_date
       HAVING bool_and(d.finalized_at IS NOT NULL)
          AND bool_or(${SHOWN_BY_CONFIG})
-         AND bool_and(d.steps_at IS NOT NULL AND d.groups_at IS NOT NULL AND d.groups_at = d.steps_at)
+         AND bool_and(d.steps_at IS NOT NULL AND d.clinic_groups_at IS NOT NULL AND d.clinic_groups_at = d.steps_at)
          AND min(d.steps_at) = max(d.steps_at)
     )`;
   const [count] = await tx.query<{ days: number }>(`${valid} SELECT count(*)::int AS days FROM day`, [from, to]);
-  const rows = await tx.query<ProvincialGroupRow>(
+  const rows = await tx.query<ClinicGroupRow>(
     `${valid}
-     SELECT g.period, g.appt, g.lab, g.xray, g.special, sum(g.seen)::int AS seen, sum(g.steps_n)::int AS steps_n,
+     SELECT g.clinic_code, g.period, g.appt, g.lab, (g.lab OR g.xray OR g.special) AS lx,
+            sum(g.seen)::int AS seen, sum(g.steps_n)::int AS steps_n,
             sum(g.step_wait_screen_sec) AS step_wait_screen_sec, sum(g.step_screen_sec) AS step_screen_sec,
             sum(g.step_wait_doctor_sec) AS step_wait_doctor_sec, sum(g.step_doctor_sec) AS step_doctor_sec,
             sum(g.step_wait_rx_sec) AS step_wait_rx_sec
-       FROM opd_daily_group g
+       FROM opd_daily_clinic_group g
        JOIN day ON day.visit_date = g.visit_date AND g.computed_at = day.steps_at
-      GROUP BY g.period, g.appt, g.lab, g.xray, g.special
-      ORDER BY g.period, g.appt, g.lab, g.xray, g.special`,
+       JOIN opd_daily d ON d.visit_date = g.visit_date AND d.clinic_code = g.clinic_code AND d.seen > 0
+       LEFT JOIN opd_clinic_config c ON c.clinic_code = g.clinic_code
+      WHERE ${SHOWN_BY_CONFIG}
+      GROUP BY g.clinic_code, g.period, g.appt, g.lab, (g.lab OR g.xray OR g.special)
+      ORDER BY 1, 2, 3, 4, 5`,
     [from, to],
   );
-  return buildProvincial(rows, count.days);
+  return { rows, days: count.days };
 }
 
 /**
  * Lab and X-ray turnaround (db/020) of one period: the days chosen as for
- * loadProvincial, with lab_tat_at = steps_at in every row instead of
- * groups_at, and only rows computed with those steps (computed_at = steps_at).
+ * loadClinicGroups, with lab_tat_at = steps_at in every row instead of
+ * clinic_groups_at, and only rows computed with those steps (computed_at = steps_at).
  */
 async function loadLabTat(tx: Queryable, { from, to }: DateRange) {
   const valid = `
@@ -243,21 +268,23 @@ const granularityOf = ({ from, to }: DateRange): OpdHistory["granularity"] =>
  * Computes one result. Reads the limits again inside the snapshot, so
  * limits, period and rows agree even when a day is finalized meanwhile.
  */
-function compute(request: HistoryRequest, clinicCode: string | null): Promise<OpdHistoryResult> {
+function compute(request: HistoryRequest, clinicCode: string | null): Promise<Computed> {
   return withPgTransaction(
-    async (tx): Promise<OpdHistoryResult> => {
+    async (tx): Promise<Computed> => {
       const { limits } = await readMeta(tx);
-      if (!limits) return emptyResult();
+      if (!limits) return { result: emptyResult(), filters: null };
       const resolved = resolvePeriod(request, limits);
-      if (!resolved.ok) return invalidResult(resolved.message, limits);
+      if (!resolved.ok) return { result: invalidResult(resolved.message, limits), filters: null };
 
       const { period, previous } = resolved;
       const granularity = granularityOf(period);
       const current = await loadPeriod(tx, period, granularity);
       const before = previous && (await loadPeriod(tx, previous, granularityOf(previous)));
-      const provincial = await loadProvincial(tx, period);
+      const groups = await loadClinicGroups(tx, period);
+      // before publishHistory: the filters can hide more cells of the default
+      const filters = buildStepsFilters(current, groups.rows, groups.days);
       const labTat = await loadLabTat(tx, period);
-      return {
+      const result: OpdHistoryResult = {
         status: "ok",
         data: {
           period,
@@ -269,14 +296,47 @@ function compute(request: HistoryRequest, clinicCode: string | null): Promise<Op
             daysWithoutSegments: before.daysWithoutSegments,
           },
           granularity,
-          provincial,
+          stepsFilter: { shift: "all", group: "all", isDefault: true, daysWithGroups: filters.daysWithGroups },
           labTat,
           ...publishHistory(current, before, clinicCode),
         },
       };
+      return { result, filters };
     },
     { snapshot: true },
   );
+}
+
+/** The steps filter of ?shift= / ?group=; an unknown value means ทั้งวัน / ทั้งหมด. */
+export function parseStepsFilter(params: HistoryParams): Pick<HistoryStepsFilter, "shift" | "group"> {
+  const shift = singleParam(params.shift);
+  const group = singleParam(params.group);
+  return {
+    shift: PROVINCIAL_PERIODS.find((p) => p.key === shift)?.key ?? "all",
+    group: STEPS_GROUPS.find((g) => g.key === group)?.key ?? "all",
+  };
+}
+
+/**
+ * The result with the service steps of one filter. The default filter is
+ * the cached result itself; otherwise a copy (the cached one is shared).
+ */
+function withStepsFilter(
+  { result, filters }: Computed,
+  { shift, group }: Pick<HistoryStepsFilter, "shift" | "group">,
+): OpdHistoryResult {
+  const slice = filters?.slices.get(stepsFilterKey(shift, group));
+  if (result.status !== "ok" || !filters || !slice) return result;
+  const { data } = result;
+  return {
+    status: "ok",
+    data: {
+      ...data,
+      stepsFilter: { shift, group, isDefault: false, daysWithGroups: filters.daysWithGroups },
+      totals: { ...data.totals, ...slice.totals },
+      clinics: data.clinics.map((c) => ({ ...c, ...slice.clinics.get(c.clinicCode) })),
+    },
+  };
 }
 
 export const emptyResult = () => ({
@@ -323,7 +383,7 @@ export async function withComputeSlot<T>(task: () => Promise<T>): Promise<T> {
   }
 }
 
-function saveResult(key: string, value: OpdHistoryResult): void {
+function saveResult(key: string, value: Computed): void {
   store.results.delete(key);
   store.results.set(key, { at: Date.now(), value });
   for (const oldest of store.results.keys()) {
@@ -333,7 +393,7 @@ function saveResult(key: string, value: OpdHistoryResult): void {
 }
 
 /** Cached result, or one shared computation (a failed one is not kept). */
-async function cached(key: string, task: () => Promise<OpdHistoryResult>): Promise<OpdHistoryResult> {
+async function cached(key: string, task: () => Promise<Computed>): Promise<Computed> {
   const hit = store.results.get(key);
   if (hit && Date.now() - hit.at < RESULT_TTL_MS) {
     store.results.delete(key); // move to the end: most recently used
@@ -355,8 +415,9 @@ async function cached(key: string, task: () => Promise<OpdHistoryResult>): Promi
 
 /**
  * History for the URL parameters of /opd/history. Bad parameters give
- * "invalid" and no data "empty"; throws only on database or configuration
- * errors. The result is shared between requests: do not change it.
+ * "invalid" and no data "empty" (an unknown ?shift= / ?group= is ignored);
+ * throws only on database or configuration errors. The result is shared
+ * between requests: do not change it.
  */
 export async function getOpdHistory(params: HistoryParams): Promise<OpdHistoryResult> {
   if (!isWaitDbConfigured()) throw new WaitDbConfigError("wait database is not configured");
@@ -373,5 +434,5 @@ export async function getOpdHistory(params: HistoryParams): Promise<OpdHistoryRe
   const clinic = singleParam(params.clinic);
   const clinicCode = clinic && clinicCodes.includes(clinic) ? clinic : null;
   const key = [version, request.mode, request.from, request.to, clinicCode ?? ""].join(" ");
-  return cached(key, () => compute(request, clinicCode));
+  return withStepsFilter(await cached(key, () => compute(request, clinicCode)), parseStepsFilter(params));
 }

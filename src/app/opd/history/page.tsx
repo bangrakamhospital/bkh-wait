@@ -38,6 +38,14 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
   }
   const baseQuery = query.toString();
   const clinicParam = first(params.clinic) ?? null;
+  // with ?clinic=: what the steps filter keeps when it changes
+  const linkQuery = new URLSearchParams(query);
+  if (clinicParam) linkQuery.set("clinic", clinicParam);
+  // the steps filter (?shift= / ?group=, normalized by the server) is kept when the period changes
+  const keep =
+    result?.status === "ok" && !result.data.stepsFilter.isDefault
+      ? { shift: result.data.stepsFilter.shift, group: result.data.stepsFilter.group }
+      : null;
 
   return (
     <>
@@ -78,8 +86,9 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
             minDate={result.data.minDate}
             maxDate={result.data.maxDate}
             clinic={clinicParam}
+            stepsFilter={keep}
           />
-          <HistoryView data={result.data} baseQuery={baseQuery} />
+          <HistoryView data={result.data} baseQuery={baseQuery} linkQuery={linkQuery.toString()} />
         </>
       )}
     </>

@@ -188,6 +188,16 @@
 // provincial "LX" = lab OR xray OR special: the flags are stored apart so
 // the page can combine them. Per group: seen, and n + the five step sums of
 // the qualifying visits. aggregateGroups; at most 32 groups a day.
+// Per-clinic groups (db/021, /opd/history "แยกตามแผนก" filters ทั้งวัน / เช้า /
+// บ่าย x ทั้งหมด / นัด / นัด + LX / มาเอง / มาเอง + LX): the same groups,
+// counted by aggregateDay in the SAME pass and with the SAME clinic as the
+// clinic's steps (docDep after the merge rules, seen visits only), so the
+// groups of a clinic add up to its seen and its steps exactly, and the
+// groups with lab = false add up to its no-lab total (nolabN / nolabSec).
+// emptyAgg().groups; clinicGroupsOf; at most 32 groups per clinic and day.
+// The hospital-wide groups above are the sum of the per-clinic groups of
+// the clinics with a row (a visit seen at a clinic outside clinicSet is in
+// neither).
 // Caveats: waitScreen includes everything before screening (possibly
 // fasting lab). doctor is the first doctor record only: 302 of 4260 visits
 // had a later one that ended before rx (about 56 min later on average),
@@ -854,6 +864,7 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
         addSteps(e.steps, steps);
         addSteps(o.steps, steps);
       }
+      addToGroups(e.groups, v, steps);
       if (nowMs !== null && v.docMs >= nowMs - 3_600_000 && v.docMs <= nowMs + 60_000) e.seenLastHour += 1;
       continue;
     }
@@ -906,7 +917,9 @@ export function aggregateDay(visits, clinicSet, route, nowMs) {
  * screened is waiting), longestScreenWaitLab (header "Lab pending"; null
  * with longestScreenWait null),
  * hourly: 24 x { arrived, seen, waitSum, waitN, screenSum, screenN },
- * origins: Map origin code -> emptyOrigin() (RESTRICTED) }.
+ * origins: Map origin code -> emptyOrigin() (RESTRICTED),
+ * groups: Map group key -> { period, appt, lab, xray, special, seen, steps } of the seen visits
+ * (header "Service steps", per-clinic groups; clinicGroupsOf) }.
  */
 export function emptyAgg() {
   return {
@@ -915,6 +928,7 @@ export function emptyAgg() {
     screenWaits: [], screenExcluded: 0, rxWaits: [], rxExcluded: 0, seenWithRx: 0, longestScreenWait: null,
     longestScreenWaitLab: null,
     steps: emptySteps(),
+    groups: new Map(),
     hourly: Array.from({ length: 24 }, () => ({ arrived: 0, seen: 0, waitSum: 0, waitN: 0, screenSum: 0, screenN: 0 })),
     origins: new Map(),
   };
@@ -1041,6 +1055,22 @@ export function groupOf(v) {
 
 const groupKey = (g) => [g.period, g.appt, g.lab, g.xray, g.special].map((x) => (x === true ? 1 : x === false ? 0 : x)).join("|");
 
+/** Adds a seen visit to its group in `groups` (Map key -> group); steps = serviceSteps(v) or null. */
+function addToGroups(groups, v, steps) {
+  const g = groupOf(v);
+  const key = groupKey(g);
+  let e = groups.get(key);
+  if (!e) {
+    e = { ...g, seen: 0, steps: emptySteps() };
+    groups.set(key, e);
+  }
+  e.seen += 1;
+  if (steps) addSteps(e.steps, steps);
+}
+
+/** The groups of a Map (addToGroups) in a fixed order (period, then the flags). */
+const sortedGroups = (groups) => [...groups].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, e]) => e);
+
 /**
  * Provincial groups of one closed day (header "Service steps"): the visits
  * that aggregateDay counts as seen (same clinicSet), for the whole hospital.
@@ -1051,18 +1081,17 @@ export function aggregateGroups(visits, clinicSet) {
   const out = new Map();
   for (const v of visits) {
     if (!isCounted(v) || v.regMs === null || !isSeen(v, clinicSet)) continue;
-    const g = groupOf(v);
-    const key = groupKey(g);
-    let e = out.get(key);
-    if (!e) {
-      e = { ...g, seen: 0, steps: emptySteps() };
-      out.set(key, e);
-    }
-    e.seen += 1;
-    const steps = serviceSteps(v);
-    if (steps) addSteps(e.steps, steps);
+    addToGroups(out, v, serviceSteps(v));
   }
-  return [...out].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, e]) => e);
+  return sortedGroups(out);
+}
+
+/**
+ * Per-clinic groups (db/021, header "Service steps") of one clinic aggregate
+ * of aggregateDay: the shape and order of aggregateGroups, seen > 0 only.
+ */
+export function clinicGroupsOf(e) {
+  return sortedGroups(e.groups);
 }
 
 /** Turnaround segments of aggregateLab in order (columns of db/020). */

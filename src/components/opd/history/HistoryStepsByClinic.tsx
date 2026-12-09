@@ -1,4 +1,4 @@
-import type { HistoryClinic } from "@/lib/opd/history-types";
+import type { OpdHistory } from "@/lib/opd/history-types";
 import { Card } from "../../ui";
 import { RoomButton } from "../StaffData";
 import { StepsCardBody, StepsColGroup, StepsRowCells, StepsTableHead } from "./HistoryStepsParts";
@@ -9,22 +9,22 @@ import {
   SUPPRESSED_NOTE,
   SUPPRESSED_TEXT,
   noLabDaysNote,
+  stepsCoverage,
+  stepsFilterDaysNote,
+  stepsFilterLabel,
   stepsShare,
   stepsState,
 } from "./historyFormat";
 
-/** Same six lines per clinic. Server order kept; clinics without complete times go to one line below. */
-export function HistoryStepsByClinic({
-  clinics,
-  daysWithoutSteps,
-  daysWithData,
-  daysWithoutNoLab,
-}: {
-  clinics: HistoryClinic[];
-  daysWithoutSteps: number;
-  daysWithData: number;
-  daysWithoutNoLab: number;
-}) {
+/**
+ * Same six lines per clinic, of data.stepsFilter (HistoryStepsFilterBar). Server order kept; clinics without
+ * complete times go to one line below.
+ */
+export function HistoryStepsByClinic({ data }: { data: OpdHistory }) {
+  const { clinics, daysWithData } = data;
+  const filtered = !data.stepsFilter.isDefault;
+  const { daysWithoutSteps, daysWithoutNoLab } = stepsCoverage(data);
+  const filterNote = stepsFilterDaysNote(data);
   const rows = clinics.map((c) => ({ c, state: stepsState(c.serviceSteps, daysWithoutSteps) }));
   const shown = rows.filter((r) => r.state === "ok" || r.state === "suppressed");
   const empty = rows.filter((r) => r.state !== "ok" && r.state !== "suppressed");
@@ -37,8 +37,16 @@ export function HistoryStepsByClinic({
 
   return (
     <Card title="แยกตามแผนก">
+      <p className="mb-2 text-sm text-slate-700">
+        {data.period.label} · <span className="font-medium text-slate-800">ตัวกรอง {stepsFilterLabel(data.stepsFilter)}</span>
+      </p>
+      {filterNote ? (
+        <p role="note" className="mb-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          {filterNote}
+        </p>
+      ) : null}
       {shown.length === 0 ? (
-        <p className="text-sm text-slate-700">ยังไม่มีแผนกที่มีเวลาครบทุกขั้นตอนในช่วงนี้</p>
+        <p className="text-sm text-slate-700">ยังไม่มีแผนกที่มีเวลาครบทุกขั้นตอน{filtered ? "ในตัวกรองนี้" : "ในช่วงนี้"}</p>
       ) : (
         <>
           <p className="mb-2 text-sm text-slate-700">{COUNT_EXPLAIN}</p>
@@ -49,7 +57,9 @@ export function HistoryStepsByClinic({
           {/* Wide screens: table. display:none removes the other layout from assistive technology. */}
           <div className="hidden overflow-x-auto lg:block">
             <table className="w-full table-fixed border-collapse text-sm">
-              <caption className="sr-only">ระยะเวลาเฉลี่ยของแต่ละขั้นตอนการบริการ แยกตามแผนก (นาที)</caption>
+              <caption className="sr-only">
+                ระยะเวลาเฉลี่ยของแต่ละขั้นตอนการบริการ แยกตามแผนก (นาที) ตัวกรอง {stepsFilterLabel(data.stepsFilter)}
+              </caption>
               <StepsColGroup withNoLab />
               <StepsTableHead firstLabel="แผนก" withNoLab />
               <tbody className="divide-y divide-brand-100">
@@ -92,7 +102,8 @@ export function HistoryStepsByClinic({
       {anyLow ? <p className="mt-2 text-xs text-slate-700">{LOW_SHARE_NOTE}</p> : null}
       {empty.length > 0 ? (
         <p className="mt-3 text-sm text-slate-700">
-          แผนกที่ยังไม่มีข้อมูลครบทุกขั้นตอน: {empty.map((r) => r.c.clinicName).join(", ")}
+          {filtered ? "แผนกที่ไม่มีผู้ป่วยที่มีเวลาครบทุกขั้นตอนในตัวกรองนี้" : "แผนกที่ยังไม่มีข้อมูลครบทุกขั้นตอน"}:{" "}
+          {empty.map((r) => r.c.clinicName).join(", ")}
         </p>
       ) : null}
     </Card>

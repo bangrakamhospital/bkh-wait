@@ -7,17 +7,28 @@ import { HistoryDetails } from "./HistoryDetails";
 import { HistoryExportButton } from "./HistoryExportButton";
 import { HistoryLabTat } from "./HistoryLabTat";
 import { HistoryOriginsSection } from "./HistoryOriginsSection";
-import { HistoryProvincial } from "./HistoryProvincial";
 import { HistoryRoomOriginsProvider } from "./HistoryRoomOrigins";
 import { HistoryStepsByClinic } from "./HistoryStepsByClinic";
 import { HistoryStepsDefinitions } from "./HistoryStepsDefinitions";
+import { HistoryStepsFilterBar } from "./HistoryStepsFilterBar";
 import { HistoryStepsOverview } from "./HistoryStepsOverview";
 import { HistoryTrendChart } from "./HistoryTrendChart";
 import { HistoryWhenSection } from "./HistoryWhenSection";
 import { fmtPeriodRange } from "./historyFormat";
 
-/** Everything below the period picker for a successful result. */
-export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: string }) {
+/** The period parameters plus the steps filter (not the default), for links that change ?clinic=. */
+function stepsQuery(baseQuery: string, data: OpdHistory): string {
+  const q = new URLSearchParams(baseQuery);
+  if (data.stepsFilter.shift !== "all") q.set("shift", data.stepsFilter.shift);
+  if (data.stepsFilter.group !== "all") q.set("group", data.stepsFilter.group);
+  return q.toString();
+}
+
+/**
+ * Everything below the period picker for a successful result. baseQuery = the period parameters of the URL;
+ * linkQuery = with ?clinic= (links that change only the steps filter keep both).
+ */
+export function HistoryView({ data, baseQuery, linkQuery }: { data: OpdHistory; baseQuery: string; linkQuery: string }) {
   const clinic = data.trendClinicCode ? data.clinics.find((c) => c.clinicCode === data.trendClinicCode) : undefined;
   const scopeLabel = data.trendClinicCode ? `แผนก ${clinic?.clinicName ?? data.trendClinicCode}` : "ทุกแผนก";
 
@@ -52,18 +63,17 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
         ) : null}
       </section>
 
+      <HistoryStepsFilterBar
+        key={`${data.stepsFilter.shift}|${data.stepsFilter.group}`}
+        filter={data.stepsFilter}
+        linkQuery={linkQuery}
+      />
+
       <HistoryStepsOverview data={data} />
 
       <HistoryRoomOriginsProvider key={`steps:${baseQuery}`} baseQuery={baseQuery}>
-        <HistoryStepsByClinic
-          clinics={data.clinics}
-          daysWithoutSteps={data.daysWithoutSteps}
-          daysWithData={data.daysWithData}
-          daysWithoutNoLab={data.daysWithoutNoLab}
-        />
+        <HistoryStepsByClinic data={data} />
       </HistoryRoomOriginsProvider>
-
-      <HistoryProvincial data={data.provincial} daysWithData={data.daysWithData} />
 
       <HistoryLabTat data={data.labTat} daysWithData={data.daysWithData} />
 
@@ -77,7 +87,7 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
         <HistoryClinicTable
           clinics={data.clinics}
           totals={data.totals}
-          baseQuery={baseQuery}
+          baseQuery={stepsQuery(baseQuery, data)}
           selectedCode={data.trendClinicCode}
         />
 

@@ -21,6 +21,8 @@ export type HistoryMode = "day" | "range" | "month" | "fy" | "year";
  *   mode=month&month=YYYY-MM                   (Gregorian)
  *   mode=fy&y=2569 | mode=year&y=2569          (Buddhist era)
  *   clinic=<clinic code>                       (filters trend, weekdays and hours)
+ *   shift=am|pm, group=appt|apptLx|walkIn|walkInLx   (filter of the service steps,
+ *                                              HistoryStepsFilter; none = ทั้งวัน + ทั้งหมด)
  * Default: the month of the latest finalized day.
  */
 export type HistoryPeriod = {
@@ -106,13 +108,11 @@ export type HistoryNoLab = {
 
 export const NO_LAB_TOTAL_LABEL = "รวม (ไม่มีแลป)";
 
-/** Provincial target of the total wait (รอคัดกรอง + รอพบแพทย์ + รอรับยา), minutes. */
-export const PROVINCIAL_TARGET_MINUTES = 120;
-
 /**
- * Rows of the provincial table (db/019, grouped like the provincial dashboard
- * datacenter.plkhealth.go.th/opd-wait). "LX" = a lab order with items, a
- * non-cancelled X-ray, or a special examination (opitemrece income 09).
+ * Patient groups as the provincial dashboard datacenter.plkhealth.go.th/opd-wait
+ * groups them (db/019 / db/021): the groups of the steps filter and the rows of
+ * "เวลาแลป" (นัด / มาเอง). "LX" = a lab order with items, a non-cancelled X-ray,
+ * or a special examination (opitemrece income 09).
  */
 export const PROVINCIAL_ROWS = [
   { key: "appt", label: "นัด" },
@@ -132,39 +132,27 @@ export const PROVINCIAL_PERIODS = [
 
 export type ProvincialPeriodKey = (typeof PROVINCIAL_PERIODS)[number]["key"];
 
-/**
- * One cell of the provincial table: average minutes over the n visits with
- * all six times (the service-step visits), ONE decimal, weighted by visit
- * (sum of seconds / n). total = waitScreen + waitDoctor + waitRx, rounded
- * once from the seconds (it can differ by 0.1 from the sum of the shown
- * waits). screen / doctor: the two steps NOT in the total. When
- * `suppressed` (rules as HistorySegment) or n = 0, every average is null.
- */
-export type ProvincialCell = {
-  /** Visits used; null when suppressed. */
-  n: number | null;
-  /** Visits seen by a doctor in the group (denominator of n), always shown. */
-  seen: number;
-  waitScreen: number | null;
-  waitDoctor: number | null;
-  waitRx: number | null;
-  total: number | null;
-  screen: number | null;
-  doctor: number | null;
-  suppressed: boolean;
-};
+/** Patient groups of the steps filter: all, or one of PROVINCIAL_ROWS. */
+export const STEPS_GROUPS = [{ key: "all", label: "ทั้งหมด" }, ...PROVINCIAL_ROWS] as const;
 
-export type ProvincialTable = { rows: Record<ProvincialRowKey, ProvincialCell>; total: ProvincialCell };
+export type StepsGroupKey = (typeof STEPS_GROUPS)[number]["key"];
 
 /**
- * The whole hospital (all clinics, also hidden ones: the groups are not
- * split by clinic), only the days with valid groups (computed with the
- * day's steps). Days with data but without groups are left out of every
- * cell: daysWithGroups of OpdHistory.daysWithData.
+ * The filter of the service steps ("ภาพรวมทุกแผนก", "แยกตามแผนก" and their
+ * Excel sheet), from ?shift= and ?group=. ทั้งวัน + ทั้งหมด (isDefault) is the
+ * figure of opd_daily over every day with step times (daysWithoutSteps,
+ * daysWithoutNoLab). Any other filter comes from the per-clinic groups
+ * (db/021) of the days where they are valid; the other days with data are
+ * left out of every cell (daysWithData - daysWithGroups). The no-lab total
+ * then is the visits of the filter without a lab order (in นัด and มาเอง
+ * without LX: all of them).
  */
-export type HistoryProvincial = {
+export type HistoryStepsFilter = {
+  shift: ProvincialPeriodKey;
+  group: StepsGroupKey;
+  isDefault: boolean;
+  /** Days of daysWithData with valid per-clinic groups (used by every filter but the default). */
   daysWithGroups: number;
-  periods: Record<ProvincialPeriodKey, ProvincialTable>;
 };
 
 /**
@@ -181,7 +169,7 @@ export const LAB_TAT_SEGMENTS = [
 
 export type LabTatKey = (typeof LAB_TAT_SEGMENTS)[number]["key"];
 
-/** Rows of the "เวลาแลป" table (นัด / มาเอง as in "แบบจังหวัด"); the total row is LabTatTable.total. */
+/** Rows of the "เวลาแลป" table (นัด / มาเอง as in PROVINCIAL_ROWS, without the LX split); the total row is LabTatTable.total. */
 export const LAB_TAT_ROWS = [
   { key: "appt", label: "นัด" },
   { key: "walkIn", label: "มาเอง" },
@@ -222,7 +210,7 @@ export type LabTatTable = { rows: Record<LabTatRowKey, LabTatCell>; total: LabTa
 
 /**
  * The whole hospital, only the days with a valid lab turnaround (computed
- * with the day's steps). Periods as HistoryProvincial (ทั้งวัน = เช้า + บ่าย).
+ * with the day's steps). Periods: PROVINCIAL_PERIODS (ทั้งวัน = เช้า + บ่าย).
  */
 export type HistoryLabTat = {
   daysWithLab: number;
@@ -243,7 +231,7 @@ export type HistoryClinic = {
   seen: number;
   screenToDoctor: HistorySegment;
   doctorToRx: HistorySegment;
-  /** The six-line summary: steps + total. */
+  /** The six-line summary: steps + total (of OpdHistory.stepsFilter). */
   serviceSteps: HistorySteps;
   /** The total of the serviceSteps visits without a lab order. */
   serviceStepsNoLab: HistoryNoLab;
@@ -297,8 +285,8 @@ export type OpdHistory = {
    * serviceStepsNoLab only. Computed on daysWithData - daysWithoutNoLab days.
    */
   daysWithoutNoLab: number;
-  /** "แบบจังหวัด" (db/019). */
-  provincial: HistoryProvincial;
+  /** The filter that totals.serviceSteps* and clinics[].serviceSteps* follow. */
+  stepsFilter: HistoryStepsFilter;
   /** "เวลาแลป" (db/020). */
   labTat: HistoryLabTat;
   totals: Omit<HistoryClinic, "clinicCode" | "clinicName">;
