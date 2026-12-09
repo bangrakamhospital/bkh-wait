@@ -26,9 +26,6 @@ function SegmentCells({ s, change, strong }: { s: HistorySegment; change: Histor
       <td className={cell}>
         <StatValue segment={s} stat="medianMinutes" />
       </td>
-      <td className={cell}>
-        <StatValue segment={s} stat="p90Minutes" />
-      </td>
       <td className={`${cell} text-slate-500`}>{nOfBaseText(s)}</td>
     </>
   );
@@ -96,7 +93,7 @@ export function HistoryClinicTable({
             คลิกชื่อแผนกเพื่อดูกราฟแนวโน้ม วันในสัปดาห์ และรายชั่วโมงของแผนกนั้น · เวลาเป็นนาที
           </p>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] text-xs">
+            <table className="w-full min-w-[880px] text-xs">
               <caption className="sr-only">เวลารอเฉลี่ยแยกตามแผนก</caption>
               <thead className="text-slate-600">
                 <tr>
@@ -106,10 +103,10 @@ export function HistoryClinicTable({
                   <th rowSpan={2} aria-sort={ariaSort("seen")} className="pb-1 pr-3 text-right font-medium align-bottom">
                     <SortButton k="seen" sortKey={sortKey} dir={dir} onSort={toggle}>พบแพทย์ (ราย)</SortButton>
                   </th>
-                  <th colSpan={5} className={groupHead}>
+                  <th colSpan={4} className={groupHead}>
                     ซักประวัติ → พบแพทย์
                   </th>
-                  <th colSpan={5} className={groupHead}>
+                  <th colSpan={4} className={groupHead}>
                     พบแพทย์ → รับยา
                   </th>
                 </tr>
@@ -119,14 +116,12 @@ export function HistoryClinicTable({
                   </th>
                   <th scope="col" className="py-1 pr-3 text-right font-medium">เทียบช่วงก่อน</th>
                   <th scope="col" className="py-1 pr-3 text-right font-medium">มัธยฐาน</th>
-                  <th scope="col" className="py-1 pr-3 text-right font-medium">P90</th>
                   <th scope="col" className="py-1 pr-3 text-right font-medium">วัดได้/ควรมี</th>
                   <th scope="col" aria-sort={ariaSort("rx")} className="py-1 pr-3 text-right">
                     <SortButton k="rx" sortKey={sortKey} dir={dir} onSort={toggle}>เฉลี่ย</SortButton>
                   </th>
                   <th scope="col" className="py-1 pr-3 text-right font-medium">เทียบช่วงก่อน</th>
                   <th scope="col" className="py-1 pr-3 text-right font-medium">มัธยฐาน</th>
-                  <th scope="col" className="py-1 pr-3 text-right font-medium">P90</th>
                   <th scope="col" className="py-1 pr-3 text-right font-medium">วัดได้/ควรมี</th>
                 </tr>
               </thead>

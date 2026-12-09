@@ -81,6 +81,7 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
    /api/board, /api/trend, /api/refer, /api/departments
    /api/beds/occupants            HN per bed, staff session only, audited
    /opd         OPD board (stale after 15 min during 06:15-20:30)
+   /opd/history, /opd/province   finalized OPD days: statistics / provincial layout (public)
    /api/opd/board
    /api/opd/waiters               HN of a clinic's OPD waiters, staff session only, audited
    /api/opd/origins, /api/opd/history/origins   by origin department, staff session only
@@ -340,6 +341,27 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Notes for the แบบจังหวัด tab (`/opd/province`, no migration):
+- A third tab next to "วันนี้ (เรียลไทม์)" and "สถิติย้อนหลัง": our own waits
+  in the layout of the provincial dashboard
+  (https://datacenter.plkhealth.go.th/opd-wait/), by month (at most 15) and
+  by day, ทั้งวัน / เช้า / บ่าย, five groups per row, target 120 minutes.
+  Public like `/opd/history`, state in the URL (`?shift=am|pm`,
+  `?month=YYYY-MM`). Definitions, validity and suppression:
+  docs/opd-history.md "แท็บแบบจังหวัด".
+- Reads only `wait.opd_daily_group` (db/019) and `opd_daily` / `opd_clinic_config`
+  from PostgreSQL; no HOSxP read, no worker change. Days count only when
+  their groups are valid (`groups_at = steps_at`): they are on production
+  after the 021 step-4 recompute. Check (no rows = every finalized day has
+  valid groups):
+  `SELECT visit_date FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND groups_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1`
+- One computation per data version (every month and day of the window,
+  suppressed together), cached 10 min, sharing the 2 compute slots of
+  `/opd/history`.
+- Also in this version: the /opd visit card counts in "คน" (same numbers),
+  and P90 is no longer shown on /opd, /opd/history or in the Excel file
+  (the APIs still return it).
+
 Upgrade notes for 021 (filters of the service steps, `/opd/history`):
 - The page loses the "แบบจังหวัด" card and its Excel sheet (it repeated
   "แยกตามแผนก"). Instead "ภาพรวมทุกแผนก", "แยกตามแผนก" and the Excel sheet
@@ -366,10 +388,10 @@ Upgrade notes for 021 (filters of the service steps, `/opd/history`):
   first**.
 - No HOSxP change: the groups come from the visits the worker already reads
   (no new lookup, the plan check is unchanged).
-- `wait.opd_daily_group` (019, hospital-wide) is no longer read by any page.
-  The worker still writes it, so a rollback to the previous code keeps a
-  valid "แบบจังหวัด". It is to be dropped (with `groups_at`) by a later
-  migration once this version has run for a while; do not drop it by hand.
+- `wait.opd_daily_group` (019, hospital-wide) is no longer read by
+  `/opd/history`, but the "แบบจังหวัด" tab (`/opd/province`, see "Notes for
+  the แบบจังหวัด tab") reads it again. The worker still writes it: do NOT drop
+  it or `groups_at`.
 - Deploy after 21:00 or on a day off:
 
 ```bash

@@ -34,7 +34,7 @@ function AvgCard({
       </div>
       {!segment.suppressed && avg === null ? <div className="text-xs text-slate-500">ไม่มีข้อมูลเวลา</div> : null}
       <div className="mt-1 text-xs text-slate-600">
-        มัธยฐาน {statText(segment, "medianMinutes")} · P90 {statText(segment, "p90Minutes")}
+        มัธยฐาน {statText(segment, "medianMinutes")}
         {segment.suppressed ? "" : " นาที"}
       </div>
       <div className="text-xs text-slate-500">วัดเวลาได้ {nOfBaseText(segment)} ราย</div>
@@ -80,8 +80,7 @@ export function HistoryCards({ data }: { data: OpdHistory }) {
         <AvgCard title="พบแพทย์ → รับยา" segment={t.doctorToRx} change={t.doctorToRxChange} previousLabel={prevLabel} />
       </div>
       <p className="text-xs text-slate-600">
-        ค่าเฉลี่ยถูกดึงขึ้นได้จากผู้ป่วยส่วนน้อยที่รอนานมาก ส่วนมัธยฐานคือค่ากลาง (ครึ่งหนึ่งรอน้อยกว่านี้) · P90 คือผู้ป่วย 90%
-        รอไม่นานกว่านี้
+        ค่าเฉลี่ยถูกดึงขึ้นได้จากผู้ป่วยส่วนน้อยที่รอนานมาก ส่วนมัธยฐานคือค่ากลาง (ครึ่งหนึ่งรอน้อยกว่านี้)
       </p>
       {prev === null ? (
         <p className="text-xs text-slate-600">ไม่มีช่วงเปรียบเทียบ: ช่วงก่อนหน้าอยู่นอกวันที่ที่มีข้อมูล</p>

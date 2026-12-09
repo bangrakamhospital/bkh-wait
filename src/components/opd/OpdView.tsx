@@ -37,14 +37,14 @@ export function OpdView({ board }: { board: OpdBoard }) {
           value={minutes(t.screenToDoctor.medianMinutes)}
           unit={`นาที${hours(t.screenToDoctor.medianMinutes)}`}
           tone={t.screenToDoctor.medianMinutes === null ? "slate" : waitTone(t.screenToDoctor.medianMinutes)}
-          hint={`เฉลี่ย ${minutesText(t.screenToDoctor.avgMinutes)} · P90 ${minutesText(t.screenToDoctor.p90Minutes)} · ${fmtNum(t.screenToDoctor.n)} ราย`}
+          hint={`เฉลี่ย ${minutesText(t.screenToDoctor.avgMinutes)} · ${fmtNum(t.screenToDoctor.n)} ราย`}
         />
         <StatTile
           label="พบแพทย์ → รับยา (มัธยฐาน)"
           value={minutes(t.doctorToRx.medianMinutes)}
           unit={`นาที${hours(t.doctorToRx.medianMinutes)}`}
           tone={t.doctorToRx.medianMinutes === null ? "slate" : waitTone(t.doctorToRx.medianMinutes)}
-          hint={`เฉลี่ย ${minutesText(t.doctorToRx.avgMinutes)} · P90 ${minutesText(t.doctorToRx.p90Minutes)} · ${fmtNum(t.doctorToRx.n)} ราย ที่รับยาแล้ว`}
+          hint={`เฉลี่ย ${minutesText(t.doctorToRx.avgMinutes)} · ${fmtNum(t.doctorToRx.n)} ราย ที่รับยาแล้ว`}
         />
         <StatTile
           label="รอนานสุดขณะนี้ (หลังซักประวัติ)"
