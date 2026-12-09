@@ -53,7 +53,7 @@ export function HistoryClinicTable({
 }: {
   clinics: HistoryClinic[];
   totals: Totals;
-  /** Period URL parameters without clinic, e.g. "mode=month&month=2026-11". */
+  /** Period URL parameters and the steps filter, without clinic, e.g. "mode=month&month=2026-11&shift=am". */
   baseQuery: string;
   selectedCode: string | null;
 }) {

@@ -6,17 +6,16 @@ import {
   PROVINCIAL_PERIODS,
   PROVINCIAL_ROWS,
   SERVICE_STEPS,
+  STEPS_GROUPS,
   type HistoryChange,
   type HistoryLabTat,
-  type HistoryProvincial,
   type LabTatCell,
   type LabTatRowKey,
   type LabTatSegment,
   type LabTatTable,
-  type ProvincialCell,
   type ProvincialPeriodKey,
   type ProvincialRowKey,
-  type ProvincialTable,
+  type StepsGroupKey,
   type HistoryNoLab,
   type HistoryClinic,
   type HistoryHour,
@@ -565,16 +564,22 @@ export function publishHistory(
 }
 
 // ---------------------------------------------------------------------------
-// Provincial groups ("แบบจังหวัด", db/019)
+// Steps filter (ทั้งวัน / เช้า / บ่าย x ทั้งหมด / นัด / นัด + LX / มาเอง / มาเอง + LX, db/021)
 // ---------------------------------------------------------------------------
 
-/** opd_daily_group summed over the days of a period with valid groups (history.ts), per group. */
-export interface ProvincialGroupRow {
+/**
+ * opd_daily_clinic_group summed over the days of a period with valid
+ * per-clinic groups (history.ts), per shown clinic, period, appointment, lab
+ * and LX (lab OR xray OR special). Clinic-days whose opd_daily row has
+ * seen = 0 are left out, as in StepsCell.
+ */
+export interface ClinicGroupRow {
+  clinic_code: string;
   period: "AM" | "PM";
   appt: boolean;
   lab: boolean;
-  xray: boolean;
-  special: boolean;
+  /** The provincial "LX": a lab order with items, a non-cancelled X-ray or a special examination. */
+  lx: boolean;
   seen: number;
   steps_n: number;
   step_wait_screen_sec: number;
@@ -584,93 +589,175 @@ export interface ProvincialGroupRow {
   step_wait_rx_sec: number;
 }
 
-/** The provincial "LX": a lab order with items, a non-cancelled X-ray or a special examination. */
-export const hasLx = (g: Pick<ProvincialGroupRow, "lab" | "xray" | "special">): boolean => g.lab || g.xray || g.special;
-
-/** The table row of a group. */
-export function provincialRowOf(g: Pick<ProvincialGroupRow, "appt" | "lab" | "xray" | "special">): ProvincialRowKey {
-  if (g.appt) return hasLx(g) ? "apptLx" : "appt";
-  return hasLx(g) ? "walkInLx" : "walkIn";
+/** The group of the steps filter (a row of PROVINCIAL_ROWS) that a group row belongs to. */
+export function stepsGroupOf(r: Pick<ClinicGroupRow, "appt" | "lx">): ProvincialRowKey {
+  if (r.appt) return r.lx ? "apptLx" : "appt";
+  return r.lx ? "walkInLx" : "walkIn";
 }
 
-class ProvincialSums implements SuppressionCell {
-  n = 0;
-  hidden = false;
-  seen = 0;
-  waitScreen = 0;
-  screen = 0;
-  waitDoctor = 0;
-  doctor = 0;
-  waitRx = 0;
+/** "am|appt": the key of one filter. */
+export const stepsFilterKey = (shift: ProvincialPeriodKey, group: StepsGroupKey): string => `${shift}|${group}`;
 
-  add(r: ProvincialGroupRow): void {
-    this.seen += r.seen;
-    this.n += r.steps_n;
-    this.waitScreen += r.step_wait_screen_sec;
-    this.screen += r.step_screen_sec;
-    this.waitDoctor += r.step_wait_doctor_sec;
-    this.doctor += r.step_doctor_sec;
-    this.waitRx += r.step_wait_rx_sec;
+/** Steps and no-lab total of one filter cell, in the shapes publishSteps / publishNoLab read. */
+class FilterCell {
+  readonly steps = { n: 0, base: 0, seconds: SERVICE_STEPS.map(() => 0), hidden: false };
+  /** base = steps n; lab = the other visits of the same steps (base - n), never published (as NoLabCell). */
+  readonly noLab = { n: 0, base: 0, seconds: 0, hidden: false, lab: { n: 0, hidden: false } as SuppressionCell };
+
+  add(r: ClinicGroupRow): void {
+    const seconds = SERVICE_STEPS.map(({ key }) => r[STEP_COLUMNS[key]]);
+    this.steps.n += r.steps_n;
+    this.steps.base += r.seen;
+    seconds.forEach((s, i) => {
+      this.steps.seconds[i] += s;
+    });
+    this.noLab.base += r.steps_n;
+    if (!r.lab) {
+      this.noLab.n += r.steps_n;
+      this.noLab.seconds += seconds.reduce((a, b) => a + b, 0);
+    }
+    this.noLab.lab.n = this.noLab.base - this.noLab.n;
   }
+}
+
+type FilterTable = Map<string, FilterCell>;
+
+const FILTER_KEYS = PROVINCIAL_PERIODS.flatMap((p) => STEPS_GROUPS.map((g) => stepsFilterKey(p.key, g.key)));
+const DEFAULT_FILTER_KEY = stepsFilterKey("all", "all");
+
+const makeFilterTable = (): FilterTable => new Map(FILTER_KEYS.map((k) => [k, new FilterCell()]));
+
+/**
+ * Like suppress(), and then the links: [a, b, both] hides b whenever a is
+ * hidden (and a whenever b is, when both). Repeats until nothing changes.
+ */
+export function suppressLinked(
+  lists: readonly SuppressionList[],
+  links: readonly (readonly [SuppressionCell, SuppressionCell, boolean])[],
+): void {
+  let changed = true;
+  while (changed) {
+    suppress(lists);
+    changed = false;
+    for (const [a, b, both] of links) {
+      if (a.hidden && !b.hidden) {
+        b.hidden = true;
+        changed = true;
+      }
+      if (both && b.hidden && !a.hidden) {
+        a.hidden = true;
+        changed = true;
+      }
+    }
+  }
+}
+
+/** The service steps of one row (a clinic, or all of them) under one filter. */
+export type FilteredSteps = Pick<HistoryClinic, "serviceSteps" | "serviceStepsNoLab">;
+
+/** Every filter but the default (ทั้งวัน + ทั้งหมด, published by publishHistory), by stepsFilterKey. */
+export interface StepsFilters {
+  daysWithGroups: number;
+  slices: Map<string, { totals: FilteredSteps; clinics: Map<string, FilteredSteps> }>;
+}
+
+/**
+ * Groups the per-clinic group rows into the 15 filters (3 periods x 5
+ * groups) for all clinics together and for every clinic of `period` (others
+ * are dropped, also from the total), and decides which cells are hidden,
+ * for ALL filters at once, so no hidden cell can be found by subtraction
+ * between two filters of the same result:
+ *   each filter: all clinics = the clinics;
+ *   each clinic (and all) and group: ทั้งวัน = เช้า + บ่าย;
+ *   each clinic (and all) and period: ทั้งหมด = the four groups;
+ * for the steps (n), the no-lab visits and the lab visits (rules of
+ * suppressNoLab: a cell with hidden steps hides its no-lab total, the no-lab
+ * and lab cells are hidden together, and in นัด / มาเอง without LX, where
+ * the no-lab visits are the steps visits, the steps are hidden with them).
+ * The default filter is the opd_daily figure of buildPeriod (its lists are
+ * run again here). When every day with data has valid groups, it covers
+ * the same visits as ทั้งวัน + ทั้งหมด of the groups, so the two are hidden
+ * together (then the default can hide more cells than buildPeriod alone).
+ * Must run before publishHistory(period, ...).
+ */
+export function buildStepsFilters(
+  period: PeriodCells,
+  rows: readonly ClinicGroupRow[],
+  daysWithGroups: number,
+): StepsFilters {
+  const all = makeFilterTable();
+  const byCode = new Map(period.clinics.map((c) => [c.code, makeFilterTable()]));
+  for (const r of rows) {
+    const clinic = byCode.get(r.clinic_code);
+    if (!clinic) continue;
+    for (const shift of ["all", r.period === "AM" ? "am" : "pm"] as const) {
+      for (const group of ["all", stepsGroupOf(r)] as const) {
+        const k = stepsFilterKey(shift, group);
+        all.get(k)!.add(r);
+        clinic.get(k)!.add(r);
+      }
+    }
+  }
+
+  const clinicTables = [...byCode.values()];
+  const tables = [all, ...clinicTables];
+  const used = (c: SuppressionCell) => c.n > 0;
+  const kinds = [(c: FilterCell) => c.steps, (c: FilterCell) => c.noLab, (c: FilterCell) => c.noLab.lab];
+  const lists: SuppressionList[] = [];
+  for (const of of kinds) {
+    for (const k of FILTER_KEYS) {
+      lists.push({ total: of(all.get(k)!), cells: clinicTables.map((t) => of(t.get(k)!)).filter(used) });
+    }
+    for (const t of tables) {
+      const cell = (shift: ProvincialPeriodKey, group: StepsGroupKey) => of(t.get(stepsFilterKey(shift, group))!);
+      for (const g of STEPS_GROUPS) lists.push({ total: cell("all", g.key), cells: [cell("am", g.key), cell("pm", g.key)].filter(used) });
+      for (const p of PROVINCIAL_PERIODS) lists.push({ total: cell(p.key, "all"), cells: PROVINCIAL_ROWS.map((r) => cell(p.key, r.key)).filter(used) });
+    }
+  }
+
+  const defaults = [period.all, ...period.clinics.map((c) => c.scope)];
+  const defaultCells = defaults.slice(1);
+  lists.push(
+    { total: period.all.steps, cells: defaultCells.map((s) => s.steps).filter(used) },
+    { total: period.all.noLab, cells: defaultCells.map((s) => s.noLab).filter(used) },
+    { total: period.all.noLab.lab, cells: defaultCells.map((s) => s.noLab.lab).filter(used) },
+  );
+  const links: [SuppressionCell, SuppressionCell, boolean][] = [];
+  const sameDays = daysWithGroups === period.all.total.days.size;
+  tables.forEach((t, i) => {
+    for (const c of t.values()) links.push([c.steps, c.noLab, false], [c.noLab, c.noLab.lab, true]);
+    for (const p of PROVINCIAL_PERIODS) {
+      for (const g of ["appt", "walkIn"] as const) {
+        const c = t.get(stepsFilterKey(p.key, g))!;
+        links.push([c.noLab, c.steps, false]);
+      }
+    }
+    const d = defaults[i];
+    links.push([d.steps, d.noLab, false], [d.noLab, d.noLab.lab, true]);
+    if (sameDays) {
+      const c = t.get(DEFAULT_FILTER_KEY)!;
+      links.push([d.steps, c.steps, true], [d.noLab, c.noLab, true]);
+    }
+  });
+  suppressLinked(lists, links);
+
+  const publish = (c: FilterCell): FilteredSteps => ({
+    serviceSteps: publishSteps(c.steps),
+    serviceStepsNoLab: publishNoLab(c.noLab),
+  });
+  const slices: StepsFilters["slices"] = new Map();
+  for (const k of FILTER_KEYS) {
+    if (k === DEFAULT_FILTER_KEY) continue;
+    slices.set(k, {
+      totals: publish(all.get(k)!),
+      clinics: new Map([...byCode].map(([code, t]) => [code, publish(t.get(k)!)])),
+    });
+  }
+  return { daysWithGroups, slices };
 }
 
 /** Average minutes with one decimal from a sum of seconds over n > 0 visits. */
 const avg1 = (seconds: number, n: number): number => Math.round((seconds / n / 60) * 10) / 10;
-
-function publishProvincialCell(c: ProvincialSums): ProvincialCell {
-  const empty = { waitScreen: null, waitDoctor: null, waitRx: null, total: null, screen: null, doctor: null };
-  if (c.hidden) return { n: null, seen: c.seen, ...empty, suppressed: true };
-  if (c.n === 0) return { n: 0, seen: c.seen, ...empty, suppressed: false };
-  return {
-    n: c.n,
-    seen: Math.max(c.seen, c.n),
-    waitScreen: avg1(c.waitScreen, c.n),
-    waitDoctor: avg1(c.waitDoctor, c.n),
-    waitRx: avg1(c.waitRx, c.n),
-    total: avg1(c.waitScreen + c.waitDoctor + c.waitRx, c.n),
-    screen: avg1(c.screen, c.n),
-    doctor: avg1(c.doctor, c.n),
-    suppressed: false,
-  };
-}
-
-/**
- * The three tables (ทั้งวัน = AM + PM). Suppression (HISTORY_MIN_N, suppress()) of n, for all of
- * these lists at once, so no cell can be found by subtraction within the result:
- *   each period: total = the 4 rows; each row and the total: ทั้งวัน = AM + PM.
- */
-export function buildProvincial(rows: readonly ProvincialGroupRow[], daysWithGroups: number): HistoryProvincial {
-  const keys = PROVINCIAL_ROWS.map((r) => r.key);
-  const make = () => ({ rows: new Map(keys.map((k) => [k, new ProvincialSums()])), total: new ProvincialSums() });
-  const cells = Object.fromEntries(PROVINCIAL_PERIODS.map((p) => [p.key, make()])) as Record<
-    ProvincialPeriodKey,
-    ReturnType<typeof make>
-  >;
-  for (const r of rows) {
-    const row = provincialRowOf(r);
-    for (const p of ["all", r.period === "AM" ? "am" : "pm"] as const) {
-      cells[p].rows.get(row)!.add(r);
-      cells[p].total.add(r);
-    }
-  }
-  const lists: SuppressionList[] = [
-    ...PROVINCIAL_PERIODS.map((p) => ({ total: cells[p.key].total, cells: keys.map((k) => cells[p.key].rows.get(k)!) })),
-    ...keys.map((k) => ({ total: cells.all.rows.get(k)!, cells: [cells.am.rows.get(k)!, cells.pm.rows.get(k)!] })),
-    { total: cells.all.total, cells: [cells.am.total, cells.pm.total] },
-  ];
-  suppress(lists);
-  const publish = (t: ReturnType<typeof make>): ProvincialTable => ({
-    rows: Object.fromEntries(keys.map((k) => [k, publishProvincialCell(t.rows.get(k)!)])) as Record<
-      ProvincialRowKey,
-      ProvincialCell
-    >,
-    total: publishProvincialCell(t.total),
-  });
-  return {
-    daysWithGroups,
-    periods: { all: publish(cells.all), am: publish(cells.am), pm: publish(cells.pm) },
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Lab and X-ray turnaround ("เวลาแลป", db/020)
@@ -746,10 +833,9 @@ function publishLabTatCell(c: LabTatSums): LabTatCell {
 /**
  * The three tables (ทั้งวัน = AM + PM; rows นัด / มาเอง, total = both).
  * Every segment kind is suppressed on its own n (HISTORY_MIN_N, suppress())
- * with the same lists as "แบบจังหวัด", so no hidden mean can be found by
- * subtraction within the result: each period: total = the 2 rows; each row
- * and the total: ทั้งวัน = AM + PM. Visit counts are always shown (like
- * ProvincialCell.seen).
+ * with these lists, so no hidden mean can be found by subtraction within
+ * the result: each period: total = the 2 rows; each row and the total:
+ * ทั้งวัน = AM + PM. Visit counts are always shown.
  */
 export function buildLabTat(rows: readonly LabTatRow[], daysWithLab: number): HistoryLabTat {
   const keys = LAB_TAT_ROWS.map((r) => r.key);

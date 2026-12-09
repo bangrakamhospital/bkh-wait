@@ -33,6 +33,8 @@ type Props = {
   maxDate: string;
   /** Raw ?clinic= value, kept when the period changes. */
   clinic: string | null;
+  /** The steps filter (?shift= / ?group=), kept when the period changes; null = the default. */
+  stepsFilter?: { shift: string; group: string } | null;
 };
 
 const prevMonth = (ym: string): string => {
@@ -41,7 +43,7 @@ const prevMonth = (ym: string): string => {
 };
 
 /** Period picker; the URL is the state. All date arithmetic is UTC / string based. */
-export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxDate, clinic }: Props) {
+export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxDate, clinic, stepsFilter = null }: Props) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [mode, setMode] = useState<HistoryMode>(initialMode);
@@ -69,6 +71,8 @@ export function HistoryPeriodPicker({ mode: initialMode, from, to, minDate, maxD
   const go = (params: Record<string, string>) => {
     const q = new URLSearchParams(params);
     if (clinic) q.set("clinic", clinic);
+    if (stepsFilter && stepsFilter.shift !== "all") q.set("shift", stepsFilter.shift);
+    if (stepsFilter && stepsFilter.group !== "all") q.set("group", stepsFilter.group);
     startTransition(() => router.push(`/opd/history?${q.toString()}`));
   };
 

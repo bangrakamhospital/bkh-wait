@@ -33,7 +33,8 @@
 //      with lab_pending_since of db/018 and lab_received_at of db/020 —
 //      write-only for this role, never printed or logged), earlier open
 //      days recomputed and finalized (with their opd_daily_origin,
-//      opd_daily_group and opd_daily_lab, db/019 / db/020)
+//      opd_daily_group, opd_daily_lab and opd_daily_clinic_group, db/019 /
+//      db/020 / db/021)
 //   4. on failure: rollback, a sync_run row (job 'opd', ok = false, short
 //      error code only), exit code 1
 // Re-running is safe: every write is an upsert / replace.
@@ -99,7 +100,8 @@
 //   of a finalized day changes.
 // --resteps=N (1-92): recompute ONLY the service-step columns (db/011, with
 //   their no-lab total of db/017), the origins (db/012), the provincial
-//   groups (db/019) and the lab turnaround (db/020) of the finalized days among the N days before today (older days:
+//   groups (db/019), the lab turnaround (db/020) and the per-clinic groups
+//   (db/021) of the finalized days among the N days before today (older days:
 //   scripts/backfill-opd.mjs --steps-only), both from the SAME recount of what HOSxP holds now and in the
 //   same transaction. visits, seen, segments, opd_hourly, finalized_at and
 //   updated_at stay as they are, so steps_n can be higher than the frozen
@@ -127,6 +129,7 @@ import {
   aggregateGroups,
   aggregateLab,
   classifyFlow,
+  clinicGroupsOf,
   emptyAgg,
   emptySteps,
   estimateWait,
@@ -433,6 +436,48 @@ function groupsReport(groups) {
   };
 }
 
+/**
+ * Per-clinic groups (db/021, aggregates only): how many rows the day would
+ * store, and "OK" when they add up exactly: per clinic to its seen, its
+ * steps and its no-lab total (groups without lab), and over the clinics to
+ * the provincial groups of the same visits. Else "MISMATCH".
+ */
+function clinicGroupsReport(rows, groups) {
+  const key = (g) => [g.period, g.appt, g.lab, g.xray, g.special].join("|");
+  const all = new Map();
+  let count = 0;
+  let ok = true;
+  for (const r of rows) {
+    const list = clinicGroupsOf(r.e);
+    count += list.length;
+    const steps = emptySteps();
+    let seen = 0;
+    let nolabN = 0;
+    let nolabSec = 0;
+    for (const g of list) {
+      seen += g.seen;
+      addSteps(steps, g.steps);
+      if (!g.lab) {
+        nolabN += g.steps.n;
+        nolabSec += g.steps.waitScreen + g.steps.screen + g.steps.waitDoctor + g.steps.doctor + g.steps.waitRx;
+      }
+      const a = all.get(key(g)) ?? { seen: 0, steps: emptySteps() };
+      a.seen += g.seen;
+      addSteps(a.steps, g.steps);
+      all.set(key(g), a);
+    }
+    const own = r.e.steps;
+    if (seen !== r.seen || nolabN !== own.nolabN || nolabSec !== own.nolabSec) ok = false;
+    for (const k of ["n", "waitScreen", "screen", "waitDoctor", "doctor", "waitRx"]) if (steps[k] !== own[k]) ok = false;
+  }
+  if (all.size !== groups.length) ok = false;
+  for (const g of groups) {
+    const a = all.get(key(g));
+    if (!a || a.seen !== g.seen || JSON.stringify(a.steps) !== JSON.stringify(g.steps)) ok = false;
+  }
+  return { rows: count, check: ok ? "OK" : "MISMATCH" };
+}
+
 /** Lab and X-ray turnaround of the day (db/020, aggregates only): per row of the page and in all. */
 function labReport(lab) {
   const avg = (t) => (t.n ? Math.round((t.sec / t.n / 60) * 10) / 10 : null);
@@ -521,6 +566,7 @@ function dryRunReport(h, s) {
       ),
       serviceSteps: stepStats(steps, sum("seen")),
       provincialGroups: groupsReport(aggregateGroups(h.visits, s.clinicSet)),
+      clinicGroups: clinicGroupsReport(s.today, aggregateGroups(h.visits, s.clinicSet)),
       labTurnaround: labReport(aggregateLab(h.visits)),
       longestScreenWait: s.today.reduce((m, r) => (r.e.longestScreenWait === null ? m : Math.max(m ?? 0, r.e.longestScreenWait)), null),
     },

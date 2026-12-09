@@ -340,6 +340,78 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
+Upgrade notes for 021 (filters of the service steps, `/opd/history`):
+- The page loses the "แบบจังหวัด" card and its Excel sheet (it repeated
+  "แยกตามแผนก"). Instead "ภาพรวมทุกแผนก", "แยกตามแผนก" and the Excel sheet
+  "สรุป 6 ขั้นตอน" get two filters, kept in the URL: `?shift=am|pm`
+  (ทั้งวัน / เช้า / บ่าย) and `?group=appt|apptLx|walkIn|walkInLx` (ทั้งหมด /
+  นัด / นัด + มี LAB/X-RAY/ตรวจพิเศษ / มาเอง / มาเอง + มี LAB/X-RAY/ตรวจพิเศษ).
+  ทั้งวัน + ทั้งหมด (no parameter) is the figure of `opd_daily` as before.
+- 021 creates `wait.opd_daily_clinic_group` (aggregates only, at most 32
+  rows per clinic and day: the groups of db/019 split by the clinic of the
+  steps; `seen`, `steps_n` and the five sums of seconds; CHECKs like db/019;
+  FK to the clinic's `opd_daily` row, `ON DELETE CASCADE`) and adds the
+  nullable column `opd_daily.clinic_groups_at`. A day's groups are valid
+  only when every row of the day has `clinic_groups_at = steps_at` and the
+  group rows have `computed_at` equal to it (same pattern as `groups_at`,
+  019). No no-lab sums are stored: "รวม (ไม่มีแลป)" under a filter comes
+  from the groups with `lab = false`. Grants: `bkh_wait_app` SELECT; the
+  sync role SELECT, INSERT, DELETE (no UPDATE). Nothing is computed by the
+  migration.
+- The old worker, backfill and web app work with 021: they never write the
+  new rows (a day that they finalize or recount has no valid per-clinic
+  groups afterwards). The new worker, backfill and web app need 021 (without
+  it: `PG_42703` / `PG_42P01`, nothing written / 500; the backfill refuses
+  with "migration 021 (per-clinic groups) is not applied"), so **migrate
+  first**.
+- No HOSxP change: the groups come from the visits the worker already reads
+  (no new lookup, the plan check is unchanged).
+- `wait.opd_daily_group` (019, hospital-wide) is no longer read by any page.
+  The worker still writes it, so a rollback to the previous code keeps a
+  valid "แบบจังหวัด". It is to be dropped (with `groups_at`) by a later
+  migration once this version has run for a while; do not drop it by hand.
+- Deploy after 21:00 or on a day off:
+
+```bash
+# 1. migration only: the old code and its cron keep running
+cd /var/www/wait && git fetch origin main
+git checkout origin/main -- db/021_opd_daily_clinic_group.sql
+npm run db:migrate                # must print "applying 021_opd_daily_clinic_group.sql ... ok"
+# 2. new code
+bash scripts/server-upgrade.sh
+# 3. HOSxP only, no writes: the per-clinic groups add up to every clinic's steps and to the hospital groups
+node --env-file=.env.sync scripts/sync-opd.mjs --dry-run --date=2026-12-04 | grep -A3 '"clinicGroups"'   # "check": "OK"
+# 4. the stored days, month by month after 21:00 ("Recompute the steps of stored days")
+umask 077 && set -o pipefail
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 --dry-run 2>&1 | tee -a logs/backfill-opd.log
+node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=2025-10-01 --to=2025-10-31 2>&1 | tee -a logs/backfill-opd.log
+# ... every month up to yesterday, then check (no rows = every finalized day has valid per-clinic groups):
+sudo -u postgres psql -d bkh_wait -c "SELECT visit_date, count(*) FROM wait.opd_daily WHERE finalized_at IS NOT NULL AND clinic_groups_at IS DISTINCT FROM steps_at GROUP BY 1 ORDER BY 1"
+# and per clinic-day the groups add up to the steps and the no-lab total (no rows = OK):
+sudo -u postgres psql -d bkh_wait -c "SELECT d.visit_date, d.clinic_code FROM wait.opd_daily d LEFT JOIN wait.opd_daily_clinic_group g ON g.visit_date = d.visit_date AND g.clinic_code = d.clinic_code WHERE d.clinic_groups_at = d.steps_at GROUP BY d.visit_date, d.clinic_code, d.steps_n, d.steps_nolab_n HAVING coalesce(sum(g.steps_n), 0) <> d.steps_n OR coalesce(sum(g.steps_n) FILTER (WHERE NOT g.lab), 0) <> d.steps_nolab_n ORDER BY 1, 2"
+```
+
+- Until a day is recomputed, every filter except ทั้งวัน + ทั้งหมด leaves it
+  out and says on how many days it was computed. Days finalized by the new
+  worker from step 2 on have it at once; today (not finalized) never has it.
+- Step 4 reads every stored day once (none has valid per-clinic groups
+  yet): about 14 months, so it needs the hospital's approval for each run
+  like the backfill. It recounts the steps, the no-lab total, the origins,
+  the hospital groups, the lab turnaround and the per-clinic groups of
+  these days from what HOSxP holds now, exactly like `--resteps` (run the
+  checks of "Upgrade notes for 012", "017", "019" and "020" afterwards).
+  Without `--redo` it reads only the days whose figures are not all valid.
+- Suppression: all 15 filters are decided together (docs/opd-history.md
+  "การปิดค่ากลุ่มเล็ก"), and when every day of the period has per-clinic
+  groups the default table is decided together with them, so in rare
+  cases a clinic of the default table can be hidden where it was shown
+  before. Small groups (e.g. บ่าย + นัด) are mostly hidden over short periods.
+- Rollback: the previous code, **keeping 021** (the old `db:migrate` only
+  warns that it has no file). The page shows "แบบจังหวัด" again (019 is
+  still written by both). Days that the old code finalizes or recounts
+  meanwhile lose their valid per-clinic groups; after returning, run step 4
+  for those dates (without `--redo` it reads only the days that need it).
+
 Upgrade notes for 020 (lab and X-ray turnaround: `/opd` "รอผลแลป" split, `/opd/history` "เวลาแลป"):
 - 020 is additive. It adds nullable columns to `opd_state`
   (`lab_not_received`, `lab_in_lab`, `lab_since_sum`, `lab_since_n`,
@@ -988,12 +1060,13 @@ what HOSxP holds now, including later edits.
 ### Recompute the steps of stored days (`backfill-opd.mjs --steps-only`)
 
 For days that are **already stored**, e.g. after a new step figure (017
-"รวม (ไม่มีแลป)", 019 "แบบจังหวัด", 020 "เวลาแลป") or a merge rule, when `sync-opd.mjs --resteps` (92 days)
+"รวม (ไม่มีแลป)", 019 "แบบจังหวัด", 020 "เวลาแลป", 021 filters of the steps) or a merge rule, when `sync-opd.mjs --resteps` (92 days)
 does not reach them. It never adds a day. For every day of `--from..--to`
 whose `opd_daily` rows are all finalized, it reads the day from HOSxP like
 the backfill and writes **only** the step columns (db/011), their no-lab
 total (db/017), the provincial groups (db/019), the lab turnaround (db/020,
-`opd_daily_lab`) and the origins (db/012) of that day, from that one recount,
+`opd_daily_lab`), the per-clinic groups (db/021, `opd_daily_clinic_group`)
+and the origins (db/012) of that day, from that one recount,
 in one short transaction under the sync-opd lock, like `--resteps`:
 `visits`, `seen`, wait segments, `opd_hourly`, `finalized_at` and
 `updated_at` do not change, no `opd_daily` row is added or deleted. The origins are
@@ -1005,8 +1078,8 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-D
 ```
 
 - **Which days:** without `--redo` only the days whose no-lab figures,
-  groups or lab turnaround are not valid yet (`steps_nolab_at`,
-  `groups_at` or `lab_tat_at` is not
+  groups, lab turnaround or per-clinic groups are not valid yet
+  (`steps_nolab_at`, `groups_at`, `lab_tat_at` or `clinic_groups_at` is not
   `steps_at`), so after a stop the
   same command continues; `--redo` recounts every stored finalized day of
   the range. Days without rows (`missing`: use the backfill) and days with
@@ -1038,9 +1111,9 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --steps-only --from=YYYY-MM-D
   between days: about the load of one finalized day of the cron worker per
   day read.
 - Afterwards: both SQL checks of "Upgrade notes for 012", and the checks of
-  "Upgrade notes for 017", "Upgrade notes for 019" and "Upgrade notes for
-  020" (step 4).
-- Refused (exit 2, nothing read) without db/019 or db/020.
+  "Upgrade notes for 017", "Upgrade notes for 019", "Upgrade notes for
+  020" and "Upgrade notes for 021" (step 4).
+- Refused (exit 2, nothing read) without db/019, db/020 or db/021.
 
 ## Migrations
 

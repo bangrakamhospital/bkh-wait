@@ -524,10 +524,12 @@ and other months were not checked. Rounding, suppression and caveats
 (about half of the visits seen are used; `waitRx` includes later doctor
 records): [`opd-history.md`](opd-history.md).
 
-The provincial groups (db/019, `wait.opd_daily_group`: appointment or
-not x lab / X-ray / special exam x morning or afternoon) are shown only on
-`/opd/history` ("แบบจังหวัด") and in its Excel file. **No API returns them**;
-no API output changed.
+The per-clinic groups (db/021, `wait.opd_daily_clinic_group`: clinic x
+appointment or not x lab / X-ray / special exam x morning or afternoon) are
+used only by the filters of the service steps on `/opd/history` and in its
+Excel file. **No API returns them**; no API output changed. The
+hospital-wide groups of db/019 (`wait.opd_daily_group`) are still written
+but no page reads them since db/021.
 
 The lab and X-ray turnaround (db/020, `wait.opd_daily_lab`: morning or
 afternoon x appointment) is likewise shown only on `/opd/history`
