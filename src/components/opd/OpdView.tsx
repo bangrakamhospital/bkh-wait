@@ -5,7 +5,6 @@ import { OpdClinicTable } from "./OpdClinicTable";
 import { OpdFlowSection } from "./OpdFlowSection";
 import { OpdHourlyChart } from "./OpdHourlyChart";
 import { LabMark } from "./LabMark";
-import { OpdOriginsSection } from "./OpdOriginsSection";
 import { OpdSceneLoader } from "./OpdSceneLoader";
 
 const minutes = (n: number | null): string => (n === null ? "-" : fmtNum(Math.round(n)));
@@ -86,8 +85,6 @@ export function OpdView({ board }: { board: OpdBoard }) {
       </div>
 
       <OpdClinicTable clinics={board.clinics} totals={t} asOf={board.asOf} />
-
-      <OpdOriginsSection asOf={board.asOf} />
 
       <Card title="จุดที่ผู้ป่วยนั่งรอ (แบบ 3 มิติ)">
         <OpdSceneLoader flow={board.flow} clinics={board.clinics} />
