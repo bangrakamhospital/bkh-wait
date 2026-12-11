@@ -9,7 +9,8 @@
 //   HIS_HOST HIS_PORT HIS_USER HIS_PASSWORD HIS_DATABASE   HOSxP, SELECT-only account
 //   WAIT_SYNC_DATABASE_URL  postgres://bkh_wait_sync:<pw>@127.0.0.1:5432/bkh_wait
 //
-// Cron (every 15 min): see README "Sync worker".
+// Cron (every 5 min, same cadence as bkh-kpi's ward box): see README
+// "Sync workers".
 //
 // One run:
 //   1. reads HOSxP (scripts/lib/hosxp.mjs: ward list, spclty names, current
@@ -20,7 +21,7 @@
 //   2. writes PostgreSQL in ONE transaction (advisory lock, so two runs never
 //      interleave): his_spclty, his_ward, ward_state, ward_spclty_state,
 //      occupancy_snapshot (one row per non-virtual ward, minute precision,
-//      repeats in the same minute ignored), daily_census (today upserted,
+//      at most every 15 min), daily_census (today upserted,
 //      earlier open days finalized), bed_slot (public: beds + occupied
 //      flag) and bed_occupant (restricted: HN per bed, db/006), both
 //      replaced as a whole and for non-virtual wards only, sync_run (ok)
@@ -266,12 +267,18 @@ async function writePg(client, h, startedAt) {
     ],
   );
 
-  // History: one snapshot row per non-virtual ward (hidden wards included).
+  // History: one snapshot row per non-virtual ward (hidden wards included),
+  // at most every 15 min although the worker runs every 5 min: a run within
+  // 14 min of the last snapshot writes none, so /api/trend keeps one point
+  // per ward per 15 min (docs/api.md). PK (taken_at, ward_code) serves the
+  // NOT EXISTS range scan.
   await client.query(
     `INSERT INTO occupancy_snapshot (taken_at, ward_code, occupied, beds, beds_in_use)
      SELECT date_trunc('minute', now()), c.ward_code, s.occupied, c.beds, s.beds_in_use
        FROM ward_catalog c JOIN ward_state s ON s.ward_code = c.ward_code
       WHERE c.active AND NOT c.is_virtual
+        AND NOT EXISTS (SELECT 1 FROM occupancy_snapshot o
+                         WHERE o.taken_at > date_trunc('minute', now()) - interval '14 minutes')
      ON CONFLICT (taken_at, ward_code) DO NOTHING`,
   );
 
@@ -356,7 +363,7 @@ async function main() {
     stage = "his";
     // The server stops any statement after 10 s; the run reads HOSxP for at
     // most 60 s in all (+ the statement that is running then), so a run
-    // ends long before the next one (15 min). A run stops at its first
+    // ends long before the next one (5 min). A run stops at its first
     // failed statement. There is no back-off here: these queries are small
     // (fetchDominantSpclty, every 6 h, reads 365 days of ipt; README "HOSxP
     // query safety" has its EXPLAIN check).

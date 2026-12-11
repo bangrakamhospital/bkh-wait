@@ -10,6 +10,7 @@ export function DepartmentTable({
   filtered = false,
   title = "สรุปเตียงรายแผนก",
   nameHeader = "แผนก",
+  note,
 }: {
   rows: DepartmentRow[];
   total: BedSummary;
@@ -17,6 +18,8 @@ export function DepartmentTable({
   filtered?: boolean;
   title?: string;
   nameHeader?: string;
+  /** Counting rule shown under the table. */
+  note?: string;
 }) {
   const showNoBed = total.noBed > 0;
   const cell = "py-2 pr-3 text-right tabular-nums";
@@ -60,6 +63,7 @@ export function DepartmentTable({
           </tbody>
         </table>
       </div>
+      {note ? <p className="mt-2 text-xs text-slate-600">{note}</p> : null}
     </Card>
   );
 }

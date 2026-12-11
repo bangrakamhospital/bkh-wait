@@ -11,7 +11,7 @@ patients wait from registration to the doctor (การรอคอยการ
 - **PostgreSQL** `bkh_wait`, schema `wait`: the ONLY database the web app
   talks to — `src/lib/db/pg.ts`, `db/`
 - **HOSxP** (MySQL, read-only) is read ONLY by the sync workers
-  `scripts/sync-hosxp.mjs` (beds, cron every 15 min) and `scripts/sync-opd.mjs`
+  `scripts/sync-hosxp.mjs` (beds, cron every 5 min) and `scripts/sync-opd.mjs`
   (OPD waits, cron every 5 min 06:00-20:55), which have their own env file
   `.env.sync`, and by the one-time, hand-run `scripts/backfill-opd.mjs` (OPD
   history, same env file). The web app has no HOSxP credentials.
@@ -51,7 +51,7 @@ central API, shared caches or logs. These views are not audited
 
 ```
 HOSxP (MySQL, SELECT-only account)
-   │  every 15 min, cron: node --env-file=.env.sync scripts/sync-hosxp.mjs
+   │  every 5 min, cron: node --env-file=.env.sync scripts/sync-hosxp.mjs
    ▼                      (HIS_* + role bkh_wait_sync, one transaction per run)
 PostgreSQL bkh_wait.wait
    his_ward, his_spclty           ward / spclty names, HOSxP bed capacity
@@ -102,6 +102,15 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
 | department | `ward_config.department_code` → `wait.department`; fallback: ward's dominant `ipt.spclty` |
 | admitted / discharged (day D) | `ipt.regdate = D` / `ipt.dchdate = D` |
 | patient days (day D) | midnight census: `regdate <= D AND (dchdate IS NULL OR dchdate > D)`, same 180-day cutoff |
+| well newborns | left out of **every** row above (patients, beds in use, bed slots, admitted / discharged, patient days, spclty): `ipt.ipt_admit_type_id = 4` ("แรกเกิด"; NULL type → has an `ipt_newborn` row). A sick baby admitted in its own right (type 1) is counted. Same rule as bkh-kpi's ward box (`IS_NEWBORN`) |
+
+Well newborns: standard bed-occupancy rule — a baby born here stays with
+its mother and does not take a bed of its own. In HOSxP (FY2569, checked
+2026-12-11) every type-4 admission is 0–1 day old with an `ipt_newborn`
+row; the baby is registered in ตึกแม่และเด็ก (ward 03) while the mother's
+admission stays in ตึกสูติกรรม LR (ward 04). Figures stored before this
+rule (`occupancy_snapshot`, finalized `daily_census` days) still include
+them; they are not recomputed.
 
 180-day cutoff: a few never-discharged `ipt` rows from 2024-07..2025-01
 (ward NULL) are leftovers; the longest real stay in two years was 90 days.
@@ -392,6 +401,22 @@ Notes for the per-view suppression of `/opd/history` (no migration):
   a clinic's trend summed against the clinic table, the three periods of
   the Excel sheet "เวลาแลป"). Mean waits only, no identities; the
   provincial site shows even single-visit cells.
+
+Upgrade notes for the bed refresh alignment (no migration):
+- The bed worker leaves well newborns out of every bed figure ("Bed
+  definitions"). After the first run the board, `/api/board`, `/api/v1/*`
+  and today's `daily_census` drop them; stored history is not recomputed.
+- The bed worker now runs every 5 min (bkh-kpi :82 refreshes its ward box
+  on the same 5-min clock slots). `occupancy_snapshot` still gets one row
+  per ward every 15 min. `server-upgrade.sh` only ADDS a missing cron line,
+  so change the existing one by hand once:
+
+```bash
+crontab -l | grep -F scripts/sync-hosxp.mjs      # shows */15 * * * * ...
+crontab -l | sed 's|^\*/15 \(.*scripts/sync-hosxp\.mjs\)|*/5 \1|' | crontab -
+crontab -l | grep -F scripts/sync-hosxp.mjs      # now */5 * * * * ...
+tail -n 3 /var/www/wait/logs/sync.log            # "sync ok" every 5 min
+```
 
 Upgrade notes for 021 (filters of the service steps, `/opd/history`):
 - The page loses the "แบบจังหวัด" card and its Excel sheet (it repeated
@@ -988,16 +1013,17 @@ Upgrade notes for 006 (bed HN):
 | `.env` | web app (Next reads it), `db:migrate` | `WAIT_DATABASE_URL` (role `bkh_wait_app`), `WAIT_MIGRATE_DATABASE_URL` (owner), `AUTH_SECRET` (or older `WAIT_SESSION_SECRET`), `WAIT_ACCESS_CODE_SECRET`, `AUTH_PLKHEALTH_*`, `AUTH_ADMIN_SUBS`, `AUTH_BOOTSTRAP_ADMIN_FNAMES`, `WAIT_USERS`, `WAIT_API_KEYS`, `WAIT_API_CORS_ORIGINS`, `AUTH_COOKIE_INSECURE` |
 | `.env.sync` | sync worker only | `HIS_HOST/PORT/USER/PASSWORD/DATABASE`, `WAIT_SYNC_DATABASE_URL` (role `bkh_wait_sync`) |
 
-### Sync workers (beds every 15 min, OPD every 5 min 06:00-20:55)
+### Sync workers (beds every 5 min, OPD every 5 min 06:00-20:55)
 
 ```cron
-*/15 * * * * cd /var/www/wait && /usr/bin/node --env-file=/var/www/wait/.env.sync scripts/sync-hosxp.mjs >> /var/www/wait/logs/sync.log 2>&1
+*/5 * * * * cd /var/www/wait && /usr/bin/node --env-file=/var/www/wait/.env.sync scripts/sync-hosxp.mjs >> /var/www/wait/logs/sync.log 2>&1
 ```
 
 Each run logs one line (`sync ok: run N, 8 ward(s), ...` or
 `sync FAILED: HIS_ECONNREFUSED`) and writes a `wait.sync_run` row. Failures
 never contain hosts or passwords. `--dry-run` reads HOSxP only and prints
-the aggregates. The board flags data older than 30 minutes as stale.
+the aggregates. The board flags data older than 20 minutes as stale (three
+missed runs; also safe while an old every-15-min cron line is still in place).
 
 ```cron
 */5 6-20 * * * cd /var/www/wait && /usr/bin/node --env-file=/var/www/wait/.env.sync scripts/sync-opd.mjs >> /var/www/wait/logs/sync-opd.log 2>&1

@@ -31,10 +31,11 @@ export {
  * - Virtual wards (ward 17 Home Ward by default) and hidden wards never
  *   appear: not in wards, departments, bySpclty or totals.
  * - asOf = finish time of the last successful sync; stale when older than
- *   STALE_AFTER_MS (cron runs every 15 min, so two missed runs).
+ *   STALE_AFTER_MS (cron runs every 5 min, so three missed runs; also
+ *   safe with an old every-15-min cron line).
  */
 
-export const STALE_AFTER_MS = 30 * 60 * 1000;
+export const STALE_AFTER_MS = 20 * 60 * 1000;
 const BOARD_TTL_MS = 10_000;
 const store = globalThis as unknown as {
   __waitBoard?: { at: number; value: Promise<BedBoard> };
