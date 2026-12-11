@@ -36,7 +36,7 @@ export function noLabDaysNote(daysWithData: number, daysWithoutNoLab: number): s
 export const SUPPRESSED_TEXT = "ปกปิด";
 /** Why a value is hidden: also applies to groups that are not small themselves. */
 export const SUPPRESSED_NOTE =
-  "ปกปิด = กลุ่มนั้นมีข้อมูลน้อยกว่า 5 ราย หรือปกปิดเพิ่มเพื่อไม่ให้คำนวณย้อนหากลุ่มเล็กได้ จึงอาจปกปิดกลุ่มที่มีผู้ป่วยมากด้วย (ไม่ใช่ 0)";
+  "ปกปิด = กลุ่มนั้นมีข้อมูลน้อยกว่า 5 ราย หรือปกปิดคู่กับกลุ่มเล็กในตารางหรือกราฟเดียวกัน (กลุ่มที่เล็กที่สุดที่เหลือ) เพื่อไม่ให้คำนวณย้อนหาค่าของกลุ่มเล็กจากยอดรวมได้ จึงอาจปกปิดกลุ่มที่มีผู้ป่วยมากด้วย (ไม่ใช่ 0)";
 
 export const THAI_MONTHS = [
   "มกราคม",

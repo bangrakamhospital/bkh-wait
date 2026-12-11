@@ -4,7 +4,6 @@ import {
   LAB_TAT_ROWS,
   LAB_TAT_SEGMENTS,
   PROVINCIAL_PERIODS,
-  PROVINCIAL_ROWS,
   SERVICE_STEPS,
   STEPS_GROUPS,
   type HistoryChange,
@@ -34,9 +33,10 @@ import { mean, mergeSorted, roundOrNull, segment } from "./stats";
  *
  * 1. buildPeriod() groups the rows of one period into cells, for all
  *    visible clinics together and for every clinic.
- * 2. It decides which cells to hide from their counts alone, for ALL of
- *    these lists at once. So what is hidden does not depend on the selected
- *    clinic (?clinic=).
+ * 2. It decides which cells to hide from their counts alone, for every
+ *    scope at once but each list (a table or chart) on its own
+ *    (suppressEach). So what is hidden does not depend on the selected
+ *    clinic (?clinic=), and a cell hidden in one view never hides another.
  * 3. publishHistory() calculates statistics for the cells it returns only
  *    (suppressed cells never get any).
  */
@@ -152,6 +152,52 @@ function isSafeGroup(hidden: readonly SuppressionCell[]): boolean {
   return hidden.length >= 2 && hidden.reduce((n, c) => n + c.n, 0) >= HISTORY_MIN_N;
 }
 
+/** A cell with 1..HISTORY_MIN_N-1 measured visits (n = 0 is empty, never small). */
+export const isSmall = (c: SuppressionCell): boolean => c.n > 0 && c.n < HISTORY_MIN_N;
+
+/**
+ * suppress() for every list ON ITS OWN, so a cell hidden in one list never
+ * hides or reveals anything in another: each list is decided over copies of
+ * its cells whose total counts as shown unless it is small itself, and a
+ * cell is published hidden when it is hidden in a list where it is a cell.
+ * A total is hidden only when suppress() hides it in one of its own lists,
+ * which happens only when it is small (its cells add up to it) or when its
+ * cells add up to less (hours, if opd_hourly ever disagreed). A cell hidden
+ * in one list is never hidden in another for that. Accepted leftover risk: a cell
+ * hidden in one list can be found by subtraction across lists (another view
+ * of the page), see docs/opd-history.md "สิ่งที่การปิดค่าไม่ได้ป้องกัน".
+ */
+export function suppressEach(lists: readonly SuppressionList[]): void {
+  for (const { total, cells } of lists) {
+    const copy = (c: SuppressionCell) => ({ n: c.n, hidden: false });
+    const own = { total: copy(total), cells: cells.map(copy) };
+    suppress([own]);
+    if (own.total.hidden) total.hidden = true;
+    own.cells.forEach((c, i) => {
+      if (c.hidden) cells[i].hidden = true;
+    });
+  }
+}
+
+/**
+ * The secondary rule of one list of the steps filters and the เวลาแลป card
+ * (docs/opd-history.md "การปิดค่ากลุ่มเล็ก"): when the total is not small and
+ * exactly one non-empty cell is hidden, the smallest other non-empty shown
+ * cell is hidden too (else total - the shown cells would give it away); of
+ * equal ones the first in the given order. The total is never hidden here.
+ * Returns true when it hid a cell.
+ */
+export function hidePartner(total: SuppressionCell, cells: readonly SuppressionCell[]): boolean {
+  if (isSmall(total) || cells.filter((c) => c.n > 0 && c.hidden).length !== 1) return false;
+  let partner: SuppressionCell | undefined;
+  for (const c of cells) {
+    if (c.n > 0 && !c.hidden && (!partner || c.n < partner.n)) partner = c;
+  }
+  if (!partner) return false;
+  partner.hidden = true;
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Cells of one period
 // ---------------------------------------------------------------------------
@@ -246,8 +292,6 @@ class Scope {
   readonly trend = new Map<string, DataCell>();
   readonly weekdays = new Map<number, DataCell>();
   readonly hours = new Map<number, HourCell>();
-  /** Trend points of each weekday; only when every point is one day. */
-  readonly weekdayPoints = new Map<number, Map<string, DataCell>>();
 
   private readonly granularity: OpdHistory["granularity"];
 
@@ -264,7 +308,6 @@ class Scope {
     for (const cell of [this.total, point, weekdayCell]) cell.add(row);
     this.steps.add(row);
     this.noLab.add(row);
-    if (daily) getOrCreate(this.weekdayPoints, weekday, () => new Map<string, DataCell>()).set(pointKey, point);
   }
 
   addHour(row: HistoryHourRow): void {
@@ -274,18 +317,17 @@ class Scope {
     cell.sum += row.screen_wait_sum;
   }
 
-  /** Lists that split this scope's total, in key order (not the order of the database rows). */
+  /**
+   * Lists that split this scope's total, one per chart (trend, weekdays,
+   * hours), in key order (not the order of the database rows). No list links
+   * a weekday to its days of a daily trend (two charts): see suppressEach().
+   */
   lists(key: "screen" | "rx"): SuppressionList[] {
     const pick = <K extends string | number>(cells: Map<K, DataCell>) => byKey(cells).map(([, c]) => c[key]);
     const total = this.total[key];
     const lists: SuppressionList[] = [
       { total, cells: pick(this.trend) },
       { total, cells: pick(this.weekdays) },
-      // A weekday is itself the total of its days in a daily trend.
-      ...byKey(this.weekdayPoints).map(([weekday, points]) => ({
-        total: this.weekdays.get(weekday)![key],
-        cells: pick(points),
-      })),
     ];
     if (key === "screen") lists.push({ total, cells: byKey(this.hours).map(([, c]) => c) });
     return lists;
@@ -399,14 +441,18 @@ export function buildPeriod(
         a.sortOrder - b.sortOrder || b.scope.total.seen - a.scope.total.seen || (a.code < b.code ? -1 : 1),
     );
 
+  // Each list on its own (suppressEach): a clinic hidden in the clinic table
+  // no longer hides its own trend, weekdays and hours, and a hidden weekday
+  // no longer hides its days of the trend.
   for (const key of ["screen", "rx"] as const) {
-    suppress([
+    suppressEach([
       { total: all.total[key], cells: clinics.map((c) => c.scope.total[key]) },
       ...all.lists(key),
       ...clinics.flatMap((c) => c.scope.lists(key)),
     ]);
   }
-  // The steps are published for the total and the clinics only.
+  // The steps are published for the total and the clinics only: one list,
+  // decided exactly as before the filters (the default ทั้งวัน + ทั้งหมด view).
   suppress([{ total: all.steps, cells: clinics.map((c) => c.scope.steps) }]);
   suppressNoLab([all, ...clinics.map((c) => c.scope)], all);
   return {
@@ -628,26 +674,42 @@ const DEFAULT_FILTER_KEY = stepsFilterKey("all", "all");
 const makeFilterTable = (): FilterTable => new Map(FILTER_KEYS.map((k) => [k, new FilterCell()]));
 
 /**
- * Like suppress(), and then the links: [a, b, both] hides b whenever a is
- * hidden (and a whenever b is, when both). Repeats until nothing changes.
+ * Small-cell suppression of ONE filter view (one shift x group): `all` = the
+ * total of the shown clinics, `clinics` = their cells in display order. Lists,
+ * of this view only: all = the clinics, for the steps (n), the no-lab visits
+ * and the lab visits (base - n of the no-lab cell, never published):
+ *   1. a cell with 1..HISTORY_MIN_N-1 visits is hidden (n = 0 is empty);
+ *   2. links within a cell, as suppressNoLab: hidden steps hide the no-lab
+ *      cell, the no-lab and lab cells are hidden together, and when
+ *      `noLabIsSteps` (นัด / มาเอง without LX: every visit is without lab)
+ *      a hidden no-lab cell hides the steps;
+ *   3. hidePartner() on each of the three lists (steps, no-lab, lab);
+ *   repeating 2 and 3 until nothing changes.
+ * Nothing links two views (ทั้งวัน = เช้า + บ่าย, ทั้งหมด = the 4 groups) or
+ * a view with the default table, so a small บ่าย + นัด cell never hides a
+ * large เช้า + นัด one. Accepted leftover risk: a hidden cell can be
+ * estimated by subtraction across views (ทั้งวัน - เช้า, ทั้งหมด - the other
+ * groups, the default table - the groups); the figures are mean waits of
+ * aggregates without identities (docs/opd-history.md). The result depends
+ * only on the sums and the clinic order, so the same data always hide the
+ * same cells.
  */
-export function suppressLinked(
-  lists: readonly SuppressionList[],
-  links: readonly (readonly [SuppressionCell, SuppressionCell, boolean])[],
-): void {
+function suppressFilterView(all: FilterCell, clinics: readonly FilterCell[], noLabIsSteps: boolean): void {
+  const cells = [all, ...clinics];
+  for (const c of cells) {
+    for (const x of [c.steps, c.noLab, c.noLab.lab]) x.hidden = isSmall(x);
+  }
+  const kinds = [(c: FilterCell) => c.steps, (c: FilterCell) => c.noLab, (c: FilterCell) => c.noLab.lab];
   let changed = true;
   while (changed) {
-    suppress(lists);
     changed = false;
-    for (const [a, b, both] of links) {
-      if (a.hidden && !b.hidden) {
-        b.hidden = true;
-        changed = true;
-      }
-      if (both && b.hidden && !a.hidden) {
-        a.hidden = true;
-        changed = true;
-      }
+    for (const c of cells) {
+      const noLab = c.steps.hidden || c.noLab.hidden || c.noLab.lab.hidden;
+      c.noLab.hidden = c.noLab.lab.hidden = noLab;
+      if (noLabIsSteps && noLab) c.steps.hidden = true;
+    }
+    for (const of of kinds) {
+      if (hidePartner(of(all), clinics.map(of))) changed = true;
     }
   }
 }
@@ -662,23 +724,12 @@ export interface StepsFilters {
 }
 
 /**
- * Groups the per-clinic group rows into the 15 filters (3 periods x 5
- * groups) for all clinics together and for every clinic of `period` (others
- * are dropped, also from the total), and decides which cells are hidden,
- * for ALL filters at once, so no hidden cell can be found by subtraction
- * between two filters of the same result:
- *   each filter: all clinics = the clinics;
- *   each clinic (and all) and group: ทั้งวัน = เช้า + บ่าย;
- *   each clinic (and all) and period: ทั้งหมด = the four groups;
- * for the steps (n), the no-lab visits and the lab visits (rules of
- * suppressNoLab: a cell with hidden steps hides its no-lab total, the no-lab
- * and lab cells are hidden together, and in นัด / มาเอง without LX, where
- * the no-lab visits are the steps visits, the steps are hidden with them).
- * The default filter is the opd_daily figure of buildPeriod (its lists are
- * run again here). When every day with data has valid groups, it covers
- * the same visits as ทั้งวัน + ทั้งหมด of the groups, so the two are hidden
- * together (then the default can hide more cells than buildPeriod alone).
- * Must run before publishHistory(period, ...).
+ * Groups the per-clinic group rows into the filters (3 periods x 5 groups)
+ * for all clinics together and for every clinic of `period` (others are
+ * dropped, also from the total), and decides which cells of each filter but
+ * the default are hidden, every filter on its own (suppressFilterView). The
+ * default ทั้งวัน + ทั้งหมด is the opd_daily figure of buildPeriod, decided
+ * there exactly as before the filters; `period` is never changed here.
  */
 export function buildStepsFilters(
   period: PeriodCells,
@@ -700,46 +751,17 @@ export function buildStepsFilters(
   }
 
   const clinicTables = [...byCode.values()];
-  const tables = [all, ...clinicTables];
-  const used = (c: SuppressionCell) => c.n > 0;
-  const kinds = [(c: FilterCell) => c.steps, (c: FilterCell) => c.noLab, (c: FilterCell) => c.noLab.lab];
-  const lists: SuppressionList[] = [];
-  for (const of of kinds) {
-    for (const k of FILTER_KEYS) {
-      lists.push({ total: of(all.get(k)!), cells: clinicTables.map((t) => of(t.get(k)!)).filter(used) });
-    }
-    for (const t of tables) {
-      const cell = (shift: ProvincialPeriodKey, group: StepsGroupKey) => of(t.get(stepsFilterKey(shift, group))!);
-      for (const g of STEPS_GROUPS) lists.push({ total: cell("all", g.key), cells: [cell("am", g.key), cell("pm", g.key)].filter(used) });
-      for (const p of PROVINCIAL_PERIODS) lists.push({ total: cell(p.key, "all"), cells: PROVINCIAL_ROWS.map((r) => cell(p.key, r.key)).filter(used) });
+  for (const p of PROVINCIAL_PERIODS) {
+    for (const g of STEPS_GROUPS) {
+      const k = stepsFilterKey(p.key, g.key);
+      if (k === DEFAULT_FILTER_KEY) continue;
+      suppressFilterView(
+        all.get(k)!,
+        clinicTables.map((t) => t.get(k)!),
+        g.key === "appt" || g.key === "walkIn",
+      );
     }
   }
-
-  const defaults = [period.all, ...period.clinics.map((c) => c.scope)];
-  const defaultCells = defaults.slice(1);
-  lists.push(
-    { total: period.all.steps, cells: defaultCells.map((s) => s.steps).filter(used) },
-    { total: period.all.noLab, cells: defaultCells.map((s) => s.noLab).filter(used) },
-    { total: period.all.noLab.lab, cells: defaultCells.map((s) => s.noLab.lab).filter(used) },
-  );
-  const links: [SuppressionCell, SuppressionCell, boolean][] = [];
-  const sameDays = daysWithGroups === period.all.total.days.size;
-  tables.forEach((t, i) => {
-    for (const c of t.values()) links.push([c.steps, c.noLab, false], [c.noLab, c.noLab.lab, true]);
-    for (const p of PROVINCIAL_PERIODS) {
-      for (const g of ["appt", "walkIn"] as const) {
-        const c = t.get(stepsFilterKey(p.key, g))!;
-        links.push([c.noLab, c.steps, false]);
-      }
-    }
-    const d = defaults[i];
-    links.push([d.steps, d.noLab, false], [d.noLab, d.noLab.lab, true]);
-    if (sameDays) {
-      const c = t.get(DEFAULT_FILTER_KEY)!;
-      links.push([d.steps, c.steps, true], [d.noLab, c.noLab, true]);
-    }
-  });
-  suppressLinked(lists, links);
 
   const publish = (c: FilterCell): FilteredSteps => ({
     serviceSteps: publishSteps(c.steps),
@@ -832,10 +854,14 @@ function publishLabTatCell(c: LabTatSums): LabTatCell {
 
 /**
  * The three tables (ทั้งวัน = AM + PM; rows นัด / มาเอง, total = both).
- * Every segment kind is suppressed on its own n (HISTORY_MIN_N, suppress())
- * with these lists, so no hidden mean can be found by subtraction within
- * the result: each period: total = the 2 rows; each row and the total:
- * ทั้งวัน = AM + PM. Visit counts are always shown.
+ * The page shows one table (the shift of the filter). Every segment kind of
+ * every table is suppressed on its own n, over that table's only list
+ * (total = the 2 rows): a cell with 1..HISTORY_MIN_N-1 visits is hidden,
+ * then hidePartner() (one row hidden under a total that is not small: the
+ * other row too). Nothing links ทั้งวัน to เช้า + บ่าย, so a small บ่าย cell
+ * never hides a เช้า or ทั้งวัน cell. Accepted leftover risk: a hidden cell
+ * can be estimated by subtraction across tables (ทั้งวัน - เช้า = บ่าย),
+ * as on the แบบจังหวัด tab. Visit counts are always shown.
  */
 export function buildLabTat(rows: readonly LabTatRow[], daysWithLab: number): HistoryLabTat {
   const keys = LAB_TAT_ROWS.map((r) => r.key);
@@ -852,12 +878,12 @@ export function buildLabTat(rows: readonly LabTatRow[], daysWithLab: number): Hi
     }
   }
   for (const k of TAT_KEYS) {
-    const of = (c: LabTatSums) => c.tat[k];
-    suppress([
-      ...PROVINCIAL_PERIODS.map((p) => ({ total: of(cells[p.key].total), cells: keys.map((x) => of(cells[p.key].rows.get(x)!)) })),
-      ...keys.map((x) => ({ total: of(cells.all.rows.get(x)!), cells: [of(cells.am.rows.get(x)!), of(cells.pm.rows.get(x)!)] })),
-      { total: of(cells.all.total), cells: [of(cells.am.total), of(cells.pm.total)] },
-    ]);
+    for (const p of PROVINCIAL_PERIODS) {
+      const total = cells[p.key].total.tat[k];
+      const parts = keys.map((x) => cells[p.key].rows.get(x)!.tat[k]);
+      for (const c of [total, ...parts]) c.hidden = isSmall(c);
+      hidePartner(total, parts);
+    }
   }
   const publish = (t: ReturnType<typeof make>): LabTatTable => ({
     rows: Object.fromEntries(keys.map((k) => [k, publishLabTatCell(t.rows.get(k)!)])) as Record<LabTatRowKey, LabTatCell>,
