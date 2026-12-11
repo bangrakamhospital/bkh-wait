@@ -3,7 +3,7 @@
 # HIS_* in .env, cron -> scripts/snapshot.mjs -> POST /api/snapshot) to the
 # PostgreSQL-only design: the web app loses its HOSxP credentials, the
 # sync worker scripts/sync-hosxp.mjs (own .env.sync, role bkh_wait_sync)
-# reads HOSxP every 15 min. Existing data (occupancy_snapshot, refer-back
+# reads HOSxP every 5 min. Existing data (occupancy_snapshot, refer-back
 # requests, ward config, audit log) is kept.
 #
 # Run ONCE as bkhadmin in an interactive ssh session (sudo asks for the
@@ -101,7 +101,7 @@ npm run build
 
 STEP="8/10 switch: cron, .env, restart"
 echo "==> $STEP"
-CRON="*/15 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $APP_DIR/logs/sync.log 2>&1"
+CRON="*/5 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $APP_DIR/logs/sync.log 2>&1"
 # `|| true`: crontab -l fails on an empty crontab and grep -v fails when it
 # removes every line; neither may abort under set -e / pipefail.
 # Only the snapshot / bed-sync lines are replaced; the OPD line (sync-opd.mjs) is kept.

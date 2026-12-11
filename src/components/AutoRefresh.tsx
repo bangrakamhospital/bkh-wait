@@ -10,9 +10,18 @@ const INTERVAL_MS = 60_000;
 
 /**
  * Shows the data timestamp (last HOSxP sync) and re-renders the server page
- * every 60 seconds. `stale`: the sync is older than 30 minutes.
+ * every 60 seconds. `stale`: the sync is older than the page's limit,
+ * `staleMinutes` (beds: 20, lib/beds/board STALE_AFTER_MS; OPD: 15).
  */
-export function AutoRefresh({ asOf, stale = false }: { asOf: string; stale?: boolean }) {
+export function AutoRefresh({
+  asOf,
+  stale = false,
+  staleMinutes,
+}: {
+  asOf: string;
+  stale?: boolean;
+  staleMinutes: number;
+}) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [paused, setPaused] = useState(false);
@@ -28,7 +37,7 @@ export function AutoRefresh({ asOf, stale = false }: { asOf: string; stale?: boo
       <span className="text-slate-600">ข้อมูล ณ {fmtDateTime(asOf)}</span>
       {stale && (
         <span role="status" className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
-          <TriangleAlert size={14} aria-hidden /> ข้อมูลไม่เป็นปัจจุบัน (ซิงก์ HOSxP ล่าสุดเกิน 30 นาที)
+          <TriangleAlert size={14} aria-hidden /> ข้อมูลไม่เป็นปัจจุบัน (ซิงก์ HOSxP ล่าสุดเกิน {staleMinutes} นาที)
         </span>
       )}
       <button type="button" className={buttonGhostClass} disabled={pending} onClick={() => startTransition(() => router.refresh())}>

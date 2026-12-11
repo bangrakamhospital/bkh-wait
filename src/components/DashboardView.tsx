@@ -10,6 +10,10 @@ import { fmtNum, fmtPct, occupancyTone } from "./format";
 import { Card, Chip, StatTile } from "./ui";
 import { WardCards } from "./WardCards";
 
+/** Counting rule of the bed figures (same wording as bkh-kpi's ward box). */
+const BED_RULE_NOTE =
+  "ไม่รวม Home ward · ทารกแรกเกิดที่อยู่กับแม่ไม่คิดเตียง (ใช้เตียงร่วมกับแม่) · คิดเตียงเฉพาะเด็กป่วยที่ admit";
+
 export function DashboardView({ board }: { board: BedBoard }) {
   const [filter, setFilter] = useState("");
 
@@ -66,6 +70,7 @@ export function DashboardView({ board }: { board: BedBoard }) {
         filtered={dept !== null}
         title="สรุปเตียงรายหอผู้ป่วย (ward)"
         nameHeader="หอผู้ป่วย"
+        note={BED_RULE_NOTE}
       />
 
       <Card title="ผังเตียงแบบ 3 มิติ">

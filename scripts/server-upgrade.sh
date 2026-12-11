@@ -22,12 +22,12 @@
 #       --check-his-limit, costs HOSxP 1 s; README "HOSxP query safety"),
 #       then both workers read HOSxP with .env.sync (--dry-run, no writes)
 #    4. migrations (npm run db:migrate; no-op when up to date)
-#    5. one bed sync now (fills bed_slot / bed_occupant without waiting 15 min)
+#    5. one bed sync now (fills bed_slot / bed_occupant without waiting 5 min)
 #    6. build
 #    7. pm2 restart
 #    8. OPD: first install (no OPD cron line yet) -> first sync with 30 days
 #       backfill
-#    9. cron: add the bed line (every 15 min) and the OPD line (every 5 min
+#    9. cron: add the bed line (every 5 min) and the OPD line (every 5 min
 #       06:00-20:55) if missing; existing lines are left as they are
 #   10. check GET /api/board (bedSlots present) and that
 #       GET /api/beds/occupants and GET /api/opd/waiters answer 401
@@ -39,7 +39,7 @@
 
 APP_DIR=/var/www/wait
 LOG_DIR="$APP_DIR/logs"
-BED_CRON="*/15 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $LOG_DIR/sync.log 2>&1"
+BED_CRON="*/5 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $LOG_DIR/sync.log 2>&1"
 OPD_CRON="*/5 6-20 * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-opd.mjs >> $LOG_DIR/sync-opd.log 2>&1"
 
 fail() {

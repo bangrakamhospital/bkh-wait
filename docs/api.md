@@ -96,7 +96,10 @@ Sign-in uses Auth.js (next-auth v5), the same design as bkh-kpi (:82):
 also memoises the board for 10 s.
 
 Source: PostgreSQL only — the last successful run of the HOSxP sync worker
-(`scripts/sync-hosxp.mjs`, every 15 min). The web app never queries HOSxP.
+(`scripts/sync-hosxp.mjs`, every 5 min). The web app never queries HOSxP.
+Well newborns (born here, `ipt_admit_type_id = 4`) share the mother's bed
+and are left out of every bed figure (README "Bed definitions"); a sick
+baby admitted in its own right is counted.
 - `asOf`: finish time of that sync run (ISO, UTC).
 - `stale`: `true` when `asOf` is older than 30 minutes (sync not running);
   the UI shows a warning next to the timestamp.
@@ -205,7 +208,7 @@ Privacy rules:
   server (no memo). Fetch it when a bed is tapped, keep it in component
   state only (no localStorage / URL), drop it when the scene closes.
 - Only the HN is stored (no AN, name or CID); the table is replaced on every
-  bed sync, so discharged patients disappear within 15 minutes. Database
+  bed sync, so discharged patients disappear within 5 minutes. Database
   backups now contain current inpatient HNs — protect them like HOSxP backups.
 
 ## Departments (bed grouping)
@@ -303,7 +306,7 @@ Body `{ "status": ReferStatus, "wardCode"?: string | null }`
 ## API สำหรับส่วนกลาง
 
 API แบบเครื่องต่อเครื่องสำหรับส่งข้อมูลเตียงให้ส่วนกลาง / เขตสุขภาพ ข้อมูลทั้งหมดอ่านจาก
-PostgreSQL ของเราเอง (`bkh_wait`) ซึ่ง sync worker คัดลอกจาก HOSxP ทุก 15 นาที —
+PostgreSQL ของเราเอง (`bkh_wait`) ซึ่ง sync worker คัดลอกจาก HOSxP ทุก 5 นาที —
 API นี้ **ไม่เชื่อมต่อ HOSxP** และส่งเฉพาะค่าสรุประดับหอผู้ป่วย / แผนก
 (hospcode 11252) ไม่มีข้อมูลระบุตัวผู้ป่วย (ชื่อ, HN, AN, CID, เลขเตียง)
 

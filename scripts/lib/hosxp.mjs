@@ -38,6 +38,15 @@
 //   iptadm.bedno belongs to their CURRENT ward (roomno.ward = ipt.ward) —
 //   the same set as "beds in use". Patients without such a bed are only
 //   counted (occupiedNoBed), never placed on a bed.
+// - Well newborns do NOT occupy a bed (standard bed-occupancy rule, same
+//   as bkh-kpi's ward box): a baby born here (ipt.ipt_admit_type_id = 4
+//   "แรกเกิด"; NULL type before 2019 -> has an ipt_newborn row) shares the
+//   mother's care and is left out of every census figure above (occupied,
+//   beds in use, admitted / discharged, patient days, spclty, occupants).
+//   A sick baby admitted in its own right is type 1 and IS counted.
+//   Checked with db-cli 2026-12-11 (FY2569): 137 type-4 admissions, all
+//   age 0-1 d with an ipt_newborn row (mother AN set in 135); 24 type-1
+//   babies (age 3-26 d) without one. See NOT_WELL_NEWBORN.
 
 //
 // Query safety (this is a live hospital server; README "HOSxP query safety"):
@@ -66,6 +75,14 @@
 import mysql from "mysql2/promise";
 
 export const STALE_ADMISSION_DAYS = 180;
+/**
+ * SQL condition on `ipt i`: the admission is NOT a well newborn (see the
+ * header). The ipt_newborn lookup is by its primary key (eq_ref, 1 row).
+ * Same rule as IS_NEWBORN in bkh-kpi src/lib/kpi/sql/overview-hosxp.ts.
+ */
+export const NOT_WELL_NEWBORN = `NOT (CASE WHEN i.ipt_admit_type_id IS NULL
+                 THEN EXISTS (SELECT 1 FROM ipt_newborn nb WHERE nb.an = i.an)
+                 ELSE i.ipt_admit_type_id = 4 END)`;
 /** Highest (and default) limit of one statement, enforced by the server. */
 export const STATEMENT_SECONDS = 20;
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -283,6 +300,7 @@ export async function fetchWardCensus(his) {
       WHERE i.regdate >= CURDATE() - INTERVAL :staleDays DAY
         AND (i.dchdate IS NULL OR i.dchdate = CURDATE() OR i.regdate = CURDATE())
         AND i.ward IS NOT NULL
+        AND ${NOT_WELL_NEWBORN}
       GROUP BY i.ward`,
     { staleDays: STALE_ADMISSION_DAYS },
   );
@@ -309,6 +327,7 @@ export async function fetchSpcltyCensus(his) {
       WHERE i.dchdate IS NULL
         AND i.regdate >= CURDATE() - INTERVAL :staleDays DAY
         AND i.ward IS NOT NULL
+        AND ${NOT_WELL_NEWBORN}
       GROUP BY i.ward, i.spclty`,
     { staleDays: STALE_ADMISSION_DAYS },
   );
@@ -332,6 +351,7 @@ export async function fetchDayStats(his, date) {
             SUM(i.dchdate IS NULL OR i.dchdate > :d) AS patient_days
        FROM ipt i
       WHERE i.ward IS NOT NULL
+        AND ${NOT_WELL_NEWBORN}
         AND i.regdate BETWEEN DATE_SUB(:d, INTERVAL :staleDays DAY) AND :d
         AND (i.dchdate IS NULL OR i.dchdate >= :d)
       GROUP BY i.ward`,
@@ -410,6 +430,7 @@ export async function fetchBedOccupants(his) {
       WHERE i.dchdate IS NULL
         AND i.regdate >= CURDATE() - INTERVAL :staleDays DAY
         AND i.ward IS NOT NULL
+        AND ${NOT_WELL_NEWBORN}
         AND r.ward = i.ward
         AND i.hn IS NOT NULL AND i.hn <> ''`,
     { staleDays: STALE_ADMISSION_DAYS },

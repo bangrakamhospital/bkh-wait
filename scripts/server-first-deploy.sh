@@ -11,7 +11,7 @@
 #
 # Result: https://10.10.10.159:84/ (nginx :84 ssl -> pm2 bkh-wait 127.0.0.1:3084),
 # PostgreSQL db bkh_wait, one staff login whose password is printed ONCE,
-# HOSxP sync worker in cron every 15 min.
+# HOSxP sync worker in cron every 5 min.
 #
 # Secrets: .env (web app: PostgreSQL app role, session secret, users, API
 # keys — NO HOSxP credentials) and .env.sync (sync worker only: HIS_* +
@@ -135,8 +135,8 @@ if sudo ufw status 2>/dev/null | grep -q "Status: active"; then
   sudo ufw allow 84/tcp
 fi
 
-echo "==> 9/9 cron: HOSxP bed sync every 15 min + OPD sync every 5 min 06:00-20:55 (only processes with HIS_* credentials)"
-CRON="*/15 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $APP_DIR/logs/sync.log 2>&1"
+echo "==> 9/9 cron: HOSxP bed sync every 5 min + OPD sync every 5 min 06:00-20:55 (only processes with HIS_* credentials)"
+CRON="*/5 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $APP_DIR/logs/sync.log 2>&1"
 OPD_CRON="*/5 6-20 * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-opd.mjs >> $APP_DIR/logs/sync-opd.log 2>&1"
 ( { crontab -l 2>/dev/null || true; } | { grep -v "/var/www/wait" || true; } ; echo "$CRON"; echo "$OPD_CRON" ) | crontab -
 
