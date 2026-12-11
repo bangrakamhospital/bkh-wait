@@ -370,6 +370,29 @@ Notes for the แบบจังหวัด tab (`/opd/province`, no migration)
   and P90 is no longer shown on /opd, /opd/history or in the Excel file
   (the APIs still return it).
 
+Notes for the per-view suppression of `/opd/history` (no migration):
+- Every table or chart of the page is suppressed on its own list(s) only
+  (docs/opd-history.md "การปิดค่ากลุ่มเล็ก"): cells with n 1-4 are hidden,
+  then the smallest other non-empty cell of the SAME list is hidden with a
+  small one. Dropped: ทั้งวัน = เช้า + บ่าย and ทั้งหมด = the 4 groups
+  between the steps filters, the link of the filters with the default
+  table, ทั้งวัน = เช้า + บ่าย of "เวลาแลป", weekday = its days of a daily
+  trend, and a clinic hidden in the clinic table hiding its own trend,
+  weekdays and hours. Before, a tiny บ่าย + นัด cell hid the large
+  เช้า + นัด cells (e.g. "ปกปิด จาก 318 ราย").
+- The steps filters and "เวลาแลป" use the rule of the แบบจังหวัด tab (one
+  cell hidden under a total that is not small: one partner). The clinic
+  table, the charts and the default steps table (ทั้งวัน + ทั้งหมด) keep the
+  older rule within their list (hidden cells: at least 2 and 5 visits).
+- The default steps table is decided exactly as before the filters. Main
+  sometimes hid more there ("รวม (ไม่มีแลป)" of some clinics) through the
+  link with the filters; those cells are shown again.
+- Accepted risk: a hidden cell can be estimated by subtracting across views
+  (ทั้งวัน - เช้า, ทั้งหมด - the other groups, the default table - a filter,
+  a clinic's trend summed against the clinic table, the three periods of
+  the Excel sheet "เวลาแลป"). Mean waits only, no identities; the
+  provincial site shows even single-visit cells.
+
 Upgrade notes for 021 (filters of the service steps, `/opd/history`):
 - The page loses the "แบบจังหวัด" card and its Excel sheet (it repeated
   "แยกตามแผนก"). Instead "ภาพรวมทุกแผนก", "แยกตามแผนก" and the Excel sheet
@@ -431,11 +454,9 @@ sudo -u postgres psql -d bkh_wait -c "SELECT d.visit_date, d.clinic_code FROM wa
   these days from what HOSxP holds now, exactly like `--resteps` (run the
   checks of "Upgrade notes for 012", "017", "019" and "020" afterwards).
   Without `--redo` it reads only the days whose figures are not all valid.
-- Suppression: all 15 filters are decided together (docs/opd-history.md
-  "การปิดค่ากลุ่มเล็ก"), and when every day of the period has per-clinic
-  groups the default table is decided together with them, so in rare
-  cases a clinic of the default table can be hidden where it was shown
-  before. Small groups (e.g. บ่าย + นัด) are mostly hidden over short periods.
+- Suppression: each filter is decided on its own (see "Notes for the
+  per-view suppression of /opd/history" above; this replaced the first
+  rule, where all 15 filters and the default table were decided together).
 - Rollback: the previous code, **keeping 021** (the old `db:migrate` only
   warns that it has no file). The page shows "แบบจังหวัด" again (019 is
   still written by both). Days that the old code finalizes or recounts

@@ -45,8 +45,8 @@ import { SHOWN_BY_CONFIG } from "./shown";
  *   never today. Hidden and merged clinics (shown.ts) appear nowhere else; clinics that closed
  *   since then are kept (his_opd_clinic is not read).
  * - Results are suppressed before they are cached or returned. Every filter
- *   of the service steps (?shift= / ?group=) is computed and suppressed
- *   together in one cached result; a request gets the one it asks for.
+ *   of the service steps (?shift= / ?group=) is computed in one cached result,
+ *   each filter suppressed on its own; a request gets the one it asks for.
  * - Public page: results are cached, identical requests share one
  *   computation, and at most MAX_COMPUTING run at once. The others wait
  *   WITHOUT a database connection, so the pool (max 8) stays free for the
@@ -281,7 +281,7 @@ function compute(request: HistoryRequest, clinicCode: string | null): Promise<Co
       const current = await loadPeriod(tx, period, granularity);
       const before = previous && (await loadPeriod(tx, previous, granularityOf(previous)));
       const groups = await loadClinicGroups(tx, period);
-      // before publishHistory: the filters can hide more cells of the default
+      // never changes the default table (decided by buildPeriod alone)
       const filters = buildStepsFilters(current, groups.rows, groups.days);
       const labTat = await loadLabTat(tx, period);
       const result: OpdHistoryResult = {
