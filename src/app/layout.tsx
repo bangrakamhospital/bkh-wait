@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
 import { Sarabun } from "next/font/google";
 import Link from "next/link";
-import { BedDouble, ClipboardList, Stethoscope } from "lucide-react";
+import { BedDouble, Stethoscope } from "lucide-react";
 import { HeaderAuth } from "@/components/auth/HeaderAuth";
+import { KpiLink } from "@/components/KpiLink";
 import "./globals.css";
 
 const sarabun = Sarabun({
@@ -37,9 +38,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 <Link href="/beds" className={navLink}>
                   <BedDouble size={16} aria-hidden /> เตียงผู้ป่วยใน
                 </Link>
-                <Link href="/refer" className={navLink}>
-                  <ClipboardList size={16} aria-hidden /> ส่งตัวกลับ
-                </Link>
+                <KpiLink className={navLink} />
               </nav>
               <HeaderAuth />
             </div>
