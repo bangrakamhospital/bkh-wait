@@ -5,7 +5,8 @@ import { isWaitDbConfigured, pgQuery, WaitDbConfigError, withPgTransaction, type
 import { HISTORY_MAX_RANGE_DAYS, singleParam, type HistoryParams } from "./history-range";
 import { withComputeSlot } from "./history";
 import { HISTORY_MIN_DATE } from "./history-types";
-import { buildProvinceRows, type ProvinceGroupRow, type ProvinceRowsByShift } from "./province-stats";
+import { buildProvinceRows, type ProvinceRowsByShift } from "./province-stats";
+import { loadStdDays, loadStdNames, loadStdRows, readStdMeta, type StdMeta } from "./std-read";
 import {
   PROVINCE_MAX_MONTHS,
   PROVINCIAL_PERIODS,
@@ -35,13 +36,7 @@ const META_TTL_MS = 10_000;
 const RESULT_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHED = 48;
 
-interface Meta {
-  /** null = no computed day (or db/022 not applied). */
-  firstDay: string | null;
-  lastDay: string | null;
-  /** Changes whenever computed days or department names change. */
-  version: string;
-}
+type Meta = StdMeta;
 
 interface Computed {
   days: number;
@@ -57,21 +52,8 @@ interface ProvinceStore {
 const globalStore = globalThis as unknown as { __waitOpdProvinceStd?: ProvinceStore };
 const store: ProvinceStore = (globalStore.__waitOpdProvinceStd ??= { results: new Map(), computing: new Map() });
 
-/** Meta of the computed days; db/022 not applied = no day. */
-export async function readProvinceMeta(db: Queryable): Promise<Meta> {
-  const [ok] = await db.query<{ ok: boolean }>("SELECT to_regclass('wait.opd_std_day') IS NOT NULL AS ok");
-  if (!ok?.ok) return { firstDay: null, lastDay: null, version: "none" };
-  const [row] = await db.query<{ first_day: string | null; last_day: string | null; version: string }>(
-    `SELECT min(visit_date) AS first_day, max(visit_date) AS last_day,
-            concat_ws('|', count(*), max(computed_at),
-                      (SELECT md5(coalesce(string_agg(dep_code || '=' || dep_name, ',' ORDER BY dep_code), ''))
-                         FROM opd_std_department)) AS version
-       FROM opd_std_day
-      WHERE visit_date >= $1::date`,
-    [HISTORY_MIN_DATE],
-  );
-  return { firstDay: row.first_day, lastDay: row.last_day, version: row.version };
-}
+/** Meta of the computed days (std-read.ts). */
+export const readProvinceMeta = readStdMeta;
 
 const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 
@@ -171,30 +153,13 @@ async function loadMonths(db: Queryable, lastDay: string): Promise<ProvinceMonth
   );
 }
 
-/** One computation of a range, in one snapshot. */
+/** One computation of a range, in one snapshot (the SQL of std-read.ts, shared with /opd/history). */
 function compute(from: string, to: string): Promise<Computed> {
   return withPgTransaction(
     async (tx) => {
-      const [d] = await tx.query<{ days: number }>(
-        "SELECT count(*)::int AS days FROM opd_std_day WHERE visit_date BETWEEN $1::date AND $2::date",
-        [from, to],
-      );
-      const rows = await tx.query<ProvinceGroupRow>(
-        `SELECT g.dep_code, g.period, g.appt, g.lab_xray,
-                sum(g.visits)::int AS visits,
-                sum(g.screen_n)::int AS screen_n, sum(g.screen_sec)::float8 AS screen_sec,
-                sum(g.doctor_n)::int AS doctor_n, sum(g.doctor_sec)::float8 AS doctor_sec,
-                sum(g.drug_n)::int AS drug_n, sum(g.drug_sec)::float8 AS drug_sec,
-                sum(g.total_n)::int AS total_n, sum(g.total_sec)::float8 AS total_sec,
-                sum(g.screen_neg + g.doctor_neg + g.drug_neg + g.total_neg)::int AS neg
-           FROM opd_std_group g
-           JOIN opd_std_day d ON d.visit_date = g.visit_date
-          WHERE g.visit_date BETWEEN $1::date AND $2::date
-          GROUP BY 1, 2, 3, 4`,
-        [from, to],
-      );
-      const names = await tx.query<{ dep_code: string; dep_name: string }>("SELECT dep_code, dep_name FROM opd_std_department");
-      return { days: d?.days ?? 0, byShift: buildProvinceRows(rows, new Map(names.map((n) => [n.dep_code, n.dep_name]))) };
+      const { days } = await loadStdDays(tx, from, to);
+      const rows = await loadStdRows(tx, from, to);
+      return { days, byShift: buildProvinceRows(rows, await loadStdNames(tx)) };
     },
     { snapshot: true },
   );

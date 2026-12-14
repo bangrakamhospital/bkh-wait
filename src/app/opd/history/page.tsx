@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { withClinicDisplayNames } from "@/lib/opd/clinic-name";
 import { getOpdHistory } from "@/lib/opd/history";
+import { getOpdHistoryStd } from "@/lib/opd/history-std";
+import type { HistoryStd } from "@/lib/opd/history-std-types";
 import type { OpdHistory, OpdHistoryResult } from "@/lib/opd/history-types";
 import { OpdTabs } from "@/components/opd/OpdTabs";
 import { HistoryPeriodPicker } from "@/components/opd/history/HistoryPeriodPicker";
@@ -47,8 +49,8 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
     <>
       <OpdTabs active="history" />
       <div className="space-y-1">
-        <h1 className="text-base font-semibold">สถิติเวลารอย้อนหลัง (ผู้ป่วยนอก)</h1>
-        <p className="text-xs text-slate-500">แสดงเฉพาะวันที่ปิดยอดแล้ว (ไม่รวมวันนี้)</p>
+        <h1 className="text-base font-semibold">สถิติเวลารอย้อนหลัง (ผู้ป่วยนอก) ตาม query มาตรฐานจังหวัด</h1>
+        <p className="text-xs text-slate-500">แสดงเฉพาะวันที่ผ่านไปแล้ว (ไม่รวมวันนี้) แยกตามแผนก (main_dep) เหมือนแท็บแบบจังหวัด</p>
       </div>
 
       {result === null ? (
@@ -84,7 +86,15 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
  * period changes) and everything below it. Clinic names are display names (HOSxP bracket notes left
  * out) for the page and its Excel file; the APIs keep the full names.
  */
-function HistoryResult({
+async function loadStd(data: OpdHistory): Promise<HistoryStd | null | undefined> {
+  try {
+    return await getOpdHistoryStd(data.period.from, data.period.to, data.granularity, data.stepsFilter);
+  } catch {
+    return undefined;
+  }
+}
+
+async function HistoryResult({
   data: raw,
   clinicParam,
   baseQuery,
@@ -97,6 +107,8 @@ function HistoryResult({
 }) {
   const data: OpdHistory = { ...raw, clinics: withClinicDisplayNames(raw.clinics) };
   const { period, stepsFilter } = data;
+  // the standard query (db/022): undefined = could not be loaded
+  const std = await loadStd(data);
   return (
     <>
       <HistoryPeriodPicker
@@ -110,7 +122,7 @@ function HistoryResult({
         stepsFilter={{ shift: stepsFilter.shift, group: stepsFilter.group }}
         linkQuery={linkQuery}
       />
-      <HistoryView data={data} baseQuery={baseQuery} />
+      <HistoryView data={data} std={std} baseQuery={baseQuery} />
     </>
   );
 }

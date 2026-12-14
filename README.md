@@ -380,6 +380,15 @@ node --env-file=.env.sync scripts/backfill-opd.mjs --province-std-only --from=20
   `SELECT d::date FROM generate_series('2025-10-01'::date, current_date - 1, '1 day') d WHERE NOT EXISTS (SELECT 1 FROM wait.opd_std_day s WHERE s.visit_date = d::date)`
 - Rollback: the old tab code reads only db/019, so an older build works
   with 022 applied.
+- Deploy: apply the migration with `npm run -s db:migrate -- --to 022`,
+  then build and restart the app and the OPD worker as usual.
+- `/opd/history` (no new migration, reads 022 too): its main part is now
+  the same four standard measures per department as the แบบจังหวัด tab,
+  with the same suppression; days without `opd_std_day` are counted as
+  missing ("มีข้อมูล X จาก Y วัน"), never filled from the old figures. The
+  old 5/6-step summary and the origins popup are gone from the page; lab
+  turnaround (020) stays; old charts are in a folded supplementary part.
+  Older days need the same `--province-std-only` backfill as above.
 
 Notes for the แบบจังหวัด tab (`/opd/province`, no migration; replaced by 022):
 - A third tab next to "วันนี้ (เรียลไทม์)" and "สถิติย้อนหลัง": our own waits

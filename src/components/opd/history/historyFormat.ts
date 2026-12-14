@@ -239,7 +239,7 @@ export const hoursText1 = (v: number): string | null => hoursMinutesText(Math.ro
 // Filter of the service steps (ทั้งวัน / เช้า / บ่าย x groups, db/021): page, notes and Excel share these
 // ---------------------------------------------------------------------------
 
-/** "บ่าย · นัด + มี LAB/X-RAY/ตรวจพิเศษ". */
+/** "บ่าย · นัด + มี LAB/X-RAY". */
 export function stepsFilterLabel(f: Pick<HistoryStepsFilter, "shift" | "group">): string {
   const shift = PROVINCIAL_PERIODS.find((p) => p.key === f.shift)?.label ?? f.shift;
   const group = STEPS_GROUPS.find((g) => g.key === f.group)?.label ?? f.group;
@@ -274,8 +274,8 @@ export function stepsFilterDaysNote(data: Pick<OpdHistory, "stepsFilter" | "days
 export const STEPS_FILTER_NOTES = [
   "เช้า = ลงทะเบียนก่อน 12:00 น. บ่าย = ลงทะเบียนตั้งแต่ 12:00 น. ทั้งวัน = เช้า + บ่าย",
   "นัด = HOSxP บันทึกประเภทการมาว่ามาตามนัด (ovstist 02) ค่าอื่นหรือไม่ได้บันทึก = มาเอง",
-  "มี LAB/X-RAY/ตรวจพิเศษ = มีอย่างน้อยหนึ่งอย่างใน visit นั้น: สั่งตรวจแลปที่มีรายการตรวจ, สั่ง X-ray ที่ไม่ถูกยกเลิก หรือมีค่าตรวจพิเศษ (หมวดค่าใช้จ่าย 09) กลุ่ม “นัด” และ “มาเอง” คือไม่มีทั้งสามอย่าง",
-  "ทั้งหมด = ทั้ง 4 กลุ่มรวมกัน “ทั้งวัน · ทั้งหมด” คือค่าเดิมของตาราง ใช้ได้ทุกวันที่มีเวลาตามขั้นตอน ตัวกรองอื่นใช้เฉพาะวันที่คำนวณแยกกลุ่มแล้ว",
+  "มี LAB/X-RAY = ตาม query มาตรฐานจังหวัด: visit นั้นมีใบสั่งแลป (lab_head) หรือใบสั่ง X-ray (xray_head) อย่างน้อยหนึ่งใบ ไม่นับค่าตรวจพิเศษ กลุ่ม “นัด” และ “มาเอง” คือไม่มีทั้งสองอย่าง",
+  "ทั้งหมด = ทั้ง 4 กลุ่มรวมกัน ตัวกรองใช้กับตาราง query มาตรฐาน (การ์ดสรุป ตารางแผนก แนวโน้ม) ทุกวันที่คำนวณแล้ว",
 ] as const;
 
 // ---------------------------------------------------------------------------

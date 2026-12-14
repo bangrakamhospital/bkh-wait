@@ -116,9 +116,9 @@ export const NO_LAB_TOTAL_LABEL = "รวม (ไม่มีแลป)";
  */
 export const PROVINCIAL_ROWS = [
   { key: "appt", label: "นัด" },
-  { key: "apptLx", label: "นัด + มี LAB/X-RAY/ตรวจพิเศษ" },
+  { key: "apptLx", label: "นัด + มี LAB/X-RAY" },
   { key: "walkIn", label: "มาเอง" },
-  { key: "walkInLx", label: "มาเอง + มี LAB/X-RAY/ตรวจพิเศษ" },
+  { key: "walkInLx", label: "มาเอง + มี LAB/X-RAY" },
 ] as const;
 
 export type ProvincialRowKey = (typeof PROVINCIAL_ROWS)[number]["key"];

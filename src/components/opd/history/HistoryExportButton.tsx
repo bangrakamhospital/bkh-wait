@@ -5,26 +5,18 @@ import { Download, Loader2 } from "lucide-react";
 import type { Workbook } from "exceljs";
 import {
   LAB_TAT_ROWS,
-  NO_LAB_TOTAL_LABEL,
   PROVINCIAL_PERIODS,
-  SERVICE_STEPS,
-  SERVICE_TOTAL_LABEL,
   type HistoryClinic,
-  type HistoryNoLab,
   type HistorySegment,
-  type HistorySteps,
   type LabTatCell,
   type LabTatSegment,
   type OpdHistory,
 } from "@/lib/opd/history-types";
+import type { HistoryStd, HistoryStdLine } from "@/lib/opd/history-std-types";
+import { PROVINCE_MEASURES } from "@/lib/opd/province-types";
 import { buttonGhostClass } from "../../ui";
 import {
-  COUNT_COLUMN_LABEL,
   LAB_TAT_NOTES,
-  LOW_SHARE_PERCENT,
-  NO_LAB_MEANING,
-  OFFSITE_HISTORY_NOTE,
-  STEPS_FILTER_NOTES,
   SUPPRESSED_TEXT,
   WEEKDAY_NAMES,
   XRAY_TAT_NOTES,
@@ -33,13 +25,8 @@ import {
   fmtThaiDate,
   fmtThaiMonth,
   labTatDaysNote,
-  noLabDaysNote,
-  noLabState,
   sortClinics,
-  stepsCoverage,
-  stepsFilterDaysNote,
   stepsFilterLabel,
-  stepsShare,
 } from "./historyFormat";
 
 type Cell = string | number | null;
@@ -156,72 +143,45 @@ const bangkokStamp = (): string => {
 const sanitize = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "");
 
 const OTHER_SHEETS_NOTE =
-  "ชีตอื่นนอกจาก \"สรุป 6 ขั้นตอน\" และ \"เวลาแลป\" นับจากผู้ป่วยคนละกลุ่มกับชีตสรุป 6 ขั้นตอน (ซักประวัติ → พบแพทย์ และ พบแพทย์ → รับยา นับแยกกัน) ตัวเลขจึงไม่ตรงกัน";
-const STEPS_GROUP_NOTE =
-  "คำนวณจากผู้ป่วยที่มีเวลาครบทุกขั้นตอน เรียงลำดับถูกต้อง และไม่มีขั้นตอนใดเกิน 8 ชั่วโมง ไม่รวมผู้ป่วยที่ไม่ได้รับยา; เวลาเฉลี่ยเป็นนาที ขั้นตอนบวกกันได้เท่ากับรวม; จำนวนผู้ป่วยนับเป็นครั้งที่มารับบริการ (มาหลายครั้งนับหลายครั้ง); สัดส่วน = ผู้ป่วยที่ใช้คิดเวลาเฉลี่ย / ผู้ป่วยที่พบแพทย์ ปัดเป็นเปอร์เซ็นต์เต็ม ถ้าต่ำกว่า " + LOW_SHARE_PERCENT + "% ถือว่าข้อมูลน้อย ไม่ควรใช้แทนทั้งแผนกหรือเทียบกับแผนกอื่น (เกณฑ์ของหน้านี้ ไม่ใช่เกณฑ์ทางการ)";
+  "ชีตอื่นนอกจาก \"query มาตรฐาน\" และ \"เวลาแลป\" เป็นส่วนเสริมตามนิยามเดิมของระบบ (ไม่ใช่ query มาตรฐาน: เฉพาะผู้พบแพทย์ที่ห้องตรวจ ตัดค่าติดลบหรือเกิน 480 นาที) ตัวเลขจึงไม่ตรงกับชีต query มาตรฐาน";
+const STD_NOTES = [
+  "นิยามตาม query มาตรฐานจังหวัด: ทุก visit ที่ main_dep อยู่ในตารางแผนก (รวม ER งานที่ไม่พบแพทย์ และนอกสถานที่) แยกตาม main_dep",
+  "รอคัดกรอง = ลงทะเบียน → เริ่มซักประวัติ, รอพบแพทย์ = ซักประวัติเสร็จ → แพทย์เริ่มตรวจ, รอรับยา = แพทย์ตรวจเสร็จ → จ่ายยาครั้งสุดท้าย (ไม่มียา = 0), รวมทั้งหมด = ลงทะเบียน → รับยา",
+  "แต่ละช่วงคิดจากคนที่มีเวลาครบของช่วงนั้น (คอลัมน์ คน) ขั้นตอนบวกกันจึงไม่เท่ากับรวมทั้งหมด; ใช้เวลาของวัน ค่าติดลบนับรวมในค่าเฉลี่ยตามมาตรฐาน",
+  "ตัวเลขชุดเดียวกับแท็บแบบจังหวัด; ปกปิด = กลุ่มที่มีน้อยกว่า 5 ราย หรือปกปิดคู่กับกลุ่มเล็ก",
+];
 const NO_DATA = "ไม่มีข้อมูล";
-const NO_LAB_NOTE = `${NO_LAB_TOTAL_LABEL} = เวลารวมเฉลี่ย (ลงทะเบียน → จ่ายยา) ของผู้ป่วยชุดเดียวกับ "${SERVICE_TOTAL_LABEL}" เฉพาะรายที่ไม่มีแลป; ${NO_LAB_MEANING} (ไม่มีรายการสั่งตรวจแลปของครั้งนั้นเลย); คิดเฉพาะวันที่คำนวณแล้ว`;
 
-/** Rounded whole percentage shown on the page: 0 for n = 0 and < 1%, blank when base = 0, "ปกปิด" when suppressed. */
-function shareCell(s: HistorySteps): Cell {
-  const sh = stepsShare(s);
-  return sh.suppressed ? SUPPRESSED_TEXT : sh.percent;
+/** One line of the standard sheet: name, visits, then avg + n of the four measures. */
+function stdRow(l: HistoryStdLine): Cell[] {
+  const c = l.cell;
+  return [
+    l.name,
+    c.suppressed ? SUPPRESSED_TEXT : c.visits,
+    ...PROVINCE_MEASURES.flatMap((m) => {
+      const x = c.measures[m.key];
+      if (x.suppressed) return [SUPPRESSED_TEXT, SUPPRESSED_TEXT];
+      return [x.avg === null ? NO_DATA : x.avg, x.n];
+    }),
+  ];
 }
 
-const NOT_CALCULATED = "ยังไม่ได้คำนวณ";
-
-/** "รวม (ไม่มีแลป)", its n and base (numbers stay numbers). */
-function noLabCells(nl: HistoryNoLab): Cell[] {
-  switch (noLabState(nl)) {
-    case "suppressed":
-      return [SUPPRESSED_TEXT, SUPPRESSED_TEXT, SUPPRESSED_TEXT];
-    case "notCalculated":
-      return [NOT_CALCULATED, NOT_CALCULATED, NOT_CALCULATED];
-    case "none":
-      return [NO_DATA, nl.n, nl.base];
-    default:
-      return [nl.totalMinutes, nl.n, nl.base];
-  }
-}
-
-/** One row of the six-line summary: label, five steps, total, no-lab total + n + base, n, base, share. */
-function stepsRow(name: string, s: HistorySteps, nl: HistoryNoLab): Cell[] {
-  if (s.suppressed) {
-    return [name, ...SERVICE_STEPS.map(() => SUPPRESSED_TEXT), SUPPRESSED_TEXT, ...noLabCells(nl), SUPPRESSED_TEXT, s.base, shareCell(s)];
-  }
-  if (s.steps === null || s.totalMinutes === null) {
-    return [name, ...SERVICE_STEPS.map(() => NO_DATA), NO_DATA, ...noLabCells(nl), s.n ?? 0, s.base, shareCell(s)];
-  }
-  const steps = s.steps;
-  return [name, ...SERVICE_STEPS.map((x) => steps[x.key]), s.totalMinutes, ...noLabCells(nl), s.n, s.base, shareCell(s)];
-}
-
-/** First sheet: the hospital's six-line summary, overall and per clinic, of the page's filter (ทั้งวัน / เช้า / บ่าย x group). */
-function addStepsSheet(wb: Workbook, data: OpdHistory): void {
-  const ws = wb.addWorksheet("สรุป 6 ขั้นตอน");
+/** First sheet: the province's standard query (db/022) of the page's filter: hospital, departments, trend. */
+function addStdSheet(wb: Workbook, data: OpdHistory, std: HistoryStd | null): void {
+  const ws = wb.addWorksheet("query มาตรฐาน");
   const filter = stepsFilterLabel(data.stepsFilter);
-  ws.addRow([`ขั้นตอนการบริการ: เวลาเฉลี่ยของผู้ป่วยนอก (นาที) ตัวกรอง ${filter}`]).font = { bold: true, size: 13 };
+  ws.addRow([`เวลารอผู้ป่วยนอกตาม query มาตรฐานจังหวัด (นาที) ตัวกรอง ${filter}`]).font = { bold: true, size: 13 };
   ws.addRow([`${data.period.label} (${fmtPeriodRange(data.period.from, data.period.to)})`]);
-  ws.addRow([`ตัวกรอง: ${filter}`]).font = { bold: true };
-  const coverage = stepsCoverage(data);
-  const filterDays = stepsFilterDaysNote(data);
-  if (filterDays) ws.addRow([filterDays]);
-  else if (coverage.daysWithoutSteps > 0) {
-    ws.addRow([`มี ${coverage.daysWithoutSteps} วันที่ยังไม่ได้คำนวณเวลาตามขั้นตอน จึงไม่นับในชีตนี้`]);
+  if (!std) {
+    ws.addRow(["ยังไม่มีข้อมูลตาม query มาตรฐาน"]);
+    return;
   }
-  const noLabDays = noLabDaysNote(data.daysWithData, coverage.daysWithoutNoLab);
-  if (noLabDays) ws.addRow([noLabDays]);
+  ws.addRow([`มีข้อมูลตาม query มาตรฐาน ${std.days} จาก ${std.calendarDays} วัน (วันที่ขาดคือยังไม่ได้คำนวณ)`]);
   ws.addRow([]);
   const columns = [
-    "แผนก",
-    ...SERVICE_STEPS.map((s, i) => `${i + 1}. ${s.label} (นาที)`),
-    `${SERVICE_TOTAL_LABEL} (นาที)`,
-    `${NO_LAB_TOTAL_LABEL} (นาที)`,
-    "ผู้ป่วยที่ไม่มีแลป (ราย)",
-    `จาก${COUNT_COLUMN_LABEL}ในวันที่คำนวณได้ (ราย)`,
-    `${COUNT_COLUMN_LABEL} (ราย)`,
-    "ผู้ป่วยที่พบแพทย์ (ราย)",
-    "สัดส่วนที่ใช้คำนวณ (%)",
+    "แผนก (opd_name) / ช่วง",
+    "จำนวน (visit)",
+    ...PROVINCE_MEASURES.flatMap((m) => [`${m.label} เฉลี่ย (นาที)`, `${m.label} (คน)`]),
   ];
   const head = ws.addRow(columns);
   head.eachCell((c) => {
@@ -238,19 +198,23 @@ function addStepsSheet(wb: Workbook, data: OpdHistory): void {
       if (bold) cell.font = { bold: true };
     });
   };
-  add(stepsRow("ภาพรวมทุกแผนก", data.totals.serviceSteps, data.totals.serviceStepsNoLab), true);
-  data.clinics.forEach((c) => add(stepsRow(c.clinicName, c.serviceSteps, c.serviceStepsNoLab), false));
+  add(stdRow(std.total), true);
+  std.departments.forEach((l) => add(stdRow(l), false));
+  if (std.trend.length > 1) {
+    ws.addRow([]);
+    ws.addRow([`ทั้งโรงพยาบาล ราย${std.granularity === "day" ? "วัน" : "เดือน"}`]).font = { bold: true };
+    std.trend.forEach((l) => add(stdRow({ ...l, name: l.key.length === 7 ? fmtThaiMonth(l.key) : fmtThaiDate(l.key) }), false));
+  }
   ws.addRow([]);
-  [STEPS_GROUP_NOTE, NO_LAB_NOTE, ...STEPS_FILTER_NOTES, OFFSITE_HISTORY_NOTE, OTHER_SHEETS_NOTE].forEach(
+  [...STD_NOTES, `ค่าติดลบในช่วงนี้ ${std.negatives} จาก ${std.values} ค่า (ทุกกลุ่ม)`, OTHER_SHEETS_NOTE].forEach(
     (n) => (ws.addRow([n]).font = { color: { argb: "FF666666" } }),
   );
   ws.views = [{ state: "frozen", ySplit: head.number, xSplit: 1 }];
   columns.forEach((_, i) => {
-    ws.getColumn(i + 1).width = i === 0 ? 26 : 18;
+    ws.getColumn(i + 1).width = i === 0 ? 34 : 14;
   });
 }
 
-/** Average, n and the over-60 / over-120 shares of one segment ("ปกปิด" / "ไม่มีข้อมูล" without a value). */
 function tatCells(s: LabTatSegment, shares: boolean): Cell[] {
   const hidden = (k: number) => Array<Cell>(k).fill(SUPPRESSED_TEXT);
   if (s.suppressed) return hidden(shares ? 4 : 2);
@@ -343,7 +307,7 @@ function labSheetScope(data: OpdHistory): string {
   return `ชีตนี้แสดงครบทั้ง 3 ช่วง (ทั้งวัน เช้า บ่าย) และทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง (บนหน้าเว็บแสดงเฉพาะช่วง${shift}ตามตัวกรอง)`;
 }
 
-async function buildAndDownload(data: OpdHistory): Promise<void> {
+async function buildAndDownload(data: OpdHistory, std: HistoryStd | null): Promise<void> {
   const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
   wb.creator = "bkh-wait";
@@ -360,7 +324,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
     OTHER_SHEETS_NOTE,
   ];
 
-  addStepsSheet(wb, data);
+  addStdSheet(wb, data, std);
   addLabSheet(wb, data);
 
   const info = wb.addWorksheet("ช่วงเวลา");
@@ -373,7 +337,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
     ["จำนวนวันในช่วง (ปฏิทิน)", data.daysInPeriod],
     ["จำนวนวันที่มีข้อมูล", data.daysWithData],
     ["วันที่มีข้อมูลแต่ไม่มีเวลารายขั้นตอน", data.daysWithoutSegments],
-    ["ตัวกรองเวลาตามขั้นตอนบริการ (ชีตสรุป 6 ขั้นตอน)", stepsFilterLabel(data.stepsFilter)],
+    ["ตัวกรอง (ชีต query มาตรฐาน)", stepsFilterLabel(data.stepsFilter)],
     ["ชีตเวลาแลป", "แสดงครบทั้ง 3 ช่วง (ทั้งวัน เช้า บ่าย) และทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง"],
     ["ขอบเขตแผนก (แนวโน้ม วันในสัปดาห์ รายชั่วโมง)", scope],
     ["เปรียบเทียบกับ", data.previous ? `${data.previous.label} (${fmtPeriodRange(data.previous.from, data.previous.to)})` : "ไม่มีช่วงเปรียบเทียบ"],
@@ -437,7 +401,7 @@ async function buildAndDownload(data: OpdHistory): Promise<void> {
 }
 
 /** Downloads exactly the displayed figures as .xlsx; exceljs is loaded only on click. */
-export function HistoryExportButton({ data }: { data: OpdHistory }) {
+export function HistoryExportButton({ data, std }: { data: OpdHistory; std: HistoryStd | null }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
 
@@ -445,7 +409,7 @@ export function HistoryExportButton({ data }: { data: OpdHistory }) {
     setBusy(true);
     setError(false);
     try {
-      await buildAndDownload(data);
+      await buildAndDownload(data, std);
     } catch {
       setError(true);
     } finally {
