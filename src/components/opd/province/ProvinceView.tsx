@@ -95,7 +95,7 @@ function ProvinceTable({ view }: { view: View }) {
     <div className="hidden overflow-x-auto lg:block">
       <table className="w-full min-w-[1100px] table-fixed border-collapse text-xs">
         <caption className="sr-only">
-          เวลารอคอยตาม query มาตรฐานของจังหวัด แยกตามแผนก {rangeLabel(view.range)} ช่วง
+          เวลารอคอย แยกตามแผนก {rangeLabel(view.range)} ช่วง
           {PROVINCIAL_PERIODS.find((p) => p.key === view.shift)?.label}
         </caption>
         <colgroup>

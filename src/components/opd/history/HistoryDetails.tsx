@@ -22,7 +22,7 @@ export function HistoryDetails({ initiallyOpen, children }: { initiallyOpen: boo
       className="rounded-lg border border-brand-100 bg-surface shadow-sm"
     >
       <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-brand-700">
-        ส่วนเสริม: กราฟและรายงานตามนิยามเดิมของระบบ (ไม่ใช่ query มาตรฐาน)
+        ส่วนเสริม: กราฟและรายงานตามนิยามเดิมของระบบ
         <span className="ml-2 text-xs font-normal text-slate-500">ทั้งวัน ทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง</span>
       </summary>
       <div className="space-y-4 border-t border-brand-100 p-4">

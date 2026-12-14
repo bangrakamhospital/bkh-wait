@@ -143,7 +143,7 @@ const bangkokStamp = (): string => {
 const sanitize = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "");
 
 const OTHER_SHEETS_NOTE =
-  "ชีตอื่นนอกจาก \"query มาตรฐาน\" และ \"เวลาแลป\" เป็นส่วนเสริมตามนิยามเดิมของระบบ (ไม่ใช่ query มาตรฐาน: เฉพาะผู้พบแพทย์ที่ห้องตรวจ ตัดค่าติดลบหรือเกิน 480 นาที) ตัวเลขจึงไม่ตรงกับชีต query มาตรฐาน";
+  "ชีตอื่นนอกจาก \"เวลารอคอย\" และ \"เวลาแลป\" เป็นส่วนเสริมตามนิยามเดิมของระบบ (ไม่ใช่ query มาตรฐาน: เฉพาะผู้พบแพทย์ที่ห้องตรวจ ตัดค่าติดลบหรือเกิน 480 นาที) ตัวเลขจึงไม่ตรงกับชีตเวลารอคอย";
 const STD_NOTES = [
   "นิยามตาม query มาตรฐานจังหวัด: ทุก visit ที่ main_dep อยู่ในตารางแผนก (รวม ER งานที่ไม่พบแพทย์ และนอกสถานที่) แยกตาม main_dep",
   "รอคัดกรอง = ลงทะเบียน → เริ่มซักประวัติ, รอพบแพทย์ = ซักประวัติเสร็จ → แพทย์เริ่มตรวจ, รอรับยา = แพทย์ตรวจเสร็จ → จ่ายยาครั้งสุดท้าย (ไม่มียา = 0), รวมทั้งหมด = ลงทะเบียน → รับยา",
@@ -168,15 +168,15 @@ function stdRow(l: HistoryStdLine): Cell[] {
 
 /** First sheet: the province's standard query (db/022) of the page's filter: hospital, departments, trend. */
 function addStdSheet(wb: Workbook, data: OpdHistory, std: HistoryStd | null): void {
-  const ws = wb.addWorksheet("query มาตรฐาน");
+  const ws = wb.addWorksheet("เวลารอคอย");
   const filter = stepsFilterLabel(data.stepsFilter);
-  ws.addRow([`เวลารอผู้ป่วยนอกตาม query มาตรฐานจังหวัด (นาที) ตัวกรอง ${filter}`]).font = { bold: true, size: 13 };
+  ws.addRow([`เวลารอผู้ป่วยนอก (นาที) ตัวกรอง ${filter}`]).font = { bold: true, size: 13 };
   ws.addRow([`${data.period.label} (${fmtPeriodRange(data.period.from, data.period.to)})`]);
   if (!std) {
-    ws.addRow(["ยังไม่มีข้อมูลตาม query มาตรฐาน"]);
+    ws.addRow(["ยังไม่มีข้อมูล"]);
     return;
   }
-  ws.addRow([`มีข้อมูลตาม query มาตรฐาน ${std.days} จาก ${std.calendarDays} วัน (วันที่ขาดคือยังไม่ได้คำนวณ)`]);
+  ws.addRow([`มีข้อมูล ${std.days} จาก ${std.calendarDays} วัน (วันที่ขาดคือยังไม่ได้คำนวณ)`]);
   ws.addRow([]);
   const columns = [
     "แผนก (opd_name) / ช่วง",
@@ -337,7 +337,7 @@ async function buildAndDownload(data: OpdHistory, std: HistoryStd | null): Promi
     ["จำนวนวันในช่วง (ปฏิทิน)", data.daysInPeriod],
     ["จำนวนวันที่มีข้อมูล", data.daysWithData],
     ["วันที่มีข้อมูลแต่ไม่มีเวลารายขั้นตอน", data.daysWithoutSegments],
-    ["ตัวกรอง (ชีต query มาตรฐาน)", stepsFilterLabel(data.stepsFilter)],
+    ["ตัวกรอง (ชีตเวลารอคอย)", stepsFilterLabel(data.stepsFilter)],
     ["ชีตเวลาแลป", "แสดงครบทั้ง 3 ช่วง (ทั้งวัน เช้า บ่าย) และทุกกลุ่มผู้ป่วย ไม่ขึ้นกับตัวกรอง"],
     ["ขอบเขตแผนก (แนวโน้ม วันในสัปดาห์ รายชั่วโมง)", scope],
     ["เปรียบเทียบกับ", data.previous ? `${data.previous.label} (${fmtPeriodRange(data.previous.from, data.previous.to)})` : "ไม่มีช่วงเปรียบเทียบ"],

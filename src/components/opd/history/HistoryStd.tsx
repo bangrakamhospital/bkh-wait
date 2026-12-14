@@ -107,7 +107,7 @@ function LinesTable({
 function DaysNote({ std }: { std: HistoryStd }) {
   return (
     <p className="text-xs text-slate-700">
-      มีข้อมูลตาม query มาตรฐาน {fmtNum(std.days)} จาก {fmtNum(std.calendarDays)} วัน
+      มีข้อมูล {fmtNum(std.days)} จาก {fmtNum(std.calendarDays)} วัน
       {std.days < std.calendarDays ? " (วันที่ขาดคือยังไม่ได้คำนวณ ไม่ใช้ตัวเลขนิยามเดิมแทน)" : ""}
     </p>
   );
@@ -116,8 +116,8 @@ function DaysNote({ std }: { std: HistoryStd }) {
 /** Definitions of the standard query (no rule "the steps add up to the total"). */
 export function HistoryStdDefinitions() {
   return (
-    <section className={section} aria-label="นิยามตาม query มาตรฐานจังหวัด">
-      <h2 className="text-sm font-semibold">นิยาม (query มาตรฐานของจังหวัด)</h2>
+    <section className={section} aria-label="นิยาม">
+      <h2 className="text-sm font-semibold">นิยาม</h2>
       <ul className="list-disc space-y-1 pl-5 text-xs text-slate-700">
         <li>
           นับทุก visit ที่แผนกที่เปิด visit (main_dep) อยู่ในตารางแผนก รวม ER, งานที่ไม่พบแพทย์ และบริการนอกสถานที่
@@ -149,9 +149,9 @@ export function HistoryStdDefinitions() {
 export function HistoryStdView({ std, filterLabel }: { std: HistoryStd | null; filterLabel: string }) {
   if (!std) {
     return (
-      <section className={section} aria-label="query มาตรฐานจังหวัด">
-        <h2 className="text-sm font-semibold">เวลารอตาม query มาตรฐานจังหวัด</h2>
-        <p className="text-xs text-slate-700">ยังไม่มีข้อมูลตาม query มาตรฐาน (ระบบคำนวณทุกวันหลังปิดวัน วันที่ผ่านมาต้องคำนวณย้อนหลัง)</p>
+      <section className={section} aria-label="เวลารอคอย">
+        <h2 className="text-sm font-semibold">เวลารอคอย</h2>
+        <p className="text-xs text-slate-700">ยังไม่มีข้อมูล (ระบบคำนวณทุกวันหลังปิดวัน วันที่ผ่านมาต้องคำนวณย้อนหลัง)</p>
       </section>
     );
   }
@@ -159,10 +159,10 @@ export function HistoryStdView({ std, filterLabel }: { std: HistoryStd | null; f
   const trendName = (k: string) => (k.length === 7 ? fmtThaiMonth(k) : fmtThaiDate(k));
   return (
     <>
-      <section className={section} aria-label="ภาพรวมทั้งโรงพยาบาล ตาม query มาตรฐานจังหวัด">
+      <section className={section} aria-label="ภาพรวมทั้งโรงพยาบาล">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-sm font-semibold">
-            ภาพรวมทั้งโรงพยาบาล ตาม query มาตรฐานจังหวัด <span className="text-brand-700">· {filterLabel}</span>
+            ภาพรวมทั้งโรงพยาบาล <span className="text-brand-700">· {filterLabel}</span>
           </h2>
           <DaysNote std={std} />
         </div>
@@ -189,12 +189,12 @@ export function HistoryStdView({ std, filterLabel }: { std: HistoryStd | null; f
         ) : null}
       </section>
 
-      <section className={section} aria-label="แยกตามแผนก ตาม query มาตรฐานจังหวัด">
+      <section className={section} aria-label="แยกตามแผนก">
         <h2 className="text-sm font-semibold">
           แยกตามแผนก (main_dep) <span className="text-brand-700">· {filterLabel}</span>
         </h2>
         <LinesTable
-          caption={`เวลารอตาม query มาตรฐานแยกตามแผนก ${filterLabel}`}
+          caption={`เวลารอแยกตามแผนก ${filterLabel}`}
           head="แผนก (opd_name)"
           lines={std.departments}
           total={std.total}
@@ -207,7 +207,7 @@ export function HistoryStdView({ std, filterLabel }: { std: HistoryStd | null; f
             ทั้งโรงพยาบาล ราย{std.granularity === "day" ? "วัน" : "เดือน"} <span className="text-brand-700">· {filterLabel}</span>
           </h2>
           <LinesTable
-            caption={`เวลารอตาม query มาตรฐาน ทั้งโรงพยาบาล ราย${std.granularity === "day" ? "วัน" : "เดือน"}`}
+            caption={`เวลารอ ทั้งโรงพยาบาล ราย${std.granularity === "day" ? "วัน" : "เดือน"}`}
             head={unit}
             lines={std.trend.map((l) => ({ ...l, name: trendName(l.key) }))}
             extra={

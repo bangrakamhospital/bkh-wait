@@ -197,7 +197,7 @@ async function cached(version: string, from: string, to: string): Promise<Comput
   return value;
 }
 
-const EMPTY_MESSAGE = "ยังไม่มีข้อมูลตาม query มาตรฐานของจังหวัด (คำนวณทุกวันหลังปิดวัน และย้อนหลังด้วยคำสั่ง backfill)";
+const EMPTY_MESSAGE = "ยังไม่มีข้อมูล (คำนวณทุกวันหลังปิดวัน และย้อนหลังด้วยคำสั่ง backfill)";
 
 /** The tab for the URL parameters. Throws only on database or configuration errors. */
 export async function getOpdProvince(params: HistoryParams): Promise<ProvinceResult> {
