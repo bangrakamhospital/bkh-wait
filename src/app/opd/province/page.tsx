@@ -9,7 +9,7 @@ import { EmptyState, ErrorState } from "@/components/ui";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "เวลารอคอยผู้ป่วยนอกตาม query มาตรฐานจังหวัด | ระบบบริหารเตียงและการรอคอย โรงพยาบาลบางระกำ",
+  title: "เวลารอคอยผู้ป่วยนอก แบบจังหวัด | ระบบบริหารเตียงและการรอคอย โรงพยาบาลบางระกำ",
 };
 
 type Params = Record<string, string | string[] | undefined>;
@@ -28,7 +28,7 @@ export default async function OpdProvincePage({ searchParams }: { searchParams: 
     <>
       <OpdTabs active="province" />
       <div className="space-y-1">
-        <h1 className="text-base font-semibold">เวลารอคอยผู้ป่วยนอก ตาม query มาตรฐานจังหวัด (แยกตามแผนก)</h1>
+        <h1 className="text-base font-semibold">เวลารอคอยผู้ป่วยนอก (แยกตามแผนก)</h1>
         <p className="text-xs text-slate-500">
           {result?.status === "ok"
             ? `ข้อมูลถึงวันที่ ${fmtThaiDate(result.data.lastDay)} (ไม่รวมวันนี้ ซึ่งยังไม่ปิดวัน)`

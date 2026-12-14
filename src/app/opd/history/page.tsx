@@ -49,7 +49,7 @@ export default async function OpdHistoryPage({ searchParams }: { searchParams: P
     <>
       <OpdTabs active="history" />
       <div className="space-y-1">
-        <h1 className="text-base font-semibold">สถิติเวลารอย้อนหลัง (ผู้ป่วยนอก) ตาม query มาตรฐานจังหวัด</h1>
+        <h1 className="text-base font-semibold">สถิติเวลารอย้อนหลัง (ผู้ป่วยนอก)</h1>
         <p className="text-xs text-slate-500">แสดงเฉพาะวันที่ผ่านไปแล้ว (ไม่รวมวันนี้) แยกตามแผนก (main_dep) เหมือนแท็บแบบจังหวัด</p>
       </div>
 

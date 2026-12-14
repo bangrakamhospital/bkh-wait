@@ -55,7 +55,7 @@ export function HistoryView({
           <HistoryExportButton data={data} std={std ?? null} />
         </div>
         <p className="text-xs text-slate-500">
-          ตัวกรองช่วงที่มาลงทะเบียนและกลุ่มผู้ป่วยใช้กับตารางตาม query มาตรฐานและเวลาแลป
+          ตัวกรองช่วงที่มาลงทะเบียนและกลุ่มผู้ป่วยใช้กับตารางเวลารอคอยและเวลาแลป
         </p>
         {notes.length > 0 ? (
           <ul role="note" className="space-y-1 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
@@ -70,7 +70,7 @@ export function HistoryView({
       </section>
 
       {std === undefined ? (
-        <ErrorState message="ไม่สามารถโหลดข้อมูลตาม query มาตรฐานได้ กรุณาลองใหม่อีกครั้ง" />
+        <ErrorState message="ไม่สามารถโหลดข้อมูลเวลารอคอยได้ กรุณาลองใหม่อีกครั้ง" />
       ) : (
         <HistoryStdView std={std} filterLabel={stepsFilterLabel(data.stepsFilter)} />
       )}
