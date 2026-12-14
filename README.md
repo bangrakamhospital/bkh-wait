@@ -69,6 +69,7 @@ PostgreSQL bkh_wait.wait
    opd_daily                      one row per (date, clinic), finalized the next day
    opd_state_origin               RESTRICTED: opd_state split by origin department
    opd_daily_origin               RESTRICTED: the same for finalized days (seen, service steps)
+   opd_std_day, opd_std_group     the province's standard query per day / department (db/022)
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
    his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
@@ -81,7 +82,7 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
    /api/board, /api/trend, /api/refer, /api/departments
    /api/beds/occupants            HN per bed, staff session only, audited
    /opd         OPD board (stale after 15 min during 06:15-20:30)
-   /opd/history, /opd/province   finalized OPD days: statistics / provincial layout (public)
+   /opd/history, /opd/province   finalized OPD days: statistics / province standard query (public)
    /api/opd/board
    /api/opd/waiters               HN of a clinic's OPD waiters, staff session only, audited
    /api/opd/origins, /api/opd/history/origins   by origin department, staff session only
@@ -350,7 +351,37 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
 
-Notes for the แบบจังหวัด tab (`/opd/province`, no migration):
+Upgrade notes for 022 (แบบจังหวัด tab = the province's standard query):
+- Additive: tables `opd_std_day`, `opd_std_group`, `opd_std_department`
+  (app SELECT, sync SELECT / INSERT / DELETE, names also UPDATE) and the
+  guard job `opd_std` in `his_guard`. Nothing is dropped; db/019
+  `opd_daily_group` is still written but no longer shown.
+- The tab now shows, per department (`ovst.main_dep`), the COUNT / AVG of
+  the province's "Query มาตรฐาน" (docs/opd-history.md "แท็บแบบจังหวัด":
+  definitions, differences to the old figures, suppression). HOSxP query:
+  `scripts/lib/hosxp-opd-std.mjs` (one row per visit, lookups by `vn`, plan
+  check `STD_PLAN`; about 60-100 ms a day on HOSxP, 2026-12).
+- The OPD worker computes the days before today that have no figures yet
+  (at most the last 7 days, 2 per run, read last in the run; a failure only
+  logs `opd sync WARNING: standard query ...` and pauses those reads 60-360
+  min via guard `opd_std`). Right after the deploy it fills the last 7 days
+  by itself within about 20 minutes.
+- Older days: by hand, outside office hours, with the hospital's approval
+  for the range (as "OPD history backfill"). Dry run first:
+
+```bash
+cd /var/www/wait
+node --env-file=.env.sync scripts/backfill-opd.mjs --province-std-only --from=2025-10-01 --to=2025-10-31 --dry-run
+node --env-file=.env.sync scripts/backfill-opd.mjs --province-std-only --from=2025-10-01 --to=2025-10-31
+# month by month (at most 31 days per run without --max-days); --redo replaces computed days
+```
+
+- Check (no rows = every day of the range is computed):
+  `SELECT d::date FROM generate_series('2025-10-01'::date, current_date - 1, '1 day') d WHERE NOT EXISTS (SELECT 1 FROM wait.opd_std_day s WHERE s.visit_date = d::date)`
+- Rollback: the old tab code reads only db/019, so an older build works
+  with 022 applied.
+
+Notes for the แบบจังหวัด tab (`/opd/province`, no migration; replaced by 022):
 - A third tab next to "วันนี้ (เรียลไทม์)" and "สถิติย้อนหลัง": our own waits
   in the layout of the provincial dashboard
   (https://datacenter.plkhealth.go.th/opd-wait/), by month (at most 15) and

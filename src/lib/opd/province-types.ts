@@ -1,79 +1,97 @@
 // Shared contract of the "แบบจังหวัด" tab (/opd/province), between the data
 // layer (src/lib/opd/province.ts, province-stats.ts) and the UI
 // (src/components/opd/province/*, src/app/opd/province/*). Client-safe.
+// Since db/022 the tab follows the province's standard query ("Query
+// มาตรฐาน" of สสจ.): rows = departments (ovst.main_dep), five groups each.
 // Definitions and suppression: docs/opd-history.md "แท็บแบบจังหวัด".
 
-import { PROVINCIAL_PERIODS, PROVINCIAL_ROWS, type ProvincialPeriodKey } from "./history-types";
+import { PROVINCIAL_PERIODS, type ProvincialPeriodKey } from "./history-types";
 
 export { PROVINCIAL_PERIODS, type ProvincialPeriodKey };
 
-/** Target of the total wait (รอคัดกรอง + รอพบแพทย์ + รอรับยา), minutes; judged on the shown 1-decimal value. */
+/** Target of the total time (ลงทะเบียน -> รับยา, total_alltime), minutes; judged on the shown 1-decimal value. */
 export const PROVINCE_TARGET_MINUTES = 120;
 
-/** At most this many calendar months, ending with the month of the latest finalized day. */
+/** The month select offers at most this many calendar months, ending with the month of the latest day. */
 export const PROVINCE_MAX_MONTHS = 15;
 
-/** The provincial dashboard this tab mirrors (our own figures, not theirs). */
+/** The provincial dashboard (its own figures, not ours). */
 export const PROVINCE_SITE_URL = "https://datacenter.plkhealth.go.th/opd-wait/";
 
-/** The five lines of every value cell: the four groups of db/019, then all of them. */
-export const PROVINCE_GROUPS = [...PROVINCIAL_ROWS, { key: "total", label: "รวม" }] as const;
+/** The five lines of every department: visit_oapp x have_lab_xray, then all visits. */
+export const PROVINCE_GROUPS = [
+  { key: "appt", label: "นัด", short: "นัด" },
+  { key: "apptLx", label: "นัด + มี LAB/X-RAY", short: "นัด + LX" },
+  { key: "walkIn", label: "มาเอง", short: "มาเอง" },
+  { key: "walkInLx", label: "มาเอง + มี LAB/X-RAY", short: "มาเอง + LX" },
+  { key: "total", label: "ทั้งหมด", short: "ทั้งหมด" },
+] as const;
 
 export type ProvinceGroupKey = (typeof PROVINCE_GROUPS)[number]["key"];
 
-/** The three waits of the total, in bar and column order. */
-export const PROVINCE_WAITS = [
-  { key: "waitScreen", label: "รอคัดกรอง" },
-  { key: "waitDoctor", label: "รอพบแพทย์" },
-  { key: "waitRx", label: "รอรับยา" },
+/** The four measures of the standard query, in column order (db/022 column prefixes). */
+export const PROVINCE_MEASURES = [
+  { key: "screen", label: "รอคัดกรอง", short: "คัดกรอง" },
+  { key: "doctor", label: "รอพบแพทย์", short: "แพทย์" },
+  { key: "drug", label: "รอรับยา", short: "รับยา" },
+  { key: "total", label: "รวมทั้งหมด", short: "รวม" },
 ] as const;
 
-export type ProvinceWaitKey = (typeof PROVINCE_WAITS)[number]["key"];
+export type ProvinceMeasureKey = (typeof PROVINCE_MEASURES)[number]["key"];
 
-/**
- * One group of one row: averages in minutes with ONE decimal over the n
- * visits with all six step times, weighted by visit (sum of seconds / n).
- * total = the three waits, rounded once from the seconds (it can differ by
- * 0.1 from the sum of the shown waits). Suppressed (or n = 0): every
- * average is null; suppressed also hides n.
- */
-export type ProvinceCell = {
-  /** Visits used for the averages (shown as ผู้รับบริการ); null when suppressed. */
+/** One measure of one cell: the province's COUNT and AVG (minutes, 2 decimals); both null when hidden. */
+export type ProvinceMeasure = {
+  /** Visits with a value (the province's COUNT of the measure); null when suppressed. */
   n: number | null;
-  /** Visits seen by a doctor in the group (n is taken from these); always shown. */
-  seen: number;
-  waitScreen: number | null;
-  waitDoctor: number | null;
-  waitRx: number | null;
-  total: number | null;
+  /** Average minutes (negative values included, as the province); null without values or when suppressed. */
+  avg: number | null;
   suppressed: boolean;
 };
 
+/** One group of one department (or of all departments) in one period. */
+export type ProvinceCell = {
+  /** Visits of the group (the province's COUNT of vn); null when suppressed. */
+  visits: number | null;
+  suppressed: boolean;
+  measures: Record<ProvinceMeasureKey, ProvinceMeasure>;
+};
+
 export type ProvinceRow = {
-  /** "YYYY-MM" (a month) or "YYYY-MM-DD" (a day); the total row: the month or "all". */
+  /** Department code (ovst.main_dep), or "all" for the total row. */
   key: string;
-  /** Days with valid groups in the row. */
-  days: number;
-  /** Finalized days of the row (with a shown clinic): days < daysWithData = some days not computed yet. */
-  daysWithData: number;
+  /** kskdepartment.department (the province's opd_name), or "รวมทุกแผนก". */
+  name: string;
   cells: Record<ProvinceGroupKey, ProvinceCell>;
 };
 
-export type ProvinceMonth = { month: string; days: number; daysWithData: number };
+export type ProvinceMonth = { month: string; days: number };
 
-/** What one request of /opd/province shows (one period, one level). */
+/** The chosen range: a month of the select, or from..to of the date form. */
+export type ProvinceRange = {
+  from: string;
+  to: string;
+  /** "YYYY-MM" when the range was chosen as a month, else null. */
+  month: string | null;
+};
+
+/** What one request of /opd/province shows (one period, one range). */
 export type ProvinceView = {
   shift: ProvincialPeriodKey;
-  /** null = level 1 (one row per month). */
-  month: string | null;
-  /** Months with at least one valid day, newest first (the month select). */
+  range: ProvinceRange;
+  /** Computed days in the range, and calendar days of the range. */
+  days: number;
+  calendarDays: number;
+  /** Months with computed days, newest first (the month select; at most PROVINCE_MAX_MONTHS). */
   months: ProvinceMonth[];
-  /** First and last day with valid groups in the window ("ข้อมูลถึงวันที่ …"). */
+  /** First and last computed day overall (the limits of the date form). */
   firstDay: string;
   lastDay: string;
-  /** "รวมทุกเดือน" (level 1) or "รวมทั้งเดือน" (level 2). */
+  /** Negative values among all values of the four measures (all departments, this period): data quality. */
+  negatives: number;
+  values: number;
+  /** All departments together. */
   total: ProvinceRow;
-  /** Months (level 1) or days (level 2), newest first. */
+  /** One row per department with visits in the range, by code. */
   rows: ProvinceRow[];
 };
 
