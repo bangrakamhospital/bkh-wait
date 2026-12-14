@@ -35,6 +35,15 @@
 //   values, and so do we (no limits, no ordering rule).
 //   AM = vsttime < '12:00:00', PM = the rest (vsttime is never NULL here).
 //
+// Today (db/023, "ค่าเฉลี่ยวันนี้" of /opd): the same query and formulas on
+// the day so far, with ONE difference (stdVisitToday): drug and total count
+// only visits already closed (ovstost = '99', column "closed"). An open
+// visit has no drug in the province's formula (its CASE needs '99'), so its
+// rx_finish would be end_doctor and waitfordrug 0: counting it would pull
+// the average down until the visit is closed. Screen and doctor count as
+// soon as their times exist. After the day is closed, the finalized figures
+// (opd_std_day) are the province's numbers; today's are provisional.
+//
 // Query shape (header "Query shape" of hosxp-opd.mjs, plan check STD_PLAN in
 // plan-check.mjs): no derived table and no GROUP BY over joins; every visit
 // of ONE day looks up its own rows by vn in correlated subqueries (one per
@@ -58,6 +67,7 @@ export const STD_MEASURES = ["screen", "doctor", "drug", "total", "screenTime", 
 const STD_SQL = `SELECT o.main_dep,
             o.vsttime < '12:00:00' AS am,
             o.ovstist = '02' AS appt,
+            o.ovstost = '99' AS closed,
             COALESCE(o.at_hospital, '') = BINARY 'N' AS offsite,
             (o.vn > 0 AND (EXISTS (SELECT 1 FROM lab_head lh WHERE lh.vn = o.vn)
                            OR EXISTS (SELECT 1 FROM xray_head xh WHERE xh.vn = o.vn))) AS lab_xray,
@@ -120,7 +130,7 @@ export async function fetchStdDepartments(his) {
 /**
  * One row per ovst row of `date` (ALL of them; aggregateStd leaves out those
  * without a department), coded fields and seconds of the day only:
- * { mainDep, am, appt, labXray, offsite, screen, doctor, drug, total, screenTime, doctorTime }
+ * { mainDep, am, appt, labXray, offsite, closed, screen, doctor, drug, total, screenTime, doctorTime }
  * (seconds or null). offsite = ovst.at_hospital 'N' (as hosxp-opd.mjs "Off-site"):
  * NOT a filter of the province, stored apart only so later pages can leave them out.
  */
@@ -158,8 +168,17 @@ export function stdVisit(r) {
     appt: num(r.appt) === 1,
     labXray: num(r.lab_xray) === 1,
     offsite: num(r.offsite) === 1,
+    closed: num(r.closed) === 1,
     ...stdMetrics({ nv, bs, es, bd, ed, rx }),
   };
+}
+
+/**
+ * Today (db/023): a visit of stdVisit() with drug and total left out (null)
+ * while the visit is not closed yet (header "Today"); else unchanged.
+ */
+export function stdVisitToday(v) {
+  return v.closed ? v : { ...v, drug: null, total: null };
 }
 
 const emptyMeasure = () => ({ n: 0, sec: 0, neg: 0 });
@@ -198,6 +217,16 @@ export function aggregateStd(visits, departments) {
       Number(a.labXray) - Number(b.labXray) || Number(a.offsite) - Number(b.offsite),
   );
   return { read: visits.length, included, groups };
+}
+
+/**
+ * Today (db/023): aggregateStd of the day so far with stdVisitToday (drug and
+ * total only of closed visits), plus closed = included visits with ovstost '99'.
+ */
+export function aggregateStdToday(visits, departments) {
+  const agg = aggregateStd(visits.map(stdVisitToday), departments);
+  const closed = visits.filter((v) => v.closed && v.mainDep && departments.has(v.mainDep)).length;
+  return { ...agg, closed };
 }
 
 /** Hospital totals of aggregateStd (logs and dry runs: no department figures). */

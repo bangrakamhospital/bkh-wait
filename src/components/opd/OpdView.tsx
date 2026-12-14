@@ -1,4 +1,5 @@
 import type { OpdBoard } from "@/lib/opd/types";
+import type { OpdTodayStd as TodayStd } from "@/lib/opd/today-std-types";
 import { fmtNum, fmtWait, waitTone } from "../format";
 import { Card, StatTile } from "../ui";
 import { OpdClinicTable } from "./OpdClinicTable";
@@ -6,6 +7,7 @@ import { OpdFlowSection } from "./OpdFlowSection";
 import { OpdHourlyChart } from "./OpdHourlyChart";
 import { LabMark } from "./LabMark";
 import { OpdSceneLoader } from "./OpdSceneLoader";
+import { OpdTodayStd } from "./OpdTodayStd";
 
 const minutes = (n: number | null): string => (n === null ? "-" : fmtNum(Math.round(n)));
 /** Non-breaking spaces: a narrow tile wraps before "(", never inside it. */
@@ -15,7 +17,8 @@ const hours = (n: number | null): string => (n === null || Math.round(n) < 60 ? 
 /** "93 นาที (1 ชม. 33 นาที)" */
 const minutesText = (n: number | null): string => (n === null ? "-" : `${keep(`${minutes(n)} นาที`)}${hours(n)}`);
 
-export function OpdView({ board }: { board: OpdBoard }) {
+/** todayStd: today's standard-query averages; undefined = their read failed (the rest of the board is unaffected). */
+export function OpdView({ board, todayStd }: { board: OpdBoard; todayStd?: TodayStd | null }) {
   const t = board.totals;
   // The current counts (รอซักประวัติ / รอพบแพทย์ ...) live in the flow
   // section only, so the page shows one number per status. The tiles below
@@ -85,6 +88,8 @@ export function OpdView({ board }: { board: OpdBoard }) {
       </div>
 
       <OpdClinicTable clinics={board.clinics} totals={t} asOf={board.asOf} />
+
+      <OpdTodayStd std={todayStd ?? null} failed={todayStd === undefined} />
 
       <Card title="จุดที่ผู้ป่วยนั่งรอ (แบบ 3 มิติ)">
         <OpdSceneLoader flow={board.flow} clinics={board.clinics} />

@@ -128,7 +128,16 @@
 // failure is logged as a WARNING, never fails the run, and backs that guard
 // off (60, 120, 240, 360 min). Older days: backfill-opd.mjs
 // --province-std-only. Without db/022 nothing is done. The dry run reports
-// the hospital totals of the reported day (provinceStandard).
+// the hospital totals of the reported day (provinceStandard; "today" = the
+// provisional figures below).
+//
+// Today's provisional figures (db/023, "ค่าเฉลี่ยวันนี้" of /opd): with
+// db/023 every non-dry run also reads the standard query of today (one
+// day, ~0.1 s) FIRST in the same guarded step (guard "opd_std", same
+// back-off), drug and total only of closed visits (hosxp-opd-std.mjs header
+// "Today"), and replaces opd_std_today_* in a SAVEPOINT of the run's
+// transaction: a failed read or write is a WARNING, the board is written
+// as usual. Never written to opd_std_day / opd_std_group (closed days only).
 
 import { errCode, fetchClock, openHis, SyncError } from "./lib/hosxp.mjs";
 import {
@@ -159,16 +168,26 @@ import {
   stepStats,
   waitStats,
 } from "./lib/hosxp-opd.mjs";
-import { aggregateStd, checkStdPlan, fetchStdDepartments, fetchStdVisits, stdText, stdTotals } from "./lib/hosxp-opd-std.mjs";
+import {
+  aggregateStd,
+  aggregateStdToday,
+  checkStdPlan,
+  fetchStdDepartments,
+  fetchStdVisits,
+  stdText,
+  stdTotals,
+} from "./lib/hosxp-opd-std.mjs";
 import {
   clinicSetOf,
   dayRows,
   hasStdTables,
+  hasStdTodayTables,
   LOCK_KEY,
   missingStdDays,
   restepsProblem,
   writeDay,
   writeStdDay,
+  writeStdToday,
   writeSteps,
 } from "./lib/opd-write.mjs";
 import { backOffGuard, openPg, pgCode, readMergeRules, releaseGuard, tryGuard } from "./lib/pg-sync.mjs";
@@ -683,7 +702,9 @@ async function readPgState(client) {
     const todayPg = (await client.query("SELECT current_date::text AS d")).rows[0].d;
     stdDays = (await missingStdDays(client, addDays(todayPg, -STD_CATCHUP_DAYS), addDays(todayPg, -1))).slice(-STD_DAYS_PER_RUN);
   }
-  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays };
+  // today's provisional figures (db/023)
+  const stdToday = await hasStdTodayTables(client);
+  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays, stdToday };
 }
 
 /**
@@ -692,15 +713,21 @@ async function readPgState(client) {
  * everything the board needs): a failure never fails the run, it is
  * returned as `failed` (an error code) and the guard "opd_std" backs off
  * (60, 120, 240, 360 min). A day whose visits read differ from COUNT(*) of
- * ovst is skipped (a later run tries it again).
- * -> { days: [{ day, agg, ovst }], departments, skipped: [text], failed }
+ * ovst is skipped (a later run tries it again). withToday: also HOSxP's
+ * today first (db/023, aggregateStdToday; no COUNT(*) check: visits arrive
+ * between two reads).
+ * -> { days: [{ day, agg, ovst }], today: { day, agg } | null, departments, skipped: [text], failed }
  */
-async function readStd(his, days, hisToday) {
-  const out = { days: [], departments: new Map(), skipped: [], failed: null };
+async function readStd(his, days, hisToday, withToday) {
+  const out = { days: [], today: null, departments: new Map(), skipped: [], failed: null };
   const todo = days.filter((d) => d < hisToday);
-  if (todo.length === 0) return out;
+  if (todo.length === 0 && !withToday) return out;
   try {
     out.departments = await fetchStdDepartments(his);
+    if (withToday) {
+      await checkStdPlan(his, hisToday);
+      out.today = { day: hisToday, agg: aggregateStdToday(await fetchStdVisits(his, hisToday), out.departments) };
+    }
     for (const day of todo) {
       await checkStdPlan(his, day);
       const visits = await fetchStdVisits(his, day);
@@ -711,6 +738,7 @@ async function readStd(his, days, hisToday) {
   } catch (err) {
     out.failed = err instanceof SyncError ? err.code : `HIS_${errCode(err)}`;
     out.days = [];
+    out.today = null;
   }
   return out;
 }
@@ -723,8 +751,19 @@ async function readStdDry(his, day) {
     const visits = await fetchStdVisits(his, day);
     const ms = Math.round(performance.now() - t0);
     const ovst = await fetchVisitCount(his, day);
-    const agg = aggregateStd(visits, await fetchStdDepartments(his));
-    return { day, countCheck: visits.length === ovst ? "OK" : "MISMATCH", ovst, readMs: ms, ...stdTotals(agg), text: stdText(agg) };
+    const departments = await fetchStdDepartments(his);
+    const agg = aggregateStd(visits, departments);
+    // db/023: what /opd shows for the day (drug and total only of closed visits)
+    const prov = aggregateStdToday(visits, departments);
+    return {
+      day,
+      countCheck: visits.length === ovst ? "OK" : "MISMATCH",
+      ovst,
+      readMs: ms,
+      ...stdTotals(agg),
+      text: stdText(agg),
+      today: { closed: prov.closed, ...stdTotals(prov), text: stdText(prov) },
+    };
   } catch (err) {
     return { day, failed: err instanceof SyncError ? err.code : `HIS_${errCode(err)}` };
   }
@@ -936,6 +975,17 @@ async function writePg(client, h, s, startedAt) {
   for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows, c.groups, c.lab);
   await writeDay(client, h.today, s.today, false);
   for (const x of h.std?.days ?? []) await writeStdDay(client, x.day, x.agg, h.std.departments, x.ovst, "sync");
+  // db/023: today's provisional figures; a failed write never fails the board
+  if (h.std?.today) {
+    await client.query("SAVEPOINT std_today");
+    try {
+      await writeStdToday(client, h.std.today.day, h.std.today.agg, h.std.departments, h.std.today.agg.closed);
+      await client.query("RELEASE SAVEPOINT std_today");
+    } catch (err) {
+      await client.query("ROLLBACK TO SAVEPOINT std_today");
+      h.std.todayWriteFailed = pgCode(err);
+    }
+  }
 
   await client.query("COMMIT");
   return { runId: run.id, stepsLeftOut };
@@ -1065,13 +1115,13 @@ async function main() {
     // the province's standard query (db/022): last, a failure here never fails the run
     h.std = null;
     if (dryRun) h.std = await readStdDry(his, h.today);
-    else if (pgState.stdDays.length > 0) {
+    else if (pgState.stdDays.length > 0 || pgState.stdToday) {
       stage = "pg";
       const g = await tryGuard(client, "opd_std", STD_LEASE_MINUTES);
       stage = "his";
       if (g.ok) {
         stdGuard = true;
-        h.std = await readStd(his, pgState.stdDays, h.clock.today);
+        h.std = await readStd(his, pgState.stdDays, h.clock.today, pgState.stdToday);
         stdFailed = Boolean(h.std.failed);
       }
     }
@@ -1094,6 +1144,7 @@ async function main() {
     }
     if (h.std?.failed) console.error(`${ts()} opd sync WARNING: standard query not read (${h.std.failed}); a later run tries again`);
     for (const x of h.std?.skipped ?? []) console.error(`${ts()} opd sync WARNING: standard query ${x}: not written`);
+    if (h.std?.todayWriteFailed) console.error(`${ts()} opd sync WARNING: today's standard figures not written (${h.std.todayWriteFailed})`);
     const waiting = s.today.reduce((n, r) => n + r.e.waitingNow, 0);
     const seen = s.today.reduce((n, r) => n + r.seen, 0);
     console.log(
@@ -1106,6 +1157,7 @@ async function main() {
         (stepsLeftOut ? `, ${stepsLeftOut} visit(s) of clinics without a row left out of the steps` : "") +
         (h.restepSkipped.length ? `, resteps SKIPPED ${h.restepSkipped.join(", ")}` : "") +
         (h.std?.days?.length ? `, standard query ${h.std.days.map((x) => x.day).join(" ")}` : "") +
+        (h.std?.today && !h.std.todayWriteFailed ? `, standard today ${h.std.today.agg.included} visit(s)` : "") +
         `, ${Date.now() - startedAt.getTime()} ms`,
     );
   } catch (err) {

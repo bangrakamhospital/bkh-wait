@@ -6,7 +6,9 @@
 // opd_daily, opd_daily_origin, opd_daily_clinic_group, opd_daily_group and
 // opd_daily_lab; both must run inside a transaction that holds the advisory
 // lock LOCK_KEY. writeStdDay (db/022, the province's standard query) touches
-// ONLY opd_std_day, opd_std_group and opd_std_department, under the same lock.
+// ONLY opd_std_day, opd_std_group and opd_std_department, under the same lock;
+// writeStdToday (db/023, today's provisional figures) ONLY opd_std_today_day,
+// opd_std_today_group and opd_std_department.
 
 import { clinicGroupsOf, emptySteps, isCounted, LAB_SEGMENTS, waitStats } from "./hosxp-opd.mjs";
 import { STD_MEASURES } from "./hosxp-opd-std.mjs";
@@ -412,7 +414,42 @@ export async function missingStdDays(client, from, to) {
  */
 export async function writeStdDay(client, day, agg, departments, ovstVisits, source) {
   if (agg.read !== ovstVisits) throw new Error("writeStdDay: the visits read differ from COUNT(*) of ovst");
-  const codeOk = /^[0-9A-Za-z]{1,3}$/;
+  await writeStdNames(client, departments);
+  await client.query("DELETE FROM opd_std_day WHERE visit_date = $1::date", [day]);
+  await client.query(
+    "INSERT INTO opd_std_day (visit_date, ovst_visits, included, computed_at, source) VALUES ($1::date, $2, $3, now(), $4)",
+    [day, ovstVisits, agg.included, source],
+  );
+  return insertStdGroups(client, "opd_std_group", day, agg.groups);
+}
+
+/** Whether db/023 is applied (today's figures of /opd; the worker skips them before). */
+export async function hasStdTodayTables(client) {
+  const res = await client.query("SELECT to_regclass('wait.opd_std_today_day') IS NOT NULL AS ok");
+  return res.rows[0]?.ok === true;
+}
+
+/**
+ * Replaces today's provisional figures (db/023): every row of the tables
+ * (they hold one day), then the day of aggregateStd(visits.map(stdVisitToday))
+ * and the department names. closed = included visits with ovstost '99'.
+ * Must run inside a transaction that holds LOCK_KEY.
+ */
+export async function writeStdToday(client, day, agg, departments, closed) {
+  await writeStdNames(client, departments);
+  await client.query("DELETE FROM opd_std_today_day");
+  await client.query(
+    "INSERT INTO opd_std_today_day (visit_date, ovst_visits, included, closed, computed_at) VALUES ($1::date, $2, $3, $4, now())",
+    [day, agg.read, agg.included, closed],
+  );
+  return insertStdGroups(client, "opd_std_today_group", day, agg.groups);
+}
+
+const STD_CODE_OK = /^[0-9A-Za-z]{1,3}$/;
+
+/** Upserts the kskdepartment names (only changed ones are touched). */
+async function writeStdNames(client, departments) {
+  const codeOk = STD_CODE_OK;
   const deps = [...departments].filter(([c]) => codeOk.test(c));
   if (deps.length > 0) {
     await client.query(
@@ -423,13 +460,13 @@ export async function writeStdDay(client, day, agg, departments, ovstVisits, sou
       [deps.map(([c]) => c), deps.map(([, n]) => n.slice(0, 200))],
     );
   }
-  await client.query("DELETE FROM opd_std_day WHERE visit_date = $1::date", [day]);
-  await client.query(
-    "INSERT INTO opd_std_day (visit_date, ovst_visits, included, computed_at, source) VALUES ($1::date, $2, $3, now(), $4)",
-    [day, ovstVisits, agg.included, source],
-  );
-  const g = agg.groups.filter((x) => codeOk.test(x.dep));
-  if (g.length !== agg.groups.length) throw new Error("writeStdDay: a department code is not 1-3 letters / digits");
+}
+
+/** Inserts the groups of aggregateStd into opd_std_group (db/022) or opd_std_today_group (db/023): same columns. */
+async function insertStdGroups(client, table, day, groups) {
+  if (table !== "opd_std_group" && table !== "opd_std_today_group") throw new Error("insertStdGroups: unknown table");
+  const g = groups.filter((x) => STD_CODE_OK.test(x.dep));
+  if (g.length !== groups.length) throw new Error(`${table}: a department code is not 1-3 letters / digits`);
   if (g.length === 0) return 0;
   // column prefix per measure of STD_MEASURES (hosxp-opd-std.mjs)
   const prefix = { screen: "screen", doctor: "doctor", drug: "drug", total: "total", screenTime: "screen_time", doctorTime: "doctor_time" };
@@ -437,7 +474,7 @@ export async function writeStdDay(client, day, agg, departments, ovstVisits, sou
   const arrays = STD_MEASURES.flatMap((m) => ["n", "sec", "neg"].map((x) => g.map((r) => r[m][x])));
   const types = STD_MEASURES.flatMap(() => ["int[]", "bigint[]", "int[]"]);
   await client.query(
-    `INSERT INTO opd_std_group (visit_date, period, dep_code, appt, lab_xray, offsite, visits, ${cols.join(", ")})
+    `INSERT INTO ${table} (visit_date, period, dep_code, appt, lab_xray, offsite, visits, ${cols.join(", ")})
      SELECT $1::date, x.p, x.d, x.a, x.l, x.o, x.v, ${cols.map((c) => `x.${c}`).join(", ")}
        FROM unnest($2::text[], $3::text[], $4::boolean[], $5::boolean[], $6::boolean[], $7::int[],
                    ${types.map((t, i) => `$${i + 8}::${t}`).join(", ")})

@@ -1,6 +1,8 @@
 import type { OpdBoard } from "@/lib/opd/types";
 import { AutoRefresh } from "@/components/AutoRefresh";
 import { getOpdBoard, STALE_AFTER_MS } from "@/lib/opd/board";
+import { getOpdTodayStd } from "@/lib/opd/today-std";
+import type { OpdTodayStd } from "@/lib/opd/today-std-types";
 import { withClinicDisplayNames } from "@/lib/opd/clinic-name";
 import { OpdTabs } from "@/components/opd/OpdTabs";
 import { OpdView } from "@/components/opd/OpdView";
@@ -16,8 +18,17 @@ async function loadBoard(): Promise<OpdBoard | null> {
   }
 }
 
+/** Today's standard-query averages (db/023); undefined when the read failed (the board is shown anyway). */
+async function loadTodayStd(): Promise<OpdTodayStd | null | undefined> {
+  try {
+    return await getOpdTodayStd();
+  } catch {
+    return undefined;
+  }
+}
+
 export default async function OpdPage() {
-  const board = await loadBoard();
+  const [board, todayStd] = await Promise.all([loadBoard(), loadTodayStd()]);
   if (!board) {
     return <ErrorState message="ไม่สามารถโหลดข้อมูลการรอพบแพทย์ได้ กรุณาลองใหม่อีกครั้ง" />;
   }
@@ -35,7 +46,7 @@ export default async function OpdPage() {
         <AutoRefresh asOf={board.asOf} stale={board.stale} staleMinutes={STALE_AFTER_MS / 60_000} />
       </div>
       {/* Display names only (HOSxP notes in brackets left out); the APIs keep the full names. */}
-      <OpdView board={{ ...board, clinics: withClinicDisplayNames(board.clinics) }} />
+      <OpdView board={{ ...board, clinics: withClinicDisplayNames(board.clinics) }} todayStd={todayStd} />
     </>
   );
 }
