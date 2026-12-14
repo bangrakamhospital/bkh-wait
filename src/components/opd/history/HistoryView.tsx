@@ -1,18 +1,16 @@
+import type { HistoryStd } from "@/lib/opd/history-std-types";
 import type { OpdHistory } from "@/lib/opd/history-types";
-import { fmtNum } from "../../format";
+import { ErrorState } from "../../ui";
 import { HistoryCards } from "./HistoryCards";
 import { HistoryClinicTable } from "./HistoryClinicTable";
 import { HistoryDefinitions } from "./HistoryDefinitions";
 import { HistoryDetails } from "./HistoryDetails";
 import { HistoryExportButton } from "./HistoryExportButton";
 import { HistoryLabTat } from "./HistoryLabTat";
-import { HistoryRoomOriginsProvider } from "./HistoryRoomOrigins";
-import { HistoryStepsByClinic } from "./HistoryStepsByClinic";
-import { HistoryStepsDefinitions } from "./HistoryStepsDefinitions";
-import { HistoryStepsOverview } from "./HistoryStepsOverview";
+import { HistoryStdDefinitions, HistoryStdView } from "./HistoryStd";
 import { HistoryTrendChart } from "./HistoryTrendChart";
 import { HistoryWhenSection } from "./HistoryWhenSection";
-import { fmtPeriodRange, stepsFilterDaysNote, stepsFilterLabel } from "./historyFormat";
+import { fmtPeriodRange, stepsFilterLabel } from "./historyFormat";
 
 /** The period parameters plus the steps filter (not the default), for links that change ?clinic=. */
 function stepsQuery(baseQuery: string, data: OpdHistory): string {
@@ -26,18 +24,21 @@ function stepsQuery(baseQuery: string, data: OpdHistory): string {
  * Everything below the filter card for a successful result. baseQuery = the period parameters of the URL
  * (the clinic links add the steps filter).
  */
-export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: string }) {
+export function HistoryView({
+  data,
+  std,
+  baseQuery,
+}: {
+  data: OpdHistory;
+  /** The standard query (db/022): null = no computed day yet, undefined = could not be loaded. */
+  std: HistoryStd | null | undefined;
+  baseQuery: string;
+}) {
   const clinic = data.trendClinicCode ? data.clinics.find((c) => c.clinicCode === data.trendClinicCode) : undefined;
   const scopeLabel = data.trendClinicCode ? `แผนก ${clinic?.clinicName ?? data.trendClinicCode}` : "ทุกแผนก";
   const filtered = !data.stepsFilter.isDefault;
-  // The days the filter covers: said once here, not in every section.
-  const filterDays = stepsFilterDaysNote(data);
   const notes = [
     data.period.clamped ? `ช่วงที่เลือกเกินวันที่มีข้อมูล จึงแสดงเฉพาะ ${fmtPeriodRange(data.period.from, data.period.to)}` : null,
-    filterDays,
-    data.daysWithoutSegments > 0
-      ? `มี ${fmtNum(data.daysWithoutSegments)} วันที่นับจำนวนผู้ป่วยได้ แต่ไม่มีเวลารอรายขั้นตอน จึงนับในจำนวนผู้ป่วยแต่ไม่นับในเวลารอ`
-      : null,
   ].filter((n): n is string => n !== null);
 
   return (
@@ -51,13 +52,10 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
             </h2>
             <p className="text-xs text-slate-500">{fmtPeriodRange(data.period.from, data.period.to)}</p>
           </div>
-          <HistoryExportButton data={data} />
+          <HistoryExportButton data={data} std={std ?? null} />
         </div>
-        <p className="text-sm text-slate-700">
-          มีข้อมูล {fmtNum(data.daysWithData)} วัน จากทั้งหมด {fmtNum(data.daysInPeriod)} วันในช่วงนี้
-        </p>
         <p className="text-xs text-slate-500">
-          จำนวนวันที่มีข้อมูลน้อยกว่าวันตามปฏิทินได้ เพราะวันที่คลินิกปิด เช่น เสาร์ อาทิตย์ และวันหยุดนักขัตฤกษ์ ไม่มีข้อมูล หรือบางวันยังไม่ได้นำเข้าข้อมูล
+          ตัวกรองช่วงที่มาลงทะเบียนและกลุ่มผู้ป่วยใช้กับตารางตาม query มาตรฐานและเวลาแลป
         </p>
         {notes.length > 0 ? (
           <ul role="note" className="space-y-1 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
@@ -71,15 +69,15 @@ export function HistoryView({ data, baseQuery }: { data: OpdHistory; baseQuery: 
         ) : null}
       </section>
 
-      <HistoryStepsOverview data={data} />
+      {std === undefined ? (
+        <ErrorState message="ไม่สามารถโหลดข้อมูลตาม query มาตรฐานได้ กรุณาลองใหม่อีกครั้ง" />
+      ) : (
+        <HistoryStdView std={std} filterLabel={stepsFilterLabel(data.stepsFilter)} />
+      )}
 
-      <HistoryRoomOriginsProvider key={`steps:${baseQuery}`} baseQuery={baseQuery}>
-        <HistoryStepsByClinic data={data} />
-      </HistoryRoomOriginsProvider>
+      <HistoryStdDefinitions />
 
       <HistoryLabTat data={data.labTat} daysWithData={data.daysWithData} filter={data.stepsFilter} periodLabel={data.period.label} />
-
-      <HistoryStepsDefinitions />
 
       <HistoryDetails initiallyOpen={data.trendClinicCode !== null}>
         <HistoryCards data={data} />

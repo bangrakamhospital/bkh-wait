@@ -1,0 +1,97 @@
+import "server-only";
+
+import type { Queryable } from "@/lib/db/pg";
+
+import { HISTORY_MIN_DATE } from "./history-types";
+import type { ProvinceGroupRow } from "./province-stats";
+
+/**
+ * The ONE read path of the province's standard query figures (db/022
+ * wait.opd_std_day / opd_std_group / opd_std_department) for the web app:
+ * the แบบจังหวัด tab (province.ts) and /opd/history (history-std.ts) use these
+ * same SQL statements, so a department and range give the same numbers on
+ * both pages. Read-only, constants only (no input in the SQL text).
+ */
+
+export interface StdMeta {
+  /** null = no computed day (or db/022 not applied). */
+  firstDay: string | null;
+  lastDay: string | null;
+  /** Changes whenever computed days or department names change. */
+  version: string;
+}
+
+/** Meta of the computed days; db/022 not applied = no day. */
+export async function readStdMeta(db: Queryable): Promise<StdMeta> {
+  const [ok] = await db.query<{ ok: boolean }>("SELECT to_regclass('wait.opd_std_day') IS NOT NULL AS ok");
+  if (!ok?.ok) return { firstDay: null, lastDay: null, version: "none" };
+  const [row] = await db.query<{ first_day: string | null; last_day: string | null; version: string }>(
+    `SELECT min(visit_date) AS first_day, max(visit_date) AS last_day,
+            concat_ws('|', count(*), max(computed_at),
+                      (SELECT md5(coalesce(string_agg(dep_code || '=' || dep_name, ',' ORDER BY dep_code), ''))
+                         FROM opd_std_department)) AS version
+       FROM opd_std_day
+      WHERE visit_date >= $1::date`,
+    [HISTORY_MIN_DATE],
+  );
+  return { firstDay: row.first_day, lastDay: row.last_day, version: row.version };
+}
+
+/** Sums of the four measures (offsite added up), as ProvinceGroupRow. */
+const SUMS = `sum(g.visits)::int AS visits,
+              sum(g.screen_n)::int AS screen_n, sum(g.screen_sec)::float8 AS screen_sec,
+              sum(g.doctor_n)::int AS doctor_n, sum(g.doctor_sec)::float8 AS doctor_sec,
+              sum(g.drug_n)::int AS drug_n, sum(g.drug_sec)::float8 AS drug_sec,
+              sum(g.total_n)::int AS total_n, sum(g.total_sec)::float8 AS total_sec,
+              sum(g.screen_neg + g.doctor_neg + g.drug_neg + g.total_neg)::int AS neg`;
+
+/** from..to summed per department, period, appointment and lab / X-ray. */
+export function loadStdRows(tx: Queryable, from: string, to: string): Promise<ProvinceGroupRow[]> {
+  return tx.query<ProvinceGroupRow>(
+    `SELECT g.dep_code, g.period, g.appt, g.lab_xray, ${SUMS}
+       FROM opd_std_group g
+       JOIN opd_std_day d ON d.visit_date = g.visit_date
+      WHERE g.visit_date BETWEEN $1::date AND $2::date
+      GROUP BY 1, 2, 3, 4`,
+    [from, to],
+  );
+}
+
+/**
+ * from..to summed per day or month (all departments together), period,
+ * appointment and lab / X-ray; dep_code holds the day "YYYY-MM-DD" or the
+ * month "YYYY-MM", so buildProvinceRows() makes one row per point.
+ */
+export function loadStdTrendRows(tx: Queryable, from: string, to: string, granularity: "day" | "month"): Promise<ProvinceGroupRow[]> {
+  const bucket = granularity === "day" ? "to_char(g.visit_date, 'YYYY-MM-DD')" : "to_char(g.visit_date, 'YYYY-MM')";
+  return tx.query<ProvinceGroupRow>(
+    `SELECT ${bucket} AS dep_code, g.period, g.appt, g.lab_xray, ${SUMS}
+       FROM opd_std_group g
+       JOIN opd_std_day d ON d.visit_date = g.visit_date
+      WHERE g.visit_date BETWEEN $1::date AND $2::date
+      GROUP BY 1, 2, 3, 4`,
+    [from, to],
+  );
+}
+
+/** Computed days of from..to, in all and per day / month ("YYYY-MM-DD" or "YYYY-MM" -> days). */
+export async function loadStdDays(
+  tx: Queryable,
+  from: string,
+  to: string,
+  granularity: "day" | "month" = "month",
+): Promise<{ days: number; byBucket: Map<string, number> }> {
+  const bucket = granularity === "day" ? "to_char(visit_date, 'YYYY-MM-DD')" : "to_char(visit_date, 'YYYY-MM')";
+  const rows = await tx.query<{ b: string; days: number }>(
+    `SELECT ${bucket} AS b, count(*)::int AS days FROM opd_std_day
+      WHERE visit_date BETWEEN $1::date AND $2::date GROUP BY 1`,
+    [from, to],
+  );
+  return { days: rows.reduce((n, r) => n + r.days, 0), byBucket: new Map(rows.map((r) => [r.b, r.days])) };
+}
+
+/** kskdepartment names (the province's opd_name) by code. */
+export async function loadStdNames(tx: Queryable): Promise<Map<string, string>> {
+  const rows = await tx.query<{ dep_code: string; dep_name: string }>("SELECT dep_code, dep_name FROM opd_std_department");
+  return new Map(rows.map((n) => [n.dep_code, n.dep_name]));
+}

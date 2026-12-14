@@ -178,7 +178,7 @@ function groupNote(group: StepsGroupKey): string | null {
     const rowLabel = LAB_TAT_ROWS.find((r) => r.key === row)?.label ?? row;
     return `กลุ่มที่เลือก “${groupLabel(group)}” อยู่ในแถว “${rowLabel}” (เน้นไว้) ตารางแลปนับเฉพาะ visit ที่มีแลป ส่วน X-ray นับในตาราง X-ray`;
   }
-  return `กลุ่มที่เลือก “${groupLabel(group)}” คือผู้ป่วยที่ไม่มีแลป X-ray หรือตรวจพิเศษ จึงไม่อยู่ในตารางนี้`;
+  return `กลุ่มที่เลือก “${groupLabel(group)}” คือผู้ป่วยที่ไม่มีแลปหรือ X-ray จึงไม่อยู่ในตารางนี้`;
 }
 
 /**

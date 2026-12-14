@@ -2,130 +2,164 @@ import "server-only";
 
 import { isWaitDbConfigured, pgQuery, WaitDbConfigError, withPgTransaction, type Queryable } from "@/lib/db/pg";
 
-import { singleParam, type HistoryParams } from "./history-range";
+import { HISTORY_MAX_RANGE_DAYS, singleParam, type HistoryParams } from "./history-range";
 import { withComputeSlot } from "./history";
 import { HISTORY_MIN_DATE } from "./history-types";
+import { buildProvinceRows, type ProvinceRowsByShift } from "./province-stats";
+import { loadStdDays, loadStdNames, loadStdRows, readStdMeta, type StdMeta } from "./std-read";
 import {
-  buildProvince,
-  provinceView,
-  provinceWindowStart,
-  type ProvinceComputed,
-  type ProvinceDay,
-  type ProvinceGroupRow,
-} from "./province-stats";
-import { PROVINCIAL_PERIODS, type ProvinceResult, type ProvincialPeriodKey } from "./province-types";
-import { SHOWN_BY_CONFIG } from "./shown";
+  PROVINCE_MAX_MONTHS,
+  PROVINCIAL_PERIODS,
+  type ProvinceMonth,
+  type ProvinceRange,
+  type ProvinceResult,
+  type ProvincialPeriodKey,
+} from "./province-types";
 
 /**
- * "แบบจังหวัด" tab (/opd/province, public): the hospital-wide groups of
- * db/019 (wait.opd_daily_group) by month and day, read ONLY from PostgreSQL.
- * Contract: province-types.ts; definitions and suppression:
- * docs/opd-history.md "แท็บแบบจังหวัด".
+ * "แบบจังหวัด" tab (/opd/province, public): the figures of the province's
+ * standard query (db/022 wait.opd_std_group, written by the OPD worker for
+ * days before today and by backfill-opd.mjs --province-std-only), read ONLY
+ * from PostgreSQL. Contract: province-types.ts; definitions and
+ * suppression: docs/opd-history.md "แท็บแบบจังหวัด".
  *
- * - A day counts only when every opd_daily row of it is finalized (so never
- *   today), at least one row is of a shown clinic, every row has
- *   groups_at = steps_at, all with the same steps_at, and only group rows
- *   with computed_at = that steps_at are read (the rules of db/019).
- * - At most PROVINCE_MAX_MONTHS calendar months, ending with the month of
- *   the latest finalized day: one computation of every period, month and
- *   day of the window per data version (each row and period suppressed
- *   on its own, province-stats.ts), cached and shared by every request
- *   (each request only picks its slice).
- * - The computation takes a slot of history.ts (at most 2 at once, the
- *   others wait without a database connection).
+ * - A day counts when it has an opd_std_day row (its group rows are written
+ *   with it, in one transaction): never today.
+ * - Range: ?month=YYYY-MM (the computed part of that month), or ?from= &
+ *   ?to= (at most HISTORY_MAX_RANGE_DAYS days, from HISTORY_MIN_DATE to the
+ *   latest computed day); default: the month of the latest computed day.
+ * - One computation per range and data version (all three periods), cached
+ *   10 min (at most MAX_CACHED ranges), taking a compute slot of history.ts.
  */
 
 const META_TTL_MS = 10_000;
 const RESULT_TTL_MS = 10 * 60 * 1000;
+const MAX_CACHED = 48;
 
-interface Meta {
-  /** null = no finalized day. */
-  lastDay: string | null;
-  /** Changes whenever finalized days, their groups or opd_clinic_config change. */
-  version: string;
+type Meta = StdMeta;
+
+interface Computed {
+  days: number;
+  byShift: ProvinceRowsByShift;
 }
 
 interface ProvinceStore {
   meta?: { at: number; value: Promise<Meta> };
-  result?: { at: number; version: string; value: ProvinceComputed | null };
-  computing?: { version: string; value: Promise<ProvinceComputed | null> };
+  results: Map<string, { at: number; value: Computed }>;
+  computing: Map<string, Promise<Computed>>;
 }
 
-const globalStore = globalThis as unknown as { __waitOpdProvince?: ProvinceStore };
-const store: ProvinceStore = (globalStore.__waitOpdProvince ??= {});
+const globalStore = globalThis as unknown as { __waitOpdProvinceStd?: ProvinceStore };
+const store: ProvinceStore = (globalStore.__waitOpdProvinceStd ??= { results: new Map(), computing: new Map() });
 
-/** Finalized days (every row finalized, before today), from $1 on. */
-const FINALIZED_DAYS = `
-       FROM opd_daily d
-       LEFT JOIN opd_clinic_config c ON c.clinic_code = d.clinic_code
-      WHERE d.visit_date >= $1::date AND d.visit_date < (now() AT TIME ZONE 'Asia/Bangkok')::date
-      GROUP BY d.visit_date
-     HAVING bool_and(d.finalized_at IS NOT NULL)`;
+/** Meta of the computed days (std-read.ts). */
+export const readProvinceMeta = readStdMeta;
 
-/** As readMeta of history.ts, plus groups_at (the groups of db/019). */
-export async function readProvinceMeta(db: Queryable): Promise<Meta> {
-  const [row] = await db.query<{ last_day: string | null; version: string }>(
-    `WITH day AS (
-       SELECT d.visit_date, count(*) AS row_count, max(d.finalized_at) AS finalized_at,
-              max(d.updated_at) AS updated_at, max(d.steps_at) AS steps_at, max(d.groups_at) AS groups_at
-       ${FINALIZED_DAYS}
-     )
-     SELECT max(visit_date) AS last_day,
-            concat_ws('|', count(*), sum(row_count), max(finalized_at), max(updated_at), max(steps_at), max(groups_at),
-                      (SELECT md5(coalesce(string_agg(c::text, ',' ORDER BY c.clinic_code), ''))
-                         FROM opd_clinic_config c)) AS version
-       FROM day`,
-    [HISTORY_MIN_DATE],
+const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+
+function isRealDate(s: string | undefined): s is string {
+  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const t = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === s;
+}
+
+/** First day of the month select: the month of `lastDay` and the PROVINCE_MAX_MONTHS - 1 months before it. */
+export function provinceWindowStart(lastDay: string): string {
+  const [y, m] = lastDay.split("-").map(Number);
+  const index = y * 12 + (m - 1) - (PROVINCE_MAX_MONTHS - 1);
+  const start = `${Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}-01`;
+  return start < HISTORY_MIN_DATE ? HISTORY_MIN_DATE : start;
+}
+
+/** Last day of the month "YYYY-MM". */
+function monthEnd(ym: string): string {
+  const [y, m] = ym.split("-").map(Number);
+  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+}
+
+/** ?shift=am|pm (anything else: ทั้งวัน), ?month=YYYY-MM, ?from= / ?to= (checked against the data later). */
+export function parseProvinceParams(params: HistoryParams): {
+  shift: ProvincialPeriodKey;
+  month: string | null;
+  from: string | null;
+  to: string | null;
+} {
+  const shift = singleParam(params.shift);
+  const month = singleParam(params.month);
+  const from = singleParam(params.from);
+  const to = singleParam(params.to);
+  return {
+    shift: PROVINCIAL_PERIODS.find((p) => p.key === shift)?.key ?? "all",
+    month: month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month) ? month : null,
+    from: isRealDate(from) ? from : null,
+    to: isRealDate(to) ? to : null,
+  };
+}
+
+/**
+ * The range of the request within the data (pure).
+ * -> { range, notice } (notice: what was asked for and could not be shown).
+ */
+export function resolveRange(
+  p: ReturnType<typeof parseProvinceParams>,
+  asked: { from?: string; to?: string; month?: string },
+  firstDay: string,
+  lastDay: string,
+): { range: ProvinceRange; notice: string | null } {
+  const min = firstDay > HISTORY_MIN_DATE ? firstDay : HISTORY_MIN_DATE;
+  const latest = lastDay.slice(0, 7);
+  const ofMonth = (ym: string): ProvinceRange => ({
+    from: `${ym}-01` < min ? min : `${ym}-01`,
+    to: monthEnd(ym) > lastDay ? lastDay : monthEnd(ym),
+    month: ym,
+  });
+  if (asked.from !== undefined || asked.to !== undefined) {
+    if (p.from && p.to && p.from <= p.to) {
+      const from = p.from < min ? min : p.from;
+      const to = p.to > lastDay ? lastDay : p.to;
+      if (from <= to && daysBetween(from, to) + 1 <= HISTORY_MAX_RANGE_DAYS) {
+        const clipped = from !== p.from || to !== p.to;
+        return {
+          range: { from, to, month: null },
+          notice: clipped ? "ช่วงวันที่ที่เลือกเกินช่วงที่มีข้อมูล แสดงเฉพาะส่วนที่มีข้อมูล" : null,
+        };
+      }
+      return {
+        range: ofMonth(latest),
+        notice:
+          from <= to
+            ? `ช่วงวันที่ยาวเกิน ${HISTORY_MAX_RANGE_DAYS} วัน แสดงเดือนล่าสุดแทน`
+            : "ไม่มีข้อมูลในช่วงวันที่ที่เลือก แสดงเดือนล่าสุดแทน",
+      };
+    }
+    return { range: ofMonth(latest), notice: "ช่วงวันที่ไม่ถูกต้อง แสดงเดือนล่าสุดแทน" };
+  }
+  if (asked.month !== undefined) {
+    if (p.month && p.month >= min.slice(0, 7) && p.month <= latest) return { range: ofMonth(p.month), notice: null };
+    return { range: ofMonth(latest), notice: "ไม่มีข้อมูลของเดือนที่เลือก แสดงเดือนล่าสุดแทน" };
+  }
+  return { range: ofMonth(latest), notice: null };
+}
+
+/** Months with computed days in the month select's window, newest first. */
+async function loadMonths(db: Queryable, lastDay: string): Promise<ProvinceMonth[]> {
+  return db.query<ProvinceMonth>(
+    `SELECT to_char(visit_date, 'YYYY-MM') AS month, count(*)::int AS days
+       FROM opd_std_day
+      WHERE visit_date >= $1::date
+      GROUP BY 1
+      ORDER BY 1 DESC`,
+    [provinceWindowStart(lastDay)],
   );
-  return { lastDay: row.last_day, version: row.version };
 }
 
-/** The finalized days of the window that have a shown clinic, and whether their groups are valid. */
-async function loadDays(tx: Queryable, from: string): Promise<ProvinceDay[]> {
-  return tx.query<ProvinceDay>(
-    `SELECT d.visit_date,
-            coalesce(bool_and(d.steps_at IS NOT NULL AND d.groups_at IS NOT NULL AND d.groups_at = d.steps_at)
-                     AND min(d.steps_at) = max(d.steps_at), false) AS valid
-     ${FINALIZED_DAYS}
-        AND bool_or(${SHOWN_BY_CONFIG})
-      ORDER BY d.visit_date`,
-    [from],
-  );
-}
-
-/** The group rows of the valid days of the window, summed per day, period, appointment and LX. */
-async function loadRows(tx: Queryable, from: string): Promise<ProvinceGroupRow[]> {
-  return tx.query<ProvinceGroupRow>(
-    `WITH day AS (
-       SELECT d.visit_date, min(d.steps_at) AS steps_at
-       ${FINALIZED_DAYS}
-          AND bool_or(${SHOWN_BY_CONFIG})
-          AND bool_and(d.steps_at IS NOT NULL AND d.groups_at IS NOT NULL AND d.groups_at = d.steps_at)
-          AND min(d.steps_at) = max(d.steps_at)
-     )
-     SELECT g.visit_date, g.period, g.appt, (g.lab OR g.xray OR g.special) AS lx,
-            sum(g.seen)::int AS seen, sum(g.steps_n)::int AS steps_n,
-            sum(g.step_wait_screen_sec) AS step_wait_screen_sec,
-            sum(g.step_wait_doctor_sec) AS step_wait_doctor_sec,
-            sum(g.step_wait_rx_sec) AS step_wait_rx_sec
-       FROM opd_daily_group g
-       JOIN day ON day.visit_date = g.visit_date AND g.computed_at = day.steps_at
-      GROUP BY g.visit_date, g.period, g.appt, (g.lab OR g.xray OR g.special)
-      ORDER BY 1, 2, 3, 4`,
-    [from],
-  );
-}
-
-/** One computation of the whole window, in one snapshot (the limits are read again inside it). */
-function compute(): Promise<ProvinceComputed | null> {
+/** One computation of a range, in one snapshot (the SQL of std-read.ts, shared with /opd/history). */
+function compute(from: string, to: string): Promise<Computed> {
   return withPgTransaction(
     async (tx) => {
-      const { lastDay } = await readProvinceMeta(tx);
-      if (!lastDay) return null;
-      const from = provinceWindowStart(lastDay);
-      const days = await loadDays(tx, from);
-      const rows = await loadRows(tx, from);
-      return buildProvince(days, rows);
+      const { days } = await loadStdDays(tx, from, to);
+      const rows = await loadStdRows(tx, from, to);
+      return { days, byShift: buildProvinceRows(rows, await loadStdNames(tx)) };
     },
     { snapshot: true },
   );
@@ -142,50 +176,58 @@ function getMeta(): Promise<Meta> {
   return value;
 }
 
-/** The cached computation of this version, or one shared computation (a failed one is not kept). */
-async function cached(version: string): Promise<ProvinceComputed | null> {
-  const hit = store.result;
-  if (hit && hit.version === version && Date.now() - hit.at < RESULT_TTL_MS) return hit.value;
-  if (store.computing?.version === version) return store.computing.value;
-  const value = withComputeSlot(compute)
+/** The cached computation of this range and version, or one shared computation (a failed one is not kept). */
+async function cached(version: string, from: string, to: string): Promise<Computed> {
+  const key = `${version}#${from}#${to}`;
+  const hit = store.results.get(key);
+  if (hit && Date.now() - hit.at < RESULT_TTL_MS) return hit.value;
+  const running = store.computing.get(key);
+  if (running) return running;
+  const value = withComputeSlot(() => compute(from, to))
     .then((result) => {
-      store.result = { at: Date.now(), version, value: result };
+      store.results.delete(key);
+      store.results.set(key, { at: Date.now(), value: result });
+      // drop other versions, then the oldest ranges (a Map keeps insertion order)
+      for (const k of [...store.results.keys()]) if (!k.startsWith(`${version}#`)) store.results.delete(k);
+      while (store.results.size > MAX_CACHED) store.results.delete(store.results.keys().next().value!);
       return result;
     })
-    .finally(() => {
-      if (store.computing?.value === value) store.computing = undefined;
-    });
-  store.computing = { version, value };
+    .finally(() => store.computing.delete(key));
+  store.computing.set(key, value);
   return value;
 }
 
-/** ?shift=am|pm (anything else: ทั้งวัน) and ?month=YYYY-MM (not checked against the data here). */
-export function parseProvinceParams(params: HistoryParams): { shift: ProvincialPeriodKey; month: string | null } {
-  const shift = singleParam(params.shift);
-  const month = singleParam(params.month);
-  return {
-    shift: PROVINCIAL_PERIODS.find((p) => p.key === shift)?.key ?? "all",
-    month: month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month) ? month : null,
-  };
-}
+const EMPTY_MESSAGE = "ยังไม่มีข้อมูลตาม query มาตรฐานของจังหวัด (คำนวณทุกวันหลังปิดวัน และย้อนหลังด้วยคำสั่ง backfill)";
 
-const EMPTY_MESSAGE = "ยังไม่มีวันที่ปิดยอดแล้วและคำนวณกลุ่มแบบจังหวัดแล้ว";
-
-/**
- * The tab for the URL parameters. An unknown month (or one without valid
- * days in the window) shows level 1 with a notice. Throws only on database
- * or configuration errors.
- */
+/** The tab for the URL parameters. Throws only on database or configuration errors. */
 export async function getOpdProvince(params: HistoryParams): Promise<ProvinceResult> {
   if (!isWaitDbConfigured()) throw new WaitDbConfigError("wait database is not configured");
-  const { shift, month } = parseProvinceParams(params);
-  const requested = singleParam(params.month);
-  const { lastDay, version } = await getMeta();
-  if (!lastDay) return { status: "empty", message: EMPTY_MESSAGE };
-  const computed = await cached(version);
-  if (!computed) return { status: "empty", message: EMPTY_MESSAGE };
-  const data = provinceView(computed, shift, month);
-  const notice =
-    requested && requested !== "all" && data.month === null ? "ไม่มีข้อมูลของเดือนที่เลือก แสดงภาพรวมทุกเดือนแทน" : null;
-  return { status: "ok", data, notice };
+  const p = parseProvinceParams(params);
+  const { firstDay, lastDay, version } = await getMeta();
+  if (!firstDay || !lastDay) return { status: "empty", message: EMPTY_MESSAGE };
+  const { range, notice } = resolveRange(
+    p,
+    { from: singleParam(params.from), to: singleParam(params.to), month: singleParam(params.month) },
+    firstDay,
+    lastDay,
+  );
+  const [months, computed] = await Promise.all([loadMonths({ query: pgQuery }, lastDay), cached(version, range.from, range.to)]);
+  const view = computed.byShift[p.shift];
+  return {
+    status: "ok",
+    notice,
+    data: {
+      shift: p.shift,
+      range,
+      days: computed.days,
+      calendarDays: daysBetween(range.from, range.to) + 1,
+      months,
+      firstDay,
+      lastDay,
+      negatives: view.negatives,
+      values: view.values,
+      total: view.total,
+      rows: view.rows,
+    },
+  };
 }

@@ -1,147 +1,65 @@
-import type { ReactNode } from "react";
 import Link from "next/link";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import {
   PROVINCE_GROUPS,
-  PROVINCE_MAX_MONTHS,
+  PROVINCE_MEASURES,
   PROVINCE_SITE_URL,
   PROVINCE_TARGET_MINUTES,
-  PROVINCE_WAITS,
   PROVINCIAL_PERIODS,
   type ProvinceCell,
+  type ProvinceMeasure,
+  type ProvinceMeasureKey,
   type ProvinceRow,
   type ProvinceView as View,
 } from "@/lib/opd/province-types";
 import { fmtNum } from "../../format";
-import { Card } from "../../ui";
-import { SUPPRESSED_NOTE, SUPPRESSED_TEXT, fmtMin1, fmtThaiDate, fmtThaiMonth, niceMax } from "../history/historyFormat";
-import { ProvinceCardLink, ProvinceMonthSelect, ProvinceRowLink } from "./ProvinceClient";
-import { SHORT_GROUP_LABELS, cellState, fmtDayShort, provinceHref, verdictOf } from "./provinceFormat";
-
-/** Colours of the three waits (bar and legend), in PROVINCE_WAITS order. */
-const WAIT_COLORS = ["bg-sky-400", "bg-brand-500", "bg-amber-400"] as const;
+import { Card, inputClass } from "../../ui";
+import { SUPPRESSED_NOTE, SUPPRESSED_TEXT, fmtThaiDate, fmtThaiMonth } from "../history/historyFormat";
+import { ProvinceMonthSelect } from "./ProvinceClient";
+import { cellState, fmtAvg, provinceHref, rangeHref, rangeLabel, verdictOf } from "./provinceFormat";
 
 /** One line of a value cell: the same height in every column, so the five groups line up. */
 const line = "flex h-5 items-center whitespace-nowrap";
 
-const rowName = (view: View, key: string) => (view.month ? fmtDayShort(key) : fmtThaiMonth(key));
-
-/** "12 คน" (title: of how many seen by a doctor); "ปกปิด" when suppressed. */
-function Count({ cell }: { cell: ProvinceCell }) {
-  const title =
-    cell.n === null
-      ? `พบแพทย์ ${fmtNum(cell.seen)} คน (ค่าปกปิด)`
-      : `ใช้คิดเวลาเฉลี่ย ${fmtNum(cell.n)} จากผู้ที่พบแพทย์ ${fmtNum(cell.seen)} คน`;
-  return (
-    <span title={title} className="tabular-nums">
-      {cell.n === null ? (
-        <span className="text-slate-500">{SUPPRESSED_TEXT}</span>
-      ) : (
-        <>
-          {fmtNum(cell.n)}
-          <span className="ml-1 text-slate-500">คน</span>
-        </>
-      )}
-    </span>
-  );
-}
-
-/** "เฉลี่ย 12.3 นาที", "-" without a value, "ปกปิด" when suppressed. */
-function Average({ cell, value }: { cell: ProvinceCell; value: number | null }) {
-  const state = cellState(cell);
-  if (state === "suppressed") return <span className="text-slate-500">{SUPPRESSED_TEXT}</span>;
-  if (value === null) return <span className="text-slate-500">-</span>;
+/** "12 คน"; "ปกปิด" when suppressed. */
+function Visits({ cell }: { cell: ProvinceCell }) {
+  if (cell.visits === null) return <span className="text-slate-500">{SUPPRESSED_TEXT}</span>;
   return (
     <span className="tabular-nums">
-      <span className="mr-1 text-slate-500">เฉลี่ย</span>
-      {fmtMin1(value)}
-      <span className="ml-1 text-slate-500">นาที</span>
+      {fmtNum(cell.visits)}
+      <span className="ml-1 text-slate-500">คน</span>
     </span>
   );
 }
 
-/** The total as a green / red badge against the target, with the verdict in words for screen readers. */
-function TotalBadge({ cell }: { cell: ProvinceCell }) {
-  const state = cellState(cell);
-  if (state === "suppressed") return <span className="text-slate-500">{SUPPRESSED_TEXT}</span>;
-  const verdict = verdictOf(cell.total);
-  if (cell.total === null || verdict === null) return <span className="text-slate-500">-</span>;
+/** The province's AVG of a measure with its COUNT: "96.3 (286)"; "-" without values; "ปกปิด". */
+function Average({ m, measure, badge }: { m: ProvinceMeasure; measure: ProvinceMeasureKey; badge: boolean }) {
+  if (m.suppressed) return <span className="text-slate-500">{SUPPRESSED_TEXT}</span>;
+  if (m.avg === null) return <span className="text-slate-500">-</span>;
+  const verdict = badge && measure === "total" ? verdictOf(m.avg) : null;
+  const value = fmtAvg(m.avg);
   return (
-    <span className="tabular-nums">
-      <span className="mr-1 text-slate-500">เฉลี่ย</span>
-      <span
-        className={`rounded px-1.5 py-px font-semibold ${
-          verdict === "pass" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"
-        }`}
-        title={verdict === "pass" ? `ไม่เกิน ${PROVINCE_TARGET_MINUTES} นาที` : `เกิน ${PROVINCE_TARGET_MINUTES} นาที`}
-      >
-        {fmtMin1(cell.total)}
-      </span>
-      <span className="ml-1 text-slate-500">นาที</span>
-      <span className="sr-only">{verdict === "pass" ? " ไม่เกินเกณฑ์" : " เกินเกณฑ์"}</span>
-    </span>
-  );
-}
-
-/** Stacked bar of the three waits with a marker at the target; decorative (the values are in text). */
-function WaitBar({ cell, max }: { cell: ProvinceCell; max: number }) {
-  if (cellState(cell) !== "ok") return <div className="h-2.5 w-full" aria-hidden />;
-  const pct = (v: number | null) => `${(Math.max(0, v ?? 0) / max) * 100}%`;
-  return (
-    <div className="relative h-2.5 w-full rounded-sm bg-slate-100" aria-hidden>
-      <div className="absolute inset-y-0 left-0 flex w-full overflow-hidden rounded-sm">
-        {PROVINCE_WAITS.map((w, i) => (
-          <div key={w.key} className={WAIT_COLORS[i]} style={{ width: pct(cell[w.key]) }} />
-        ))}
-      </div>
-      <div
-        className="absolute -inset-y-0.5 w-0.5 bg-red-700"
-        style={{ left: `calc(${(PROVINCE_TARGET_MINUTES / max) * 100}% - 1px)` }}
-      />
-    </div>
-  );
-}
-
-function Legend({ max }: { max: number }) {
-  return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700" aria-hidden>
-      {PROVINCE_WAITS.map((w, i) => (
-        <span key={w.key} className="inline-flex items-center gap-1">
-          <span className={`inline-block h-2.5 w-2.5 rounded-sm ${WAIT_COLORS[i]}`} />
-          {w.label}
+    <span className="tabular-nums" title={`เฉลี่ย ${m.avg.toFixed(2)} นาที จาก ${fmtNum(m.n ?? 0)} คนที่มีเวลาครบช่วงนี้`}>
+      {verdict ? (
+        <span
+          className={`rounded px-1.5 py-px font-semibold ${
+            verdict === "pass" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"
+          }`}
+        >
+          {value}
+          <span className="sr-only">{verdict === "pass" ? " ไม่เกินเกณฑ์" : " เกินเกณฑ์"}</span>
         </span>
-      ))}
-      <span className="inline-flex items-center gap-1">
-        <span className="inline-block h-3 w-0.5 bg-red-700" />
-        เกณฑ์ {PROVINCE_TARGET_MINUTES} นาที
-      </span>
-      <span>แถบเต็ม = {fmtNum(max)} นาที</span>
-    </div>
-  );
-}
-
-/** "คำนวณได้ 20 จาก 22 วัน" when some finalized days of the row have no valid groups yet. */
-function DaysNote({ row }: { row: ProvinceRow }) {
-  if (row.daysWithData === row.days) return null;
-  return (
-    <span className="block text-xs font-normal text-amber-800">
-      คำนวณได้ {fmtNum(row.days)} จาก {fmtNum(row.daysWithData)} วัน
+      ) : (
+        value
+      )}
+      <span className="ml-1 text-slate-500">({fmtNum(m.n ?? 0)})</span>
     </span>
   );
 }
 
 /** The value columns of one row: five lines each. */
-function ValueCells({ row, max }: { row: ProvinceRow; max: number }) {
+function ValueCells({ row }: { row: ProvinceRow }) {
   const cells = PROVINCE_GROUPS.map((g) => ({ key: g.key, cell: row.cells[g.key] }));
-  const col = (render: (cell: ProvinceCell) => ReactNode, className = "") => (
-    <td className={`px-2 py-2 align-top ${className}`}>
-      {cells.map(({ key, cell }) => (
-        <div key={key} className={`${line} ${key === "total" ? "font-semibold" : ""}`}>
-          {render(cell)}
-        </div>
-      ))}
-    </td>
-  );
   return (
     <>
       <td className="px-2 py-2 align-top text-slate-700">
@@ -151,43 +69,44 @@ function ValueCells({ row, max }: { row: ProvinceRow; max: number }) {
           </div>
         ))}
       </td>
-      {col((c) => <Count cell={c} />, "text-right [&>div]:justify-end")}
-      {PROVINCE_WAITS.map((w) => (
-        <td key={w.key} className="px-2 py-2 align-top">
+      <td className="px-2 py-2 align-top text-right">
+        {cells.map(({ key, cell }) => (
+          <div key={key} className={`${line} justify-end ${key === "total" ? "font-semibold" : ""}`}>
+            <Visits cell={cell} />
+          </div>
+        ))}
+      </td>
+      {PROVINCE_MEASURES.map((m) => (
+        <td key={m.key} className="px-2 py-2 align-top">
           {cells.map(({ key, cell }) => (
             <div key={key} className={`${line} justify-end ${key === "total" ? "font-semibold" : ""}`}>
-              <Average cell={cell} value={cell[w.key]} />
+              <Average m={cell.measures[m.key]} measure={m.key} badge />
             </div>
           ))}
         </td>
       ))}
-      {col((c) => <TotalBadge cell={c} />, "[&>div]:justify-end")}
-      {col((c) => <WaitBar cell={c} max={max} />)}
     </>
   );
 }
 
-/** Wide screens: one table, five lines per value cell (like the provincial dashboard). */
-function ProvinceTable({ view, max }: { view: View; max: number }) {
-  const unit = view.month ? "วันที่" : "เดือน";
-  const totalLabel = view.month ? "รวมทั้งเดือน" : "รวมทุกเดือน";
+/** Wide screens: one table, five lines per department (like the province's query output). */
+function ProvinceTable({ view }: { view: View }) {
   return (
     <div className="hidden overflow-x-auto lg:block">
       <table className="w-full min-w-[1100px] table-fixed border-collapse text-xs">
         <caption className="sr-only">
-          เวลารอเฉลี่ยแบบจังหวัด {view.month ? `รายวัน ${fmtThaiMonth(view.month)}` : "รายเดือน"} ช่วง
+          เวลารอคอยตาม query มาตรฐานของจังหวัด แยกตามแผนก {rangeLabel(view.range)} ช่วง
           {PROVINCIAL_PERIODS.find((p) => p.key === view.shift)?.label}
         </caption>
         <colgroup>
           <col className="w-[3%]" />
+          <col className="w-[19%]" />
           <col className="w-[14%]" />
-          <col className="w-[17%]" />
           <col className="w-[8%]" />
-          <col className="w-[11%]" />
-          <col className="w-[11%]" />
-          <col className="w-[11%]" />
-          <col className="w-[11%]" />
-          <col className="w-[13%]" />
+          <col className="w-[14%]" />
+          <col className="w-[14%]" />
+          <col className="w-[14%]" />
+          <col className="w-[14%]" />
         </colgroup>
         <thead>
           <tr className="border-b-2 border-brand-200 text-left text-slate-700">
@@ -195,107 +114,63 @@ function ProvinceTable({ view, max }: { view: View; max: number }) {
               #
             </th>
             <th scope="col" className="px-2 py-2 font-semibold">
-              {unit}
+              แผนก (opd_name)
             </th>
             <th scope="col" className="px-2 py-2 font-semibold">
               กลุ่ม
             </th>
             <th scope="col" className="px-2 py-2 text-right font-semibold">
-              ผู้รับบริการ
+              จำนวน
             </th>
-            {PROVINCE_WAITS.map((w) => (
-              <th key={w.key} scope="col" className="px-2 py-2 text-right font-semibold">
-                {w.label}
+            {PROVINCE_MEASURES.map((m) => (
+              <th key={m.key} scope="col" className="px-2 py-2 text-right font-semibold">
+                {m.label}
+                <span className="block text-xs font-normal text-slate-500">เฉลี่ย นาที (คน)</span>
               </th>
             ))}
-            <th scope="col" className="px-2 py-2 text-right font-semibold">
-              รวม
-            </th>
-            <th scope="col" className="px-2 py-2 font-semibold">
-              <span className="sr-only">สัดส่วนเวลารอ</span>
-            </th>
           </tr>
         </thead>
         <tbody className="divide-y divide-brand-100">
           <tr className="bg-brand-50">
             <td className="px-2 py-2 align-top" />
             <th scope="row" className="px-2 py-2 text-left align-top font-semibold">
-              {totalLabel}
-              <span className="block text-xs font-normal text-slate-600">{fmtNum(view.total.days)} วัน</span>
-              <DaysNote row={view.total} />
+              {view.total.name}
+              <span className="block text-xs font-normal text-slate-600">{fmtNum(view.rows.length)} แผนก</span>
             </th>
-            <ValueCells row={view.total} max={max} />
+            <ValueCells row={view.total} />
           </tr>
-          {view.rows.map((row, i) => {
-            const cells = (
-              <>
-                <td className="px-2 py-2 align-top text-slate-500 tabular-nums">{i + 1}</td>
-                <th scope="row" className="px-2 py-2 text-left align-top font-medium">
-                  {view.month ? (
-                    rowName(view, row.key)
-                  ) : (
-                    <>
-                      <Link
-                        href={provinceHref({ shift: view.shift, month: row.key })}
-                        className="text-brand-700 underline-offset-2 hover:underline"
-                      >
-                        {rowName(view, row.key)}
-                      </Link>
-                      <span className="block text-xs font-normal text-slate-600">{fmtNum(row.days)} วัน</span>
-                      <DaysNote row={row} />
-                    </>
-                  )}
-                </th>
-                <ValueCells row={row} max={max} />
-              </>
-            );
-            return view.month ? (
-              <tr key={row.key}>{cells}</tr>
-            ) : (
-              <ProvinceRowLink key={row.key} href={provinceHref({ shift: view.shift, month: row.key })}>
-                {cells}
-              </ProvinceRowLink>
-            );
-          })}
+          {view.rows.map((row, i) => (
+            <tr key={row.key}>
+              <td className="px-2 py-2 align-top text-slate-500 tabular-nums">{i + 1}</td>
+              <th scope="row" className="px-2 py-2 text-left align-top font-medium break-words">
+                {row.name}
+              </th>
+              <ValueCells row={row} />
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>
   );
 }
 
-/** Phones and tablets: one card per row with a small table of the five groups. */
-function ProvinceCard({ view, row, index, max }: { view: View; row: ProvinceRow; index: number | null; max: number }) {
+/** Phones and tablets: one card per department with a small table of the five groups. */
+function ProvinceCard({ row, index }: { row: ProvinceRow; index: number | null }) {
   const isTotal = index === null;
-  const name = isTotal ? (view.month ? "รวมทั้งเดือน" : "รวมทุกเดือน") : rowName(view, row.key);
-  const href = !isTotal && !view.month ? provinceHref({ shift: view.shift, month: row.key }) : null;
-  const body = (
-    <>
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 className="text-sm font-semibold">
-          {index !== null ? <span className="mr-1.5 text-xs font-normal text-slate-500">{index}</span> : null}
-          {href ? (
-            <Link href={href} className="text-brand-700 underline underline-offset-2">
-              {name}
-            </Link>
-          ) : (
-            name
-          )}
-        </h3>
-        {view.month && !isTotal ? null : (
-          <span className="text-xs text-slate-600">
-            {fmtNum(row.days)} วัน
-            <DaysNote row={row} />
-          </span>
-        )}
-      </div>
+  return (
+    <li className={`rounded-md border p-3 ${isTotal ? "border-brand-200 bg-brand-50" : "border-brand-100"}`}>
+      <h3 className="text-sm font-semibold">
+        {index !== null ? <span className="mr-1.5 text-xs font-normal text-slate-500">{index}</span> : null}
+        {row.name}
+      </h3>
       <table className="mt-2 w-full table-fixed text-xs">
         <colgroup>
-          <col className="w-[24%]" />
-          <col className="w-[13%]" />
-          <col className="w-[15%]" />
-          <col className="w-[15%]" />
-          <col className="w-[15%]" />
-          <col className="w-[18%]" />
+          <col className="w-[22%]" />
+          <col className="w-[14%]" />
+          <col className="w-[16%]" />
+          <col className="w-[16%]" />
+          <col className="w-[16%]" />
+          <col className="w-[16%]" />
         </colgroup>
         <thead>
           <tr className="text-right text-slate-600">
@@ -305,136 +180,141 @@ function ProvinceCard({ view, row, index, max }: { view: View; row: ProvinceRow;
             <th scope="col" className="py-1 font-medium">
               คน
             </th>
-            <th scope="col" className="py-1 font-medium">
-              คัดกรอง
-            </th>
-            <th scope="col" className="py-1 font-medium">
-              แพทย์
-            </th>
-            <th scope="col" className="py-1 font-medium">
-              รับยา
-            </th>
-            <th scope="col" className="py-1 font-medium">
-              รวม
-            </th>
+            {PROVINCE_MEASURES.map((m) => (
+              <th key={m.key} scope="col" className="py-1 font-medium" title={m.label}>
+                {m.short}
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody className="divide-y divide-brand-100">
           {PROVINCE_GROUPS.map((g) => {
             const cell = row.cells[g.key];
-            const state = cellState(cell);
-            const verdict = verdictOf(cell.total);
-            const num = (v: number | null) =>
-              state === "suppressed" ? SUPPRESSED_TEXT : v === null ? "-" : fmtMin1(v);
             return (
               <tr key={g.key} className={`text-right tabular-nums ${g.key === "total" ? "font-semibold" : ""}`}>
                 <th scope="row" className="py-1 text-left font-normal" title={g.label}>
-                  {SHORT_GROUP_LABELS[g.key]}
+                  {g.short}
                 </th>
-                <td className="py-1">{cell.n === null ? SUPPRESSED_TEXT : fmtNum(cell.n)}</td>
-                {PROVINCE_WAITS.map((w) => (
-                  <td key={w.key} className="py-1">
-                    {num(cell[w.key])}
-                  </td>
-                ))}
-                <td className="py-1">
-                  {state === "ok" && cell.total !== null ? (
-                    <span
-                      className={`rounded px-1 font-semibold ${
-                        verdict === "pass" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"
-                      }`}
-                    >
-                      {fmtMin1(cell.total)}
-                      <span className="sr-only">{verdict === "pass" ? " ไม่เกินเกณฑ์" : " เกินเกณฑ์"}</span>
-                    </span>
-                  ) : (
-                    num(null)
-                  )}
-                </td>
+                <td className="py-1">{cell.visits === null ? SUPPRESSED_TEXT : fmtNum(cell.visits)}</td>
+                {PROVINCE_MEASURES.map((m) => {
+                  const v = cell.measures[m.key];
+                  const verdict = m.key === "total" ? verdictOf(v.avg) : null;
+                  const text = v.suppressed ? SUPPRESSED_TEXT : v.avg === null ? "-" : fmtAvg(v.avg);
+                  return (
+                    <td key={m.key} className="py-1" title={v.n === null ? undefined : `${fmtNum(v.n)} คน`}>
+                      {verdict && !v.suppressed ? (
+                        <span
+                          className={`rounded px-1 ${verdict === "pass" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"}`}
+                        >
+                          {text}
+                        </span>
+                      ) : (
+                        text
+                      )}
+                    </td>
+                  );
+                })}
               </tr>
             );
           })}
         </tbody>
       </table>
-      <div className="mt-2">
-        <WaitBar cell={row.cells.total} max={max} />
-      </div>
-    </>
-  );
-  const className = `rounded-md border p-3 ${isTotal ? "border-brand-200 bg-brand-50" : "border-brand-100"}`;
-  return href ? (
-    <ProvinceCardLink href={href} className={className}>
-      {body}
-    </ProvinceCardLink>
-  ) : (
-    <li className={className}>{body}</li>
+    </li>
   );
 }
 
-/** Notes below the table: whose figures these are, the definitions, coverage and suppression. */
+/** Notes below the table: the definition (the province's query), coverage, data quality and suppression. */
 function Notes({ view }: { view: View }) {
-  const total = view.total.cells.total;
-  const anySuppressed = [view.total, ...view.rows].some((r) => PROVINCE_GROUPS.some((g) => r.cells[g.key].suppressed));
+  const anySuppressed = [view.total, ...view.rows].some((r) =>
+    PROVINCE_GROUPS.some(
+      (g) => r.cells[g.key].suppressed || PROVINCE_MEASURES.some((m) => r.cells[g.key].measures[m.key].suppressed),
+    ),
+  );
+  const allEmpty = cellState(view.total.cells.total) === "none";
   return (
     <ul className="list-disc space-y-1 pl-5 text-xs text-slate-700">
       <li>
-        ตัวเลขของโรงพยาบาลเอง คำนวณจากข้อมูล HOSxP โดยระบบนี้ จัดกลุ่มตามแบบหน้ารายงานของจังหวัด
-        จึงอาจต่างจากตัวเลขบนเว็บไซต์ของจังหวัด{" "}
+        ใช้นิยามตาม <span className="font-semibold">query มาตรฐานของจังหวัด</span> (สสจ.) คำนวณจากข้อมูล HOSxP ของโรงพยาบาล
+        แยกตามแผนกที่เปิด visit (main_dep) นับทุก visit ที่แผนกมีในตารางแผนก รวม ER, งานที่ไม่พบแพทย์ และบริการนอกสถานที่{" "}
         <a
           href={PROVINCE_SITE_URL}
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center gap-0.5 text-brand-700 underline underline-offset-2"
         >
-          ดูหน้าของจังหวัด
+          หน้าของจังหวัด
           <ExternalLink size={12} aria-hidden />
         </a>
       </li>
       <li>
-        รอคัดกรอง = ลงทะเบียน → เริ่มซักประวัติ, รอพบแพทย์ = ซักประวัติเสร็จ → แพทย์เริ่มตรวจ, รอรับยา = แพทย์ตรวจเสร็จ →
-        ส่งมอบยา รวม = ผลบวกของสามช่วง (ไม่รวมเวลาซักประวัติและเวลาตรวจ) เทียบเกณฑ์ไม่เกิน {PROVINCE_TARGET_MINUTES} นาที
-        โดยตัดสินจากค่าที่แสดง (ทศนิยม 1 ตำแหน่ง): สีเขียว = ไม่เกิน สีแดง = เกิน
+        รอคัดกรอง = ลงทะเบียน (OPD-NEW-VISIT หรือเวลามา) → เริ่มซักประวัติ, รอพบแพทย์ = ซักประวัติเสร็จ → แพทย์เริ่มตรวจ,
+        รอรับยา = แพทย์ตรวจเสร็จ → จ่ายยาครั้งสุดท้าย (ไม่มียา = 0), รวมทั้งหมด = ลงทะเบียน → รับยา (รวมเวลาซักประวัติและตรวจ
+        จึงไม่เท่ากับผลบวกสามช่อง) ใช้เวลาเริ่ม/เสร็จที่เร็วที่สุดของแต่ละขั้นตอน
       </li>
       <li>
-        ค่าเฉลี่ยถ่วงตามจำนวนผู้รับบริการ (ผลรวมวินาทีของทุกวัน ÷ จำนวนคน) แต่ละช่องปัดเศษแยกกัน รวมจึงอาจต่างจาก
-        ผลบวกของสามช่องที่แสดง 0.1 นาที
-      </li>
-      <li>
-        นัด = ประเภทการมาเป็นมาตามนัด (ovstist 02) มาเอง = ประเภทอื่นหรือไม่ระบุ มี LAB/X-RAY/ตรวจพิเศษ (LX) =
-        มีสั่งแลปอย่างน้อย 1 รายการ หรือ X-ray ที่ไม่ถูกยกเลิก หรือค่าตรวจพิเศษ (หมวดรายได้ 09) อย่างใดอย่างหนึ่ง
+        ค่าเฉลี่ย = ผลรวมนาที ÷ จำนวนคนที่มีเวลาครบของช่วงนั้น (ตัวเลขในวงเล็บ) คนที่ไม่มีเวลาไม่นับ ค่าติดลบนับรวมตามมาตรฐาน
+        จำนวน = visit ทั้งหมดของกลุ่ม นัด = ประเภทการมามาตามนัด (ovstist 02) มี LAB/X-RAY = มีใบสั่งแลปหรือเอกซเรย์อย่างน้อย 1 ใบ
         เช้า = ลงทะเบียนก่อน 12:00 น. บ่าย = ตั้งแต่ 12:00 น.
       </li>
       <li>
-        ผู้รับบริการ = ผู้ป่วยนอกทั้งโรงพยาบาลที่แพทย์ตรวจและมีเวลาครบทุกขั้นตอน (ลงทะเบียนจนรับยา เรียงตามลำดับ
-        แต่ละขั้นตอนไม่เกิน 480 นาที ไม่รวม ER และบริการนอกสถานที่) นับตามการมารับบริการ (visit)
-        {total.n !== null && total.seen > 0
-          ? ` ในตารางนี้ใช้คิดได้ ${fmtNum(total.n)} จากผู้ที่พบแพทย์ ${fmtNum(total.seen)} คน`
-          : null}{" "}
-        ชี้ที่จำนวนเพื่อดูจำนวนผู้ที่พบแพทย์ของแต่ละกลุ่ม
+        สีของรวมทั้งหมด: เขียว = ไม่เกิน {PROVINCE_TARGET_MINUTES} นาที แดง = เกิน (เทียบกับเวลารวมทั้งหมด ลงทะเบียน → รับยา
+        ตัดสินจากค่าที่แสดง)
       </li>
-      <li>
-        แสดงเฉพาะวันที่ปิดยอดแล้วและคำนวณกลุ่มแล้ว ไม่รวมวันนี้ ย้อนหลังไม่เกิน {PROVINCE_MAX_MONTHS} เดือน
-      </li>
+      {!allEmpty && view.negatives > 0 ? (
+        <li>
+          คุณภาพข้อมูล: มีค่าติดลบ {fmtNum(view.negatives)} จาก {fmtNum(view.values)} ค่า (ลงเวลาขั้นตอนสลับลำดับ หรือข้ามเที่ยงคืน)
+          ซึ่งนับรวมในค่าเฉลี่ยตามมาตรฐาน
+        </li>
+      ) : null}
+      <li>แสดงเฉพาะวันที่ผ่านไปแล้ว (ไม่รวมวันนี้) ซึ่งระบบคำนวณหลังปิดวัน</li>
       {anySuppressed ? <li>{SUPPRESSED_NOTE}</li> : null}
     </ul>
   );
 }
 
+/** The date range form (GET, no script needed): the range of the data only. */
+function RangeForm({ view }: { view: View }) {
+  return (
+    <form action="/opd/province" method="get" className="flex flex-wrap items-end gap-2 text-xs text-slate-700">
+      {view.shift !== "all" ? <input type="hidden" name="shift" value={view.shift} /> : null}
+      <label className="flex items-center gap-1">
+        ตั้งแต่
+        <input
+          type="date"
+          name="from"
+          required
+          defaultValue={view.range.from}
+          min={view.firstDay}
+          max={view.lastDay}
+          className={inputClass.replace("w-full", "w-auto")}
+        />
+      </label>
+      <label className="flex items-center gap-1">
+        ถึง
+        <input
+          type="date"
+          name="to"
+          required
+          defaultValue={view.range.to}
+          min={view.firstDay}
+          max={view.lastDay}
+          className={inputClass.replace("w-full", "w-auto")}
+        />
+      </label>
+      <button type="submit" className="rounded-md border border-brand-200 bg-surface px-3 py-1.5 hover:bg-brand-50">
+        แสดง
+      </button>
+    </form>
+  );
+}
+
 /** The whole tab below the page heading. */
 export function ProvinceView({ view }: { view: View }) {
-  const all = [view.total, ...view.rows];
-  const totals = all.flatMap((r) => PROVINCE_GROUPS.map((g) => r.cells[g.key])).map((c) =>
-    cellState(c) === "ok" ? (c.total ?? 0) : 0,
-  );
-  const max = niceMax(Math.max(PROVINCE_TARGET_MINUTES * 1.25, ...totals));
-  const monthOptions = [
-    { value: "all", label: "ทุกเดือน", href: provinceHref({ shift: view.shift, month: null }) },
-    ...view.months.map((m) => ({
-      value: m.month,
-      label: fmtThaiMonth(m.month),
-      href: provinceHref({ shift: view.shift, month: m.month }),
-    })),
-  ];
+  const monthOptions = view.months.map((m) => ({
+    value: m.month,
+    label: `${fmtThaiMonth(m.month)} (${fmtNum(m.days)} วัน)`,
+    href: provinceHref({ shift: view.shift, month: m.month }),
+  }));
 
   return (
     <Card>
@@ -446,7 +326,7 @@ export function ProvinceView({ view }: { view: View }) {
               return (
                 <Link
                   key={p.key}
-                  href={provinceHref({ shift: p.key, month: view.month })}
+                  href={rangeHref(p.key, view.range)}
                   scroll={false}
                   aria-current={active ? "true" : undefined}
                   className={`border-l border-brand-200 px-4 py-1.5 text-sm first:border-l-0 ${
@@ -458,57 +338,31 @@ export function ProvinceView({ view }: { view: View }) {
               );
             })}
           </div>
-          <ProvinceMonthSelect value={view.month ?? "all"} options={monthOptions} />
+          <div className="flex flex-wrap items-end gap-3">
+            <ProvinceMonthSelect value={view.range.month ?? ""} options={monthOptions} />
+            <RangeForm view={view} />
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          {view.month ? (
-            <Link
-              href={provinceHref({ shift: view.shift, month: null })}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-surface px-2 py-1 text-xs hover:bg-brand-50"
-            >
-              <ArrowLeft size={14} aria-hidden />
-              กลับ
-            </Link>
-          ) : null}
-          <nav aria-label="ตำแหน่ง" className="flex items-center gap-1.5">
-            {view.month ? (
-              <>
-                <Link href={provinceHref({ shift: view.shift, month: null })} className="text-brand-700 hover:underline">
-                  ภาพรวม
-                </Link>
-                <span aria-hidden className="text-slate-400">
-                  ›
-                </span>
-                <span aria-current="page" className="font-semibold">
-                  {fmtThaiMonth(view.month)}
-                </span>
-              </>
-            ) : (
-              <span aria-current="page" className="font-semibold">
-                ภาพรวม
-              </span>
-            )}
-          </nav>
-          <span className="text-xs text-slate-500">
-            {view.month ? "รายวัน" : "รายเดือน (เลือกเดือนเพื่อดูรายวัน)"}
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <h2 className="text-sm font-semibold">{rangeLabel(view.range)}</h2>
+          <span className="text-xs text-slate-600">
+            มีข้อมูล {fmtNum(view.days)} จาก {fmtNum(view.calendarDays)} วัน
+            {view.days < view.calendarDays ? " (วันที่ไม่มีคือยังไม่ได้คำนวณ หรือเป็นวันนี้)" : ""}
           </span>
         </div>
 
-        <ProvinceTable view={view} max={max} />
+        <ProvinceTable view={view} />
         <ul className="grid gap-3 sm:grid-cols-2 lg:hidden">
-          <ProvinceCard view={view} row={view.total} index={null} max={max} />
+          <ProvinceCard row={view.total} index={null} />
           {view.rows.map((row, i) => (
-            <ProvinceCard key={row.key} view={view} row={row} index={i + 1} max={max} />
+            <ProvinceCard key={row.key} row={row} index={i + 1} />
           ))}
         </ul>
-        <p className="text-xs text-slate-600 lg:hidden">
-          LX = มี LAB/X-RAY/ตรวจพิเศษ · แถบใต้การ์ดคือเวลารวมของทุกกลุ่ม
-        </p>
-        <Legend max={max} />
+        <p className="text-xs text-slate-600 lg:hidden">LX = มี LAB/X-RAY · ค่าในตารางคือเวลาเฉลี่ย (นาที)</p>
         <Notes view={view} />
         <p className="text-xs text-slate-500">
-          ข้อมูลตั้งแต่ {fmtThaiDate(view.firstDay)} ถึงวันที่ {fmtThaiDate(view.lastDay)}
+          ข้อมูลที่คำนวณแล้วตั้งแต่ {fmtThaiDate(view.firstDay)} ถึง {fmtThaiDate(view.lastDay)}
         </p>
       </div>
     </Card>

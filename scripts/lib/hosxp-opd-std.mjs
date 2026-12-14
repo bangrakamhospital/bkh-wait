@@ -1,0 +1,231 @@
+// "Query มาตรฐาน" of the province (สสจ.) for OPD waiting times, used ONLY by
+// scripts/sync-opd.mjs (finalized days) and scripts/backfill-opd.mjs
+// (--province-std-only). Written to wait.opd_std_day / opd_std_group /
+// opd_std_department (db/022) and shown by the แบบจังหวัด tab (/opd/province).
+// Aggregates only: no VN / HN is selected; one row per visit with coded
+// fields and seconds, summed here per (period, department, appointment,
+// lab/X-ray). Verified with db-cli against the province's query on HOSxP
+// (2026-12-08 .. 2026-12-11, docs/opd-history.md "แท็บแบบจังหวัด"): the same
+// visits, counts and averages.
+//
+// The province's query (kept verbatim in docs/opd-history.md) per visit
+// (GROUP BY v.vn of ovst LEFT JOIN ovst_service_time, rx_dispenser_detail,
+// lab_head, xray_head, prscrpt_delivery, opitemrece, kskdepartment):
+//   visits        every ovst row of the days whose main_dep is a
+//                 kskdepartment code (k.depcode <> ''): ER, lab-only,
+//                 off-site and admitted visits included, no merge rules
+//   opd_name      kskdepartment.department of main_dep (no two departments
+//                 share a name, checked 2026-12-14, so we group by code)
+//   new_visit     MIN(service_end of OPD-NEW-VISIT%), else vstdate + vsttime
+//   begin_screen  MIN(service_begin of OPD-SCREEN%)
+//   end_screen    MIN(service_end of OPD-SCREEN%) (not of the same row)
+//   begin_doctor  MIN(service_begin of OPD-DOCTOR%) at ANY department
+//   end_doctor    MIN(service_end of OPD-DOCTOR%)
+//   rx_finish     MAX(rx_dispenser_datetime) of ANY dispenser type when the
+//                 visit has a drug (ovstost = '99' and an opitemrece row with
+//                 icode LIKE '1%'), else end_doctor (so waitfordrug = 0)
+//   visit_oapp    ovstist = '02' (NULL / other = N)
+//   have_lab_xray any lab_head or xray_head row of the visit (lh.vn > 0 /
+//                 xh.vn > 0: the vn compared as a number, true for every vn)
+//   waitforscreen = begin_screen - new_visit, waitfordoctor = begin_doctor -
+//   end_screen, waitfordrug = rx_finish - end_doctor, total_alltime =
+//   rx_finish - new_visit, each (TIME_TO_SEC(a) - TIME_TO_SEC(b)) / 60:
+//   the TIME of day only, so a step across midnight is negative; NULL when
+//   a time is missing. The province's AVG skips NULL and keeps negative
+//   values, and so do we (no limits, no ordering rule).
+//   AM = vsttime < '12:00:00', PM = the rest (vsttime is never NULL here).
+//
+// Query shape (header "Query shape" of hosxp-opd.mjs, plan check STD_PLAN in
+// plan-check.mjs): no derived table and no GROUP BY over joins; every visit
+// of ONE day looks up its own rows by vn in correlated subqueries (one per
+// table), the conditions sit inside CASE / aggregates. TIME_TO_SEC and the
+// comparisons run in MariaDB itself, so collations and the time-of-day rule
+// are exactly the province's. Departments come from one small read of
+// kskdepartment (fetchStdDepartments).
+
+import { SyncError } from "./hosxp.mjs";
+import { planProblem, STD_PLAN } from "./plan-check.mjs";
+
+/**
+ * Measures of the province's query, in column order of db/022: its four
+ * output columns (screen = waitforscreen, doctor = waitfordoctor, drug =
+ * waitfordrug, total = total_alltime) and its two service times that the
+ * query computes but does not output (screenTime = timetoscreen, doctorTime =
+ * timetodcotor), kept for later pages.
+ */
+export const STD_MEASURES = ["screen", "doctor", "drug", "total", "screenTime", "doctorTime"];
+
+const STD_SQL = `SELECT o.main_dep,
+            o.vsttime < '12:00:00' AS am,
+            o.ovstist = '02' AS appt,
+            COALESCE(o.at_hospital, '') = BINARY 'N' AS offsite,
+            (o.vn > 0 AND (EXISTS (SELECT 1 FROM lab_head lh WHERE lh.vn = o.vn)
+                           OR EXISTS (SELECT 1 FROM xray_head xh WHERE xh.vn = o.vn))) AS lab_xray,
+            CASE WHEN o.ovstost = '99' THEN
+              (SELECT MAX(r.icode LIKE '1%') FROM opitemrece r WHERE r.vn = o.vn)
+            END AS drug,
+            (SELECT CONCAT(
+                      COALESCE(TIME_TO_SEC(COALESCE(MIN(CASE WHEN t.ovst_service_time_type_code LIKE 'OPD-NEW-VISIT%'
+                                                             THEN t.service_end_datetime END),
+                                                    CONCAT(o.vstdate, ' ', o.vsttime))), ''), '|',
+                      COALESCE(TIME_TO_SEC(MIN(CASE WHEN t.ovst_service_time_type_code LIKE 'OPD-SCREEN%'
+                                                    THEN t.service_begin_datetime END)), ''), '|',
+                      COALESCE(TIME_TO_SEC(MIN(CASE WHEN t.ovst_service_time_type_code LIKE 'OPD-SCREEN%'
+                                                    THEN t.service_end_datetime END)), ''), '|',
+                      COALESCE(TIME_TO_SEC(MIN(CASE WHEN t.ovst_service_time_type_code LIKE 'OPD-DOCTOR%'
+                                                    THEN t.service_begin_datetime END)), ''), '|',
+                      COALESCE(TIME_TO_SEC(MIN(CASE WHEN t.ovst_service_time_type_code LIKE 'OPD-DOCTOR%'
+                                                    THEN t.service_end_datetime END)), ''))
+               FROM ovst_service_time t
+              WHERE t.vn = o.vn) AS st,
+            (SELECT TIME_TO_SEC(MAX(x.rx_dispenser_datetime)) FROM rx_dispenser_detail x
+              WHERE x.vn = o.vn) AS rx_sec
+       FROM ovst o
+      WHERE o.vstdate = :d`;
+
+const stdParams = (date) => ({ d: date });
+
+const num = (v) => Number(v ?? 0);
+const code = (v) => (v === null || v === undefined ? "" : String(v).trim());
+/** "" / NULL -> null, else a number of seconds. */
+const sec = (v) => {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+/** a - b, NULL when either is NULL (as MariaDB). */
+const diff = (a, b) => (a === null || b === null ? null : a - b);
+
+/** EXPLAIN only (nothing is read): throws SyncError HIS_PLAN_* unless the plan is the expected one. */
+export async function checkStdPlan(his, date) {
+  const problem = planProblem(await his.query(`EXPLAIN ${STD_SQL}`, stdParams(date)), STD_PLAN);
+  if (problem) throw new SyncError(`HIS_PLAN_${problem}`, "query plan refused");
+}
+
+/**
+ * kskdepartment: depcode -> department exactly as HOSxP holds it (the
+ * province's opd_name, e.g. "061-จุดซักประวัติ..."); empty codes left out
+ * (k.depcode <> '').
+ */
+export async function fetchStdDepartments(his) {
+  const rows = await his.query("SELECT depcode, department FROM kskdepartment");
+  const out = new Map();
+  for (const r of rows) {
+    const c = code(r.depcode);
+    if (c) out.set(c, String(r.department ?? "").trim() || c);
+  }
+  return out;
+}
+
+/**
+ * One row per ovst row of `date` (ALL of them; aggregateStd leaves out those
+ * without a department), coded fields and seconds of the day only:
+ * { mainDep, am, appt, labXray, offsite, screen, doctor, drug, total, screenTime, doctorTime }
+ * (seconds or null). offsite = ovst.at_hospital 'N' (as hosxp-opd.mjs "Off-site"):
+ * NOT a filter of the province, stored apart only so later pages can leave them out.
+ */
+export async function fetchStdVisits(his, date) {
+  const rows = await his.query(STD_SQL, stdParams(date));
+  return rows.map(stdVisit);
+}
+
+/**
+ * The province's per-visit formulas (pure; shared with later pages): times
+ * are TIME_TO_SEC values (seconds of the time of day) or null. NULL in ->
+ * NULL out, negative results kept, exactly as (TIME_TO_SEC(a) -
+ * TIME_TO_SEC(b)) in MariaDB (before its / 60).
+ * { nv new_visit, bs/es begin/end_screen, bd/ed begin/end_doctor, rx rx_finish }
+ */
+export function stdMetrics({ nv = null, bs = null, es = null, bd = null, ed = null, rx = null }) {
+  return {
+    screen: diff(bs, nv),
+    doctor: diff(bd, es),
+    drug: diff(rx, ed),
+    total: diff(rx, nv),
+    screenTime: diff(es, bs),
+    doctorTime: diff(ed, bd),
+  };
+}
+
+/** A row of STD_SQL -> the visit's measures (exported for tests and checks). */
+export function stdVisit(r) {
+  const [nv, bs, es, bd, ed] = String(r.st ?? "").split("|").map(sec);
+  const hasDrug = num(r.drug) === 1;
+  const rx = hasDrug ? sec(r.rx_sec) : (ed ?? null);
+  return {
+    mainDep: code(r.main_dep),
+    am: num(r.am) === 1,
+    appt: num(r.appt) === 1,
+    labXray: num(r.lab_xray) === 1,
+    offsite: num(r.offsite) === 1,
+    ...stdMetrics({ nv, bs, es, bd, ed, rx }),
+  };
+}
+
+const emptyMeasure = () => ({ n: 0, sec: 0, neg: 0 });
+
+/**
+ * visits: fetchStdVisits(); departments: fetchStdDepartments().
+ * -> { read, included, groups: [{ period 'AM'|'PM', dep, appt, labXray, visits,
+ *      offsite, <STD_MEASURES>: { n (non-NULL values), sec (their sum, may be negative), neg (values < 0) } }] }
+ * Only groups with visits > 0; at most 2 x 2 x 2 x 2 per department.
+ */
+export function aggregateStd(visits, departments) {
+  const map = new Map();
+  let included = 0;
+  for (const v of visits) {
+    if (!v.mainDep || !departments.has(v.mainDep)) continue;
+    included += 1;
+    const period = v.am ? "AM" : "PM";
+    const key = `${period}|${v.mainDep}|${v.appt}|${v.labXray}|${v.offsite}`;
+    let g = map.get(key);
+    if (!g) {
+      g = { period, dep: v.mainDep, appt: v.appt, labXray: v.labXray, offsite: v.offsite, visits: 0 };
+      for (const m of STD_MEASURES) g[m] = emptyMeasure();
+      map.set(key, g);
+    }
+    g.visits += 1;
+    for (const m of STD_MEASURES) {
+      if (v[m] === null) continue;
+      g[m].n += 1;
+      g[m].sec += v[m];
+      if (v[m] < 0) g[m].neg += 1;
+    }
+  }
+  const groups = [...map.values()].sort(
+    (a, b) =>
+      a.dep.localeCompare(b.dep) || a.period.localeCompare(b.period) || Number(a.appt) - Number(b.appt) ||
+      Number(a.labXray) - Number(b.labXray) || Number(a.offsite) - Number(b.offsite),
+  );
+  return { read: visits.length, included, groups };
+}
+
+/** Hospital totals of aggregateStd (logs and dry runs: no department figures). */
+export function stdTotals(agg) {
+  const t = { visits: 0 };
+  for (const m of STD_MEASURES) t[m] = emptyMeasure();
+  for (const g of agg.groups) {
+    t.visits += g.visits;
+    for (const m of STD_MEASURES) {
+      t[m].n += g[m].n;
+      t[m].sec += g[m].sec;
+      t[m].neg += g[m].neg;
+    }
+  }
+  const avg = (x) => (x.n ? Math.round((x.sec / x.n / 60) * 100) / 100 : null);
+  return {
+    read: agg.read,
+    included: agg.included,
+    groups: agg.groups.length,
+    ...Object.fromEntries(STD_MEASURES.map((m) => [m, { n: t[m].n, avg: avg(t[m]), negative: t[m].neg }])),
+  };
+}
+
+/** "std read=… included=… groups=… screen n=… avg=… ..." for log lines (hospital totals only). */
+export function stdText(agg) {
+  const t = stdTotals(agg);
+  return (
+    `std read=${t.read} included=${t.included} groups=${t.groups} ` +
+    STD_MEASURES.slice(0, 4).map((m) => `${m} n=${t[m].n} avg=${t[m].avg?.toFixed(2) ?? "-"} neg=${t[m].negative}`).join(" ")
+  );
+}

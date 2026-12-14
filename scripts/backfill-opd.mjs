@@ -4,7 +4,11 @@
 // office hours.
 //
 //   node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD
-//        [--dry-run] [--allow-office-hours] [--max-days=N] [--steps-only [--redo]]
+//        [--dry-run] [--allow-office-hours] [--max-days=N] [--steps-only [--redo] | --province-std-only [--redo]]
+//
+// --province-std-only: ONLY the figures of the province's standard query
+// (db/022 opd_std_day / opd_std_group / opd_std_department,
+// scripts/lib/hosxp-opd-std.mjs), header "Province standard only" below.
 //
 // --steps-only: do NOT add days. Recompute only the service steps (db/011),
 // their no-lab total (db/017), the origins (db/012), the provincial
@@ -114,6 +118,22 @@
 //   cron runs are skipped meanwhile (the board turns stale after 15 min:
 //   run it after 21:00), and after a heavy failure (timeout, killed query,
 //   lost connection, circuit breaker) the guard backs off like the worker's.
+//
+// Province standard only (--province-std-only, README "Upgrade notes for 022"):
+// - Days: every day of --from..--to (before today) without an opd_std_day
+//   row; --redo: every day of the range (replaced). They do not depend on
+//   opd_daily. A day without any visit is written too (no groups).
+// - Per day: EXPLAIN check of the standard query (plan-check.mjs STD_PLAN),
+//   then the query (one row per visit, no VN / HN) and COUNT(*) of ovst;
+//   CHECK COUNT_MISMATCH when they differ (not written). Written with
+//   writeStdDay (scripts/lib/opd-write.mjs) in its own short transaction
+//   under the sync-opd lock (only tried). Nothing else is touched.
+// - The same safety as --steps-only: limits, preflight (EXPLAIN of every
+//   day to be read), plan check before each day, DAY_LIMIT_MS circuit
+//   breaker, --max-days, office hours, and a real run holds the HOSxP guard
+//   "opd" (renewed per day). --dry-run reads PostgreSQL only for the list of
+//   days (read-only) and writes nothing.
+// - Logs hospital totals only (visits, and n / average of each measure).
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -136,7 +156,18 @@ import {
   STEP_KEYS,
   stepStats,
 } from "./lib/hosxp-opd.mjs";
-import { clinicSetOf, dayRows, LOCK_KEY, restepsProblem, writeDay, writeSteps } from "./lib/opd-write.mjs";
+import { aggregateStd, checkStdPlan, fetchStdDepartments, fetchStdVisits, stdText } from "./lib/hosxp-opd-std.mjs";
+import {
+  clinicSetOf,
+  dayRows,
+  hasStdTables,
+  LOCK_KEY,
+  missingStdDays,
+  restepsProblem,
+  writeDay,
+  writeStdDay,
+  writeSteps,
+} from "./lib/opd-write.mjs";
 import { backOffGuard, extendGuard, openPg, pgCode, readMergeRules, releaseGuard, tryGuard } from "./lib/pg-sync.mjs";
 
 export const MIN_DATE = "2025-10-01";
@@ -161,7 +192,7 @@ export const LOCK_RETRY_MS = 5_000;
 /** --steps-only: lease of the HOSxP guard "opd" (db/015), renewed before each day. */
 export const STEPS_LEASE_MINUTES = 15;
 const USAGE =
-  "usage: node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--allow-office-hours] [--max-days=N] [--steps-only [--redo]]";
+  "usage: node --env-file=.env.sync scripts/backfill-opd.mjs --from=YYYY-MM-DD --to=YYYY-MM-DD [--dry-run] [--allow-office-hours] [--max-days=N] [--steps-only [--redo] | --province-std-only [--redo]]";
 
 const daysBetween = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 
@@ -179,6 +210,7 @@ export function parseArgs(argv) {
   const seen = new Set();
   const out = {
     from: null, to: null, dryRun: false, allowOfficeHours: false, maxDays: DEFAULT_MAX_DAYS, stepsOnly: false, redo: false,
+    provinceStdOnly: false,
   };
   for (const a of argv) {
     const key = a.split("=", 1)[0];
@@ -186,6 +218,7 @@ export function parseArgs(argv) {
     else if (a === "--allow-office-hours") out.allowOfficeHours = true;
     else if (a === "--steps-only") out.stepsOnly = true;
     else if (a === "--redo") out.redo = true;
+    else if (a === "--province-std-only") out.provinceStdOnly = true;
     else if (a.startsWith("--from=")) out.from = a.slice(7);
     else if (a.startsWith("--to=")) out.to = a.slice(5);
     else if (a.startsWith("--max-days=")) {
@@ -196,7 +229,8 @@ export function parseArgs(argv) {
     if (seen.has(key)) throw new UsageError(`${key} given more than once`);
     seen.add(key);
   }
-  if (out.redo && !out.stepsOnly) throw new UsageError("--redo only with --steps-only");
+  if (out.stepsOnly && out.provinceStdOnly) throw new UsageError("--steps-only and --province-std-only exclude each other");
+  if (out.redo && !out.stepsOnly && !out.provinceStdOnly) throw new UsageError("--redo only with --steps-only or --province-std-only");
   if (!out.from || !out.to) throw new UsageError("--from and --to are required");
   if (!isRealDate(out.from) || !isRealDate(out.to)) throw new UsageError("--from / --to must be real dates (YYYY-MM-DD)");
   if (out.from > out.to) throw new UsageError("--from must not be after --to");
@@ -658,6 +692,158 @@ async function runStepsOnly(opts, deps) {
 }
 
 /**
+ * --province-std-only (header "Province standard only"): one day, one transaction.
+ * -> "written"; throws LOCK_BUSY after LOCK_TRIES.
+ */
+export function writeStdOne(client, day, agg, departments, ovst, sleep) {
+  return underLock(client, sleep, async () => {
+    await writeStdDay(client, day, agg, departments, ovst, "backfill");
+    return { commit: true, result: "written" };
+  });
+}
+
+/** --province-std-only (header "Province standard only"); never throws. -> exit code as run(). */
+async function runStdOnly(opts, deps) {
+  const stamp = () => new Date(deps.now()).toISOString();
+  const verb = opts.dryRun ? "would write" : "written";
+  const count = { done: 0, have: 0 };
+  const checks = [];
+  const slowest = { day: 0 };
+  let his = null;
+  let stage = "args";
+  let at = null;
+  let guard = false;
+  let heavy = false;
+
+  const summary = () => {
+    deps.log(`durations: max day=${Math.round(slowest.day)} ms (limit ${DAY_LIMIT_MS})`);
+    for (const c of checks) deps.log(`CHECK ${c}: not written`);
+    deps.log(`summary (province standard only): ${verb}=${count.done} existing=${count.have} check=${checks.length}`);
+  };
+
+  try {
+    const officeNow = () => !opts.allowOfficeHours && isOfficeHours(deps.now());
+    if (officeNow()) throw new UsageError("refused: Mon-Fri 07:00-17:00 (Asia/Bangkok) needs --allow-office-hours");
+
+    stage = "pg";
+    const { today, missing } = await withPg(deps, async (client) => {
+      if (!(await hasStdTables(client))) throw new UsageError("refused: migration 022 (province standard query) is not applied");
+      const d = (await client.query("SELECT current_date::text AS d")).rows[0].d;
+      return { today: d, missing: new Set(await missingStdDays(client, opts.from, opts.to)) };
+    });
+    if (opts.to >= today) throw new UsageError("--to must be before today (PostgreSQL clock)");
+    const days = [];
+    for (let day = opts.from; day <= opts.to; day = addDays(day, 1)) {
+      if (opts.redo || missing.has(day)) days.push(day);
+      else count.have += 1;
+    }
+    deps.log(
+      `province standard only ${opts.from}..${opts.to}: to read ${days.length} day(s); existing ${count.have}` + (opts.redo ? " (--redo)" : ""),
+    );
+    if (days.length === 0) {
+      summary();
+      deps.log(`${stamp()} backfill province standard ${opts.dryRun ? "dry run " : ""}ok: nothing to do`);
+      return 0;
+    }
+
+    if (!opts.dryRun) {
+      const g = await withPg(deps, (client) => tryGuard(client, "opd", STEPS_LEASE_MINUTES));
+      if (!g.ok) {
+        deps.logError(
+          `${stamp()} backfill province standard skipped: ${g.failures > 0 ? `HOSxP back-off after ${g.failures} slow or stopped run(s)` : "another OPD run holds the HOSxP guard"}; nothing was read or written`,
+        );
+        return 1;
+      }
+      guard = true;
+    }
+
+    stage = "his";
+    his = await deps.openHis();
+    const clock = await fetchClock(his);
+    if (opts.to >= clock.today) throw new UsageError("--to must be before today (HOSxP clock)");
+    const refused = [];
+    for (const day of days) {
+      try {
+        await checkStdPlan(his, day);
+      } catch (err) {
+        if (!(err instanceof SyncError) || !err.code.startsWith("HIS_PLAN_")) throw err;
+        refused.push(`standard ${day} ${err.code}`);
+      }
+    }
+    for (const r of refused) deps.log(`preflight REFUSED ${r}`);
+    if (refused.length > 0) {
+      deps.logError(`${stamp()} backfill STOPPED: preflight refused ${refused.length} query plan(s); nothing was read or written`);
+      return 1;
+    }
+    deps.log(`preflight ok: ${days.length} day(s)`);
+    const departments = await fetchStdDepartments(his);
+
+    for (const day of days) {
+      if (officeNow()) {
+        summary();
+        deps.log(`${stamp()} stopped before ${day}: office hours. Run the same command again later to continue.`);
+        return 0;
+      }
+      at = day;
+      if (guard) {
+        stage = "pg";
+        await withPg(deps, (client) => extendGuard(client, "opd", STEPS_LEASE_MINUTES));
+      }
+      stage = "his";
+      await checkStdPlan(his, day);
+      const t0 = deps.clock();
+      const visits = await fetchStdVisits(his, day);
+      const ovst = await fetchVisitCount(his, day);
+      const readMs = deps.clock() - t0;
+      slowest.day = Math.max(slowest.day, readMs);
+      if (readMs > DAY_LIMIT_MS) {
+        heavy = true;
+        summary();
+        deps.logError(`${stamp()} backfill STOPPED at ${day}: the read of the day took ${Math.round(readMs)} ms (limit ${DAY_LIMIT_MS} ms); HOSxP may be busy`);
+        return 1;
+      }
+      stage = "compute";
+      const agg = aggregateStd(visits, departments);
+      let result = "would write";
+      if (visits.length !== ovst) {
+        result = "check";
+        checks.push(`${day} COUNT_MISMATCH (read=${visits.length} ovst=${ovst})`);
+      } else if (!opts.dryRun) {
+        stage = "pg";
+        result = await withPg(deps, (client) => writeStdOne(client, day, agg, departments, ovst, deps.sleep));
+      }
+      if (result !== "check") count.done += 1;
+      deps.log(`${day} standard ${result}: ovst=${ovst} ${stdText(agg)}; read=${Math.round(readMs)} ms`);
+      at = null;
+      if (day < days.at(-1)) await deps.sleep(PAUSE_MS);
+    }
+    summary();
+    deps.log(`${stamp()} backfill province standard ${opts.dryRun ? "dry run " : ""}ok: ${opts.from}..${opts.to}`);
+    return 0;
+  } catch (err) {
+    if (err instanceof UsageError) {
+      deps.logError(`${err.message}\n${USAGE}`);
+      return 2;
+    }
+    heavy = heavy || (err instanceof SyncError && Boolean(err.heavy));
+    const code =
+      err instanceof SyncError ? err.code
+      : stage === "his" ? `HIS_${errCode(err)}`
+      : stage === "pg" ? pgCode(err)
+      : `INTERNAL_${errCode(err)}`;
+    summary();
+    deps.logError(`${stamp()} backfill FAILED${at ? ` at ${at}` : ""}: ${code}`);
+    return 1;
+  } finally {
+    if (his) await his.close();
+    if (guard) {
+      // the lease ends on its own if this fails
+      await withPg(deps, (client) => (heavy ? backOffGuard(client, "opd") : releaseGuard(client, "opd"))).catch(() => {});
+    }
+  }
+}
+
+/**
  * The whole run; every side effect goes through `deps` (tests inject fakes).
  * -> exit code: 0 finished or stopped cleanly, 1 error, 2 refused.
  */
@@ -698,6 +884,11 @@ export async function run(argv, overrides = {}) {
       const parsed = opts;
       opts = null; // runStepsOnly logs its own summary
       return await runStepsOnly(parsed, deps);
+    }
+    if (opts.provinceStdOnly) {
+      const parsed = opts;
+      opts = null; // runStdOnly logs its own summary
+      return await runStdOnly(parsed, deps);
     }
     const officeNow = () => !opts.allowOfficeHours && isOfficeHours(deps.now());
     if (officeNow()) throw new UsageError("refused: Mon-Fri 07:00-17:00 (Asia/Bangkok) needs --allow-office-hours");

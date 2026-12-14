@@ -5,9 +5,11 @@
 // opd_daily_group and opd_daily_lab, writeSteps ONLY the step columns of
 // opd_daily, opd_daily_origin, opd_daily_clinic_group, opd_daily_group and
 // opd_daily_lab; both must run inside a transaction that holds the advisory
-// lock LOCK_KEY.
+// lock LOCK_KEY. writeStdDay (db/022, the province's standard query) touches
+// ONLY opd_std_day, opd_std_group and opd_std_department, under the same lock.
 
 import { clinicGroupsOf, emptySteps, isCounted, LAB_SEGMENTS, waitStats } from "./hosxp-opd.mjs";
+import { STD_MEASURES } from "./hosxp-opd-std.mjs";
 
 /** Segments of opd_daily_lab (db/020) in column order: the lab ones, then xray. */
 const TAT_KEYS = [...LAB_SEGMENTS, "xray"];
@@ -377,4 +379,79 @@ export async function writeDay(client, day, rows, finalize, groups, lab) {
       [day, d.map((r) => r.clinic)],
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// The province's standard query (db/022, scripts/lib/hosxp-opd-std.mjs).
+// ---------------------------------------------------------------------------
+
+/** Whether db/022 is applied (the worker and the backfill do nothing for it before). */
+export async function hasStdTables(client) {
+  const res = await client.query("SELECT to_regclass('wait.opd_std_day') IS NOT NULL AS ok");
+  return res.rows[0]?.ok === true;
+}
+
+/** Days of from..to (inclusive) that have no opd_std_day row, oldest first. Read-only. */
+export async function missingStdDays(client, from, to) {
+  const res = await client.query(
+    `SELECT d::date::text AS d
+       FROM generate_series($1::date, $2::date, interval '1 day') AS d
+      WHERE NOT EXISTS (SELECT 1 FROM opd_std_day s WHERE s.visit_date = d::date)
+      ORDER BY 1`,
+    [from, to],
+  );
+  return res.rows.map((r) => r.d);
+}
+
+/**
+ * Replaces the standard-query figures of one day (db/022): its opd_std_day row,
+ * its opd_std_group rows (aggregateStd of the day's visits) and the names of the
+ * departments (fetchStdDepartments). ovstVisits = COUNT(*) FROM ovst of the
+ * day, which must equal agg.read (the caller checks: a bad read is never
+ * written). Must run inside a transaction that holds LOCK_KEY.
+ */
+export async function writeStdDay(client, day, agg, departments, ovstVisits, source) {
+  if (agg.read !== ovstVisits) throw new Error("writeStdDay: the visits read differ from COUNT(*) of ovst");
+  const codeOk = /^[0-9A-Za-z]{1,3}$/;
+  const deps = [...departments].filter(([c]) => codeOk.test(c));
+  if (deps.length > 0) {
+    await client.query(
+      `INSERT INTO opd_std_department (dep_code, dep_name, updated_at)
+       SELECT x.c, x.n, now() FROM unnest($1::text[], $2::text[]) AS x(c, n)
+       ON CONFLICT (dep_code) DO UPDATE SET dep_name = EXCLUDED.dep_name, updated_at = now()
+         WHERE opd_std_department.dep_name IS DISTINCT FROM EXCLUDED.dep_name`,
+      [deps.map(([c]) => c), deps.map(([, n]) => n.slice(0, 200))],
+    );
+  }
+  await client.query("DELETE FROM opd_std_day WHERE visit_date = $1::date", [day]);
+  await client.query(
+    "INSERT INTO opd_std_day (visit_date, ovst_visits, included, computed_at, source) VALUES ($1::date, $2, $3, now(), $4)",
+    [day, ovstVisits, agg.included, source],
+  );
+  const g = agg.groups.filter((x) => codeOk.test(x.dep));
+  if (g.length !== agg.groups.length) throw new Error("writeStdDay: a department code is not 1-3 letters / digits");
+  if (g.length === 0) return 0;
+  // column prefix per measure of STD_MEASURES (hosxp-opd-std.mjs)
+  const prefix = { screen: "screen", doctor: "doctor", drug: "drug", total: "total", screenTime: "screen_time", doctorTime: "doctor_time" };
+  const cols = STD_MEASURES.flatMap((m) => ["n", "sec", "neg"].map((x) => `${prefix[m]}_${x}`));
+  const arrays = STD_MEASURES.flatMap((m) => ["n", "sec", "neg"].map((x) => g.map((r) => r[m][x])));
+  const types = STD_MEASURES.flatMap(() => ["int[]", "bigint[]", "int[]"]);
+  await client.query(
+    `INSERT INTO opd_std_group (visit_date, period, dep_code, appt, lab_xray, offsite, visits, ${cols.join(", ")})
+     SELECT $1::date, x.p, x.d, x.a, x.l, x.o, x.v, ${cols.map((c) => `x.${c}`).join(", ")}
+       FROM unnest($2::text[], $3::text[], $4::boolean[], $5::boolean[], $6::boolean[], $7::int[],
+                   ${types.map((t, i) => `$${i + 8}::${t}`).join(", ")})
+            AS x(p, d, a, l, o, v, ${cols.join(", ")})`,
+    [
+      day,
+      g.map((x) => x.period),
+      g.map((x) => x.dep),
+      g.map((x) => x.appt),
+      g.map((x) => x.labXray),
+      g.map((x) => x.offsite),
+      g.map((x) => x.visits),
+      ...arrays,
+    ],
+  );
+  return g.length;
 }

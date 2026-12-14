@@ -55,6 +55,19 @@ export const VISITS_PLAN = visitsPlan(1, [
   { tables: ["sp"], min: 1, max: 1, types: ["ref"] },
 ]);
 
+/**
+ * STD_SQL of scripts/lib/hosxp-opd-std.mjs (the province's standard query, db/022; one day):
+ * exactly one lookup each in lab_head (lh), xray_head (xh, by its primary key vn), opitemrece (r),
+ * ovst_service_time (t) and rx_dispenser_detail (x), all by the visit.
+ */
+export const STD_PLAN = visitsPlan(1, [
+  { tables: ["lh"], min: 1, max: 1 },
+  { tables: ["xh"], min: 1, max: 1 },
+  { tables: ["r"], min: 1, max: 1, types: ["ref"] },
+  { tables: ["t"], min: 1, max: 1, types: ["ref"] },
+  { tables: ["x"], min: 1, max: 1, types: ["ref"] },
+]);
+
 const EXTRAS = new Set([
   "Using where",
   "Using index",

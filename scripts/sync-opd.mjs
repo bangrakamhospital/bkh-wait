@@ -120,6 +120,15 @@
 //     then explains the stored figure. Fewer still mean NONE_SEEN.
 // --resegment / --resteps are extra steps of a normal run (today is synced
 // too). They can be repeated and combined; --dry-run ignores them.
+//
+// Province standard query (db/022, scripts/lib/hosxp-opd-std.mjs): every
+// non-dry run also computes up to STD_DAYS_PER_RUN days of the last
+// STD_CATCHUP_DAYS days before today that have no opd_std_day row, read
+// LAST (after everything the board needs) under the guard "opd_std"; a
+// failure is logged as a WARNING, never fails the run, and backs that guard
+// off (60, 120, 240, 360 min). Older days: backfill-opd.mjs
+// --province-std-only. Without db/022 nothing is done. The dry run reports
+// the hospital totals of the reported day (provinceStandard).
 
 import { errCode, fetchClock, openHis, SyncError } from "./lib/hosxp.mjs";
 import {
@@ -150,7 +159,18 @@ import {
   stepStats,
   waitStats,
 } from "./lib/hosxp-opd.mjs";
-import { clinicSetOf, dayRows, LOCK_KEY, restepsProblem, writeDay, writeSteps } from "./lib/opd-write.mjs";
+import { aggregateStd, checkStdPlan, fetchStdDepartments, fetchStdVisits, stdText, stdTotals } from "./lib/hosxp-opd-std.mjs";
+import {
+  clinicSetOf,
+  dayRows,
+  hasStdTables,
+  LOCK_KEY,
+  missingStdDays,
+  restepsProblem,
+  writeDay,
+  writeStdDay,
+  writeSteps,
+} from "./lib/opd-write.mjs";
 import { backOffGuard, openPg, pgCode, readMergeRules, releaseGuard, tryGuard } from "./lib/pg-sync.mjs";
 
 const ROUTE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
@@ -158,6 +178,11 @@ const ROUTE_FALLBACK_MAX_HOURS = 7 * 24;
 const ROUTE_RETRY_MINUTES = 60;
 const RUN_LEASE_MINUTES = 15;
 const STATEMENT_SECONDS = 10;
+/** The province's standard query (db/022): days before today looked at by every run, and days read per run. */
+const STD_CATCHUP_DAYS = 7;
+const STD_DAYS_PER_RUN = 2;
+/** Lease of the guard "opd_std" while a run reads them; after a failure 60, 120, 240, 360 min. */
+const STD_LEASE_MINUTES = 15;
 /** Route refresh errors after which the stored routes are used (the connection still works). */
 const ROUTE_FALLBACK_CODES = /^HIS_(STATEMENT_TIMEOUT|ROUTES_SLOW|PLAN_[A-Z]+)$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -595,6 +620,7 @@ function dryRunReport(h, s) {
     }).filter((x) => x.arrived || x.seen),
     clinicSet: [...s.clinicSet].sort(),
     routes: h.routes.routes,
+    provinceStandard: h.std,
     wouldFinalize: s.closing.map((c) => ({
       day: c.day,
       clinics: c.rows.filter((r) => r.visits > 0).map((r) => ({ clinic: r.clinic, visits: r.visits, seen: r.seen, median: r.median })),
@@ -651,7 +677,57 @@ async function readPgState(client) {
       if (!got.has(d)) backfillDays.push(d);
     }
   }
-  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays };
+  // the province's standard query (db/022): the newest days without figures, before today (PostgreSQL clock)
+  let stdDays = [];
+  if (await hasStdTables(client)) {
+    const todayPg = (await client.query("SELECT current_date::text AS d")).rows[0].d;
+    stdDays = (await missingStdDays(client, addDays(todayPg, -STD_CATCHUP_DAYS), addDays(todayPg, -1))).slice(-STD_DAYS_PER_RUN);
+  }
+  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays };
+}
+
+/**
+ * The province's standard query (db/022, scripts/lib/hosxp-opd-std.mjs) of
+ * `days` (only those before HOSxP's today), read LAST in a run (after
+ * everything the board needs): a failure never fails the run, it is
+ * returned as `failed` (an error code) and the guard "opd_std" backs off
+ * (60, 120, 240, 360 min). A day whose visits read differ from COUNT(*) of
+ * ovst is skipped (a later run tries it again).
+ * -> { days: [{ day, agg, ovst }], departments, skipped: [text], failed }
+ */
+async function readStd(his, days, hisToday) {
+  const out = { days: [], departments: new Map(), skipped: [], failed: null };
+  const todo = days.filter((d) => d < hisToday);
+  if (todo.length === 0) return out;
+  try {
+    out.departments = await fetchStdDepartments(his);
+    for (const day of todo) {
+      await checkStdPlan(his, day);
+      const visits = await fetchStdVisits(his, day);
+      const ovst = await fetchVisitCount(his, day);
+      if (visits.length !== ovst) out.skipped.push(`${day} COUNT_MISMATCH (read=${visits.length} ovst=${ovst})`);
+      else out.days.push({ day, agg: aggregateStd(visits, out.departments), ovst });
+    }
+  } catch (err) {
+    out.failed = err instanceof SyncError ? err.code : `HIS_${errCode(err)}`;
+    out.days = [];
+  }
+  return out;
+}
+
+/** Dry run: the standard query of the reported day (hospital totals only; today = so far). */
+async function readStdDry(his, day) {
+  try {
+    await checkStdPlan(his, day);
+    const t0 = performance.now();
+    const visits = await fetchStdVisits(his, day);
+    const ms = Math.round(performance.now() - t0);
+    const ovst = await fetchVisitCount(his, day);
+    const agg = aggregateStd(visits, await fetchStdDepartments(his));
+    return { day, countCheck: visits.length === ovst ? "OK" : "MISMATCH", ovst, readMs: ms, ...stdTotals(agg), text: stdText(agg) };
+  } catch (err) {
+    return { day, failed: err instanceof SyncError ? err.code : `HIS_${errCode(err)}` };
+  }
 }
 
 /**
@@ -859,6 +935,7 @@ async function writePg(client, h, s, startedAt) {
   let stepsLeftOut = 0;
   for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows, c.groups, c.lab);
   await writeDay(client, h.today, s.today, false);
+  for (const x of h.std?.days ?? []) await writeStdDay(client, x.day, x.agg, h.std.departments, x.ovst, "sync");
 
   await client.query("COMMIT");
   return { runId: run.id, stepsLeftOut };
@@ -941,6 +1018,8 @@ async function main() {
   let stage = "his";
   let guard = false;
   let heavy = false;
+  let stdGuard = false;
+  let stdFailed = false;
   try {
     let pgState = { openDays: [], routesStored: null, refreshRoutes: true, backfillDays: [], resegmentDays: [], restepsDays: [] };
     if (dryRun) {
@@ -983,6 +1062,19 @@ async function main() {
     // RESTRICTED: HN / queue no. of the visits waiting now (db/010)
     const details = s.waiters.length ? await fetchWaiterDetails(his, s.waiters.map((x) => x.vn)) : new Map();
     h.waiterRows = waiterRows(s, details, h.names);
+    // the province's standard query (db/022): last, a failure here never fails the run
+    h.std = null;
+    if (dryRun) h.std = await readStdDry(his, h.today);
+    else if (pgState.stdDays.length > 0) {
+      stage = "pg";
+      const g = await tryGuard(client, "opd_std", STD_LEASE_MINUTES);
+      stage = "his";
+      if (g.ok) {
+        stdGuard = true;
+        h.std = await readStd(his, pgState.stdDays, h.clock.today);
+        stdFailed = Boolean(h.std.failed);
+      }
+    }
     await his.close();
     his = null;
 
@@ -996,6 +1088,12 @@ async function main() {
       if (manual) process.exitCode = 1;
     }
     const { runId, stepsLeftOut } = await writePg(client, h, s, startedAt);
+    if (stdGuard) {
+      stdGuard = false;
+      await (stdFailed ? backOffGuard(client, "opd_std", 60, 360) : releaseGuard(client, "opd_std"));
+    }
+    if (h.std?.failed) console.error(`${ts()} opd sync WARNING: standard query not read (${h.std.failed}); a later run tries again`);
+    for (const x of h.std?.skipped ?? []) console.error(`${ts()} opd sync WARNING: standard query ${x}: not written`);
     const waiting = s.today.reduce((n, r) => n + r.e.waitingNow, 0);
     const seen = s.today.reduce((n, r) => n + r.seen, 0);
     console.log(
@@ -1007,6 +1105,7 @@ async function main() {
         (resteps ? `, resteps ${h.restep.length} day(s)` : "") +
         (stepsLeftOut ? `, ${stepsLeftOut} visit(s) of clinics without a row left out of the steps` : "") +
         (h.restepSkipped.length ? `, resteps SKIPPED ${h.restepSkipped.join(", ")}` : "") +
+        (h.std?.days?.length ? `, standard query ${h.std.days.map((x) => x.day).join(" ")}` : "") +
         `, ${Date.now() - startedAt.getTime()} ms`,
     );
   } catch (err) {
@@ -1021,6 +1120,10 @@ async function main() {
   } finally {
     if (his) await his.close();
     if (client) {
+      if (stdGuard) {
+        // the run failed after the read: back off only when the standard query itself failed
+        await (stdFailed ? backOffGuard(client, "opd_std", 60, 360) : releaseGuard(client, "opd_std")).catch(() => {});
+      }
       if (guard) {
         // the lease ends on its own if this fails
         await (heavy ? backOffGuard(client, "opd") : releaseGuard(client, "opd")).catch(() => {});
