@@ -70,6 +70,7 @@ PostgreSQL bkh_wait.wait
    opd_state_origin               RESTRICTED: opd_state split by origin department
    opd_daily_origin               RESTRICTED: the same for finalized days (seen, service steps)
    opd_std_day, opd_std_group     the province's standard query per day / department (db/022)
+   opd_std_today_day / _group     the same for today so far, provisional (/opd, db/023)
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
    his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
@@ -350,6 +351,25 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
 - After the upgrade: sign in with a `WAIT_USERS` admin (or an
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
+
+Upgrade notes for 023 (today's averages on `/opd`, "ค่าเฉลี่ยวันนี้ (คนที่จบแล้ว)"):
+- Additive: tables `opd_std_today_day`, `opd_std_today_group` (app SELECT,
+  sync SELECT / INSERT / DELETE). Needs 022 first. Nothing else changes; the
+  live queue figures of `/opd` stay as they are.
+- Deploy: `npm run -s db:migrate -- --to 023`, then build and restart the
+  app and the OPD worker as usual. No backfill: the next worker run (every
+  5 min) writes today; before that the section says there is no data yet.
+- Every worker run now also reads the standard query of today (one day,
+  about 0.1 s on HOSxP, same EXPLAIN check `STD_PLAN` and guard `opd_std`
+  as the 022 catch-up). Drug and total count only closed visits (ovstost
+  '99'); screen and doctor as soon as their times exist (docs/opd-history.md
+  "ค่าเฉลี่ยวันนี้"). A failed read only logs `opd sync WARNING: standard
+  query ...` and backs the guard off; a failed write logs
+  `today's standard figures not written`; the board is written either way.
+- The tables hold today only (an earlier day is replaced); the แบบจังหวัด tab
+  and `/opd/history` never read them (closed days only, from 022).
+- Check after a run: `SELECT visit_date, included, closed, computed_at FROM wait.opd_std_today_day`
+- Rollback: an older build ignores the two tables.
 
 Upgrade notes for 022 (แบบจังหวัด tab = the province's standard query):
 - Additive: tables `opd_std_day`, `opd_std_group`, `opd_std_department`

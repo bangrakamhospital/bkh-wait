@@ -95,3 +95,39 @@ export async function loadStdNames(tx: Queryable): Promise<Map<string, string>> 
   const rows = await tx.query<{ dep_code: string; dep_name: string }>("SELECT dep_code, dep_name FROM opd_std_department");
   return new Map(rows.map((n) => [n.dep_code, n.dep_name]));
 }
+
+/** Today's provisional figures (db/023 wait.opd_std_today_*): the day row, null without db/023 or without a row. */
+export interface StdTodayDay {
+  visit_date: string;
+  ovst_visits: number;
+  included: number;
+  closed: number;
+  computed_at: string;
+}
+
+/**
+ * The day of opd_std_today_day (it holds at most one) when it is today in
+ * Asia/Bangkok; null when db/023 is not applied or the worker has not
+ * written today yet.
+ */
+export async function loadStdTodayDay(tx: Queryable): Promise<StdTodayDay | null> {
+  const [ok] = await tx.query<{ ok: boolean }>("SELECT to_regclass('wait.opd_std_today_day') IS NOT NULL AS ok");
+  if (!ok?.ok) return null;
+  const [row] = await tx.query<StdTodayDay>(
+    `SELECT to_char(visit_date, 'YYYY-MM-DD') AS visit_date, ovst_visits, included, closed, computed_at
+       FROM opd_std_today_day
+      WHERE visit_date = (now() AT TIME ZONE 'Asia/Bangkok')::date`,
+  );
+  return row ?? null;
+}
+
+/** Today's group sums (same SUMS as the closed days), per department, period, appointment and lab / X-ray. */
+export function loadStdTodayRows(tx: Queryable, day: string): Promise<ProvinceGroupRow[]> {
+  return tx.query<ProvinceGroupRow>(
+    `SELECT g.dep_code, g.period, g.appt, g.lab_xray, ${SUMS}
+       FROM opd_std_today_group g
+      WHERE g.visit_date = $1::date
+      GROUP BY 1, 2, 3, 4`,
+    [day],
+  );
+}
