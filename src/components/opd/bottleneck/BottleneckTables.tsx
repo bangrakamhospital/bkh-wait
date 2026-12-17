@@ -39,10 +39,10 @@ export function StageTable({ b, onSelect }: { b: OpdBottleneck; onSelect: (k: Bo
             <th scope="col" className="py-1.5 pr-2 font-medium">จุด</th>
             <th scope="col" className="px-2 text-right font-medium">อยู่ตอนนี้</th>
             <th scope="col" className="px-2 text-right font-medium">เทียบ 1 ชม.ก่อน</th>
-            <th scope="col" className="px-2 text-right font-medium">รอนาน P90 (ตอนนี้)</th>
+            <th scope="col" className="px-2 text-right font-medium">90% รอไม่เกิน (นาที) ตอนนี้</th>
             <th scope="col" className="px-2 text-right font-medium">เกินเกณฑ์ (ตอนนี้)</th>
             <th scope="col" className="px-2 font-medium">1 ชม.ล่าสุด</th>
-            <th scope="col" className="px-2 text-right font-medium">เสร็จแล้ว: มัธยฐาน / P90</th>
+            <th scope="col" className="px-2 text-right font-medium">เสร็จแล้ว: มัธยฐาน / 90% รอไม่เกิน</th>
             <th scope="col" className="px-2 text-right font-medium">เกินเกณฑ์ (เสร็จแล้ว)</th>
             <th scope="col" className="px-2 font-medium">สถานะ</th>
           </tr>
@@ -120,7 +120,7 @@ export function DepartmentTable({
             <th scope="col" className="py-1.5 pr-2 font-medium">แผนก (main_dep)</th>
             {stage ? null : <th scope="col" className="px-2 font-medium">จุดที่หนักสุด</th>}
             <th scope="col" className="px-2 text-right font-medium">อยู่ตอนนี้</th>
-            <th scope="col" className="px-2 text-right font-medium">รอนาน P90</th>
+            <th scope="col" className="px-2 text-right font-medium">90% รอไม่เกิน (นาที)</th>
             <th scope="col" className="px-2 text-right font-medium">เกินเกณฑ์</th>
             <th scope="col" className="px-2 text-right font-medium">เสร็จแล้ว มัธยฐาน</th>
             <th scope="col" className="px-2 font-medium">สถานะ</th>

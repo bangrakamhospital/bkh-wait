@@ -166,7 +166,13 @@ function Pillar({
         >
           {compact ? null : <span className="font-semibold">{s.label} </span>}
           <span className="tabular-nums">
-            {fmtNum(s.wip)} คน{s.p90 !== null ? ` · P90 ${fmtNum(Math.round(s.p90))} น.` : ""}
+            {fmtNum(s.wip)} คน
+            {s.p90 !== null ? (
+              <>
+                <br />
+                90% รอไม่เกิน {fmtNum(Math.round(s.p90))} น.
+              </>
+            ) : null}
           </span>
           {pulse ? <span className="ml-1 rounded bg-red-600 px-1 font-semibold text-white">คอขวด</span> : null}
         </button>

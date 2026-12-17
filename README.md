@@ -455,7 +455,7 @@ Notes for the แบบจังหวัด tab (`/opd/province`, no migration;
   subtracting across periods or rows (mean waits only, no identities; the
   provincial site shows even single-visit cells). See docs/opd-history.md.
 - Also in this version: the /opd visit card counts in "คน" (same numbers),
-  and P90 is no longer shown on /opd, /opd/history or in the Excel file
+  and the "90% รอไม่เกิน" (P90) figure is no longer shown on /opd, /opd/history or in the Excel file
   (the APIs still return it).
 
 Notes for the per-view suppression of `/opd/history` (no migration):

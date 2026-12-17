@@ -64,13 +64,13 @@ export function BottleneckDialog({ b, stage, onClose }: { b: OpdBottleneck; stag
 
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
             <Fact label="อยู่ตอนนี้" value={`${fmtNum(s.wip ?? 0)} คน`} hint={deltaText(s) ? `เทียบ 1 ชม.ก่อน ${deltaText(s)}` : undefined} />
-            <Fact label="รอแล้ว มัธยฐาน / P90" value={`${minText(s.wipAgeP50)} / ${minText(s.wipAgeP90)}`} hint={s.wipAgeMax !== null ? `นานสุด ${minText(s.wipAgeMax)}` : undefined} />
+            <Fact label="รอแล้ว: มัธยฐาน / 90% รอไม่เกิน (นาที)" value={`${minText(s.wipAgeP50)} / ${minText(s.wipAgeP90)}`} hint={s.wipAgeMax !== null ? `นานสุด ${minText(s.wipAgeMax)}` : undefined} />
             <Fact label={`เกินเกณฑ์ ${s.target} นาที (ตอนนี้)`} value={`${fmtNum(s.wipOver ?? 0)} คน`} />
             <Fact label="1 ชม.ล่าสุด" value={stage === "post" ? "-" : flowText(s, hasDone)} hint={hasDone && s.done1hP50 !== null ? `ออกแล้วรอ มัธยฐาน ${minText(s.done1hP50)}` : undefined} />
             <Fact
               label="เสร็จแล้ววันนี้ เฉลี่ย / มัธยฐาน"
               value={hasDone ? `${minText(s.doneAvg)} / ${minText(s.doneP50)}` : "-"}
-              hint={hasDone && s.doneN ? `${fmtNum(s.doneN)} คน · P90 ${minText(s.doneP90)}` : undefined}
+              hint={hasDone && s.doneN ? `${fmtNum(s.doneN)} คน · 90% รอไม่เกิน ${minText(s.doneP90)}` : undefined}
             />
             <Fact label="เสร็จแล้วเกินเกณฑ์" value={hasDone ? `${fmtNum(s.doneOver ?? 0)} คน` : "-"} hint={since !== null ? `ติดต่อเนื่องตั้งแต่ ${hourText(since)} น.` : undefined} />
           </div>
