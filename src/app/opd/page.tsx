@@ -1,6 +1,8 @@
 import type { OpdBoard } from "@/lib/opd/types";
 import { AutoRefresh } from "@/components/AutoRefresh";
 import { getOpdBoard, STALE_AFTER_MS } from "@/lib/opd/board";
+import { getOpdBottleneck } from "@/lib/opd/bottleneck";
+import type { OpdBottleneck } from "@/lib/opd/bottleneck-types";
 import { getOpdTodayStd } from "@/lib/opd/today-std";
 import type { OpdTodayStd } from "@/lib/opd/today-std-types";
 import { withClinicDisplayNames } from "@/lib/opd/clinic-name";
@@ -27,8 +29,17 @@ async function loadTodayStd(): Promise<OpdTodayStd | null | undefined> {
   }
 }
 
+/** The bottleneck of today (db/024); undefined when the read failed (the board is shown anyway). */
+async function loadBottleneck(): Promise<OpdBottleneck | null | undefined> {
+  try {
+    return await getOpdBottleneck();
+  } catch {
+    return undefined;
+  }
+}
+
 export default async function OpdPage() {
-  const [board, todayStd] = await Promise.all([loadBoard(), loadTodayStd()]);
+  const [board, todayStd, bottleneck] = await Promise.all([loadBoard(), loadTodayStd(), loadBottleneck()]);
   if (!board) {
     return <ErrorState message="ไม่สามารถโหลดข้อมูลการรอพบแพทย์ได้ กรุณาลองใหม่อีกครั้ง" />;
   }
@@ -46,7 +57,7 @@ export default async function OpdPage() {
         <AutoRefresh asOf={board.asOf} stale={board.stale} staleMinutes={STALE_AFTER_MS / 60_000} />
       </div>
       {/* Display names only (HOSxP notes in brackets left out); the APIs keep the full names. */}
-      <OpdView board={{ ...board, clinics: withClinicDisplayNames(board.clinics) }} todayStd={todayStd} />
+      <OpdView board={{ ...board, clinics: withClinicDisplayNames(board.clinics) }} todayStd={todayStd} bottleneck={bottleneck} />
     </>
   );
 }

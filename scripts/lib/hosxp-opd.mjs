@@ -1187,9 +1187,32 @@ function waitState(v, clinic, nowMs) {
  * -> { total, counts: { [bucket]: n } }, sum(counts) === total === visits.length
  */
 export function classifyFlow(visits, clinicSet, route, nowMs) {
+  const bucketOf = flowClassifier(clinicSet, route, nowMs);
+  const counts = Object.fromEntries(FLOW_BUCKETS.map((k) => [k, 0]));
+  // bucket -> cur_dep -> n (department codes only; dry-run report)
+  const byDep = Object.fromEntries(FLOW_BUCKETS.map((k) => [k, {}]));
+  for (const v of visits) {
+    const b = bucketOf(v);
+    counts[b] += 1;
+    const d = v.curDep || "-";
+    byDep[b][d] = (byDep[b][d] ?? 0) + 1;
+  }
+  const total = visits.length;
+  const sum = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (sum !== total) throw new Error(`flow buckets sum ${sum} != total ${total}`);
+  return { total, counts, byDep };
+}
+
+/**
+ * The visit -> flow bucket rule of classifyFlow (header "Visit flow"), for
+ * one visit at a time: classifyFlow and the bottleneck of today
+ * (opd-bottleneck.mjs) use this same function, so a visit is in the same
+ * bucket in both.
+ */
+export function flowClassifier(clinicSet, route, nowMs) {
   const r = router(clinicSet, route);
   const opdPoints = new Set([...r.targets, ...route.keys(), ...REGISTRATION_DEPS]);
-  const bucketOf = (v) => {
+  return (v) => {
     const outside = outsideOpd(v);
     if (outside) return outside;
     if (v.curDep === HOME_DEP) return "done";
@@ -1205,19 +1228,6 @@ export function classifyFlow(visits, clinicSet, route, nowMs) {
     if (!opdPoints.has(v.curDep)) return "services";
     return seen ? "after_doctor" : "other";
   };
-  const counts = Object.fromEntries(FLOW_BUCKETS.map((k) => [k, 0]));
-  // bucket -> cur_dep -> n (department codes only; dry-run report)
-  const byDep = Object.fromEntries(FLOW_BUCKETS.map((k) => [k, {}]));
-  for (const v of visits) {
-    const b = bucketOf(v);
-    counts[b] += 1;
-    const d = v.curDep || "-";
-    byDep[b][d] = (byDep[b][d] ?? 0) + 1;
-  }
-  const total = visits.length;
-  const sum = Object.values(counts).reduce((a, b) => a + b, 0);
-  if (sum !== total) throw new Error(`flow buckets sum ${sum} != total ${total}`);
-  return { total, counts, byDep };
 }
 
 /**

@@ -1,16 +1,52 @@
 import { FLOW_COLOR, FLOW_DEFS } from "@/lib/opd/flow";
 import type { ClinicWait, OpdFlow } from "@/lib/opd/types";
 import { fmtNum, waitTone } from "../format";
+import type { BottleneckMeasureKey } from "@/lib/opd/bottleneck-types";
 import { Badge } from "../ui";
+import { LEVEL_TEXT, TONE_HEX, type SceneHeat } from "./bottleneck/heat";
 
 /** Waiting points shown as areas in the 3D scene (Admit / home / off-site / other are counters only). */
 const WAIT_KEYS = new Set(["screening", "doctor", "after_doctor", "lab", "services", "pharmacy", "er"]);
 
-/** 2D fallback for the OPD waiting-point scene when WebGL is unavailable: same areas and counts. */
-export function OpdGrid2D({ flow, clinics }: { flow: OpdFlow | null; clinics: ClinicWait[] }) {
+/**
+ * 2D fallback for the OPD waiting-point scene when WebGL is unavailable: same
+ * areas and counts, plus the bottleneck heat of each point (buttons that open
+ * its details) when heat is given.
+ */
+export function OpdGrid2D({
+  flow,
+  clinics,
+  heat = null,
+  onSelect,
+}: {
+  flow: OpdFlow | null;
+  clinics: ClinicWait[];
+  heat?: SceneHeat | null;
+  onSelect?: (k: BottleneckMeasureKey) => void;
+}) {
   const count = (key: string) => flow?.buckets.find((b) => b.key === key)?.count ?? 0;
   return (
     <div className="space-y-3">
+      {heat ? (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          {heat.stages.map((s) => (
+            <button
+              key={s.key}
+              type="button"
+              onClick={() => onSelect?.(s.key)}
+              className="rounded-md border-2 bg-surface p-2 text-left"
+              style={{ borderColor: TONE_HEX[s.tone] }}
+            >
+              <div className="text-xs font-semibold text-slate-700">{s.label}</div>
+              <div className="text-sm font-bold tabular-nums">{fmtNum(s.wip)} คน</div>
+              <div className="text-xs text-slate-600">
+                {s.p90 !== null ? `P90 ${fmtNum(Math.round(s.p90))} นาที · ` : ""}
+                {LEVEL_TEXT[s.level]}
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : null}
       {flow ? (
         <>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">

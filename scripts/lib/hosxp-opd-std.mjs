@@ -2,11 +2,15 @@
 // scripts/sync-opd.mjs (finalized days) and scripts/backfill-opd.mjs
 // (--province-std-only). Written to wait.opd_std_day / opd_std_group /
 // opd_std_department (db/022) and shown by the แบบจังหวัด tab (/opd/province).
-// Aggregates only: no VN / HN is selected; one row per visit with coded
-// fields and seconds, summed here per (period, department, appointment,
-// lab/X-ray). Verified with db-cli against the province's query on HOSxP
-// (2026-12-08 .. 2026-12-11, docs/opd-history.md "แท็บแบบจังหวัด"): the same
-// visits, counts and averages.
+// Aggregates only: no HN is selected; one row per visit with coded fields
+// and seconds, summed here per (period, department, appointment, lab/X-ray).
+// The VN is selected ONLY as an in-memory join key (stdVisit().vn) for the
+// bottleneck of today (scripts/lib/opd-bottleneck.mjs, db/024), as
+// fetchVisits does for the waiters: never logged, printed or stored.
+// Verified with db-cli against the province's query on HOSxP (2026-12-08
+// .. 2026-12-11, docs/opd-history.md "แท็บแบบจังหวัด"): the same visits,
+// counts and averages. Selecting o.vn did not change the EXPLAIN (STD_PLAN,
+// checked 2026-12-17).
 //
 // The province's query (kept verbatim in docs/opd-history.md) per visit
 // (GROUP BY v.vn of ovst LEFT JOIN ovst_service_time, rx_dispenser_detail,
@@ -64,7 +68,7 @@ import { planProblem, STD_PLAN } from "./plan-check.mjs";
  */
 export const STD_MEASURES = ["screen", "doctor", "drug", "total", "screenTime", "doctorTime"];
 
-const STD_SQL = `SELECT o.main_dep,
+const STD_SQL = `SELECT o.vn, o.main_dep,
             o.vsttime < '12:00:00' AS am,
             o.ovstist = '02' AS appt,
             o.ovstost = '99' AS closed,
@@ -157,12 +161,21 @@ export function stdMetrics({ nv = null, bs = null, es = null, bd = null, ed = nu
   };
 }
 
-/** A row of STD_SQL -> the visit's measures (exported for tests and checks). */
+/**
+ * A row of STD_SQL -> the visit's measures (exported for tests and checks).
+ * Also, for the bottleneck of today only (opd-bottleneck.mjs): vn (in-memory
+ * join key, never output), hasDrug (closed with a drug item: the province's
+ * CASE) and times { nv, bs, es, bd, ed, rx } (seconds of the day, the inputs
+ * of stdMetrics). aggregateStd ignores them.
+ */
 export function stdVisit(r) {
   const [nv, bs, es, bd, ed] = String(r.st ?? "").split("|").map(sec);
   const hasDrug = num(r.drug) === 1;
   const rx = hasDrug ? sec(r.rx_sec) : (ed ?? null);
   return {
+    vn: code(r.vn),
+    hasDrug,
+    times: { nv: nv ?? null, bs: bs ?? null, es: es ?? null, bd: bd ?? null, ed: ed ?? null, rx },
     mainDep: code(r.main_dep),
     am: num(r.am) === 1,
     appt: num(r.appt) === 1,

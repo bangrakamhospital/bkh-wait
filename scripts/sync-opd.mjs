@@ -138,6 +138,16 @@
 // "Today"), and replaces opd_std_today_* in a SAVEPOINT of the run's
 // transaction: a failed read or write is a WARNING, the board is written
 // as usual. Never written to opd_std_day / opd_std_group (closed days only).
+//
+// Bottleneck of today (db/024, "คอขวดวันนี้" of /opd): with db/024 every
+// non-dry run that read today's standard rows (above) also joins them in
+// memory with today's visits of the board (scripts/lib/opd-bottleneck.mjs:
+// WIP, ages, in / out of the last hour and per hour, completed waits per
+// stage, hospital and main_dep) and replaces opd_bottleneck_* in a
+// SAVEPOINT. No HOSxP query of its own; when the standard read failed or was
+// backed off, nothing is written (the page shows the older run and its
+// time). A failed write logs "today's bottleneck not written". The live dry
+// run prints the hospital totals ("bottleneck").
 
 import { errCode, fetchClock, openHis, SyncError } from "./lib/hosxp.mjs";
 import {
@@ -157,6 +167,7 @@ import {
   fetchVisitCount,
   fetchVisits as fetchDayVisits,
   fetchWaiterDetails,
+  flowClassifier,
   checkMergeRules,
   mergeDep,
   checkRoutePlans,
@@ -177,15 +188,18 @@ import {
   stdText,
   stdTotals,
 } from "./lib/hosxp-opd-std.mjs";
+import { aggregateBottleneck, bottleneckText } from "./lib/opd-bottleneck.mjs";
 import {
   clinicSetOf,
   dayRows,
+  hasBottleneckTables,
   hasStdTables,
   hasStdTodayTables,
   LOCK_KEY,
   missingStdDays,
   restepsProblem,
   writeDay,
+  writeBottleneck,
   writeStdDay,
   writeStdToday,
   writeSteps,
@@ -640,6 +654,8 @@ function dryRunReport(h, s) {
     clinicSet: [...s.clinicSet].sort(),
     routes: h.routes.routes,
     provinceStandard: h.std,
+    // db/024, live dry run only: hospital totals (no department figures)
+    bottleneck: h.bottleneck ? bottleneckText(h.bottleneck.agg) : null,
     wouldFinalize: s.closing.map((c) => ({
       day: c.day,
       clinics: c.rows.filter((r) => r.visits > 0).map((r) => ({ clinic: r.clinic, visits: r.visits, seen: r.seen, median: r.median })),
@@ -704,7 +720,9 @@ async function readPgState(client) {
   }
   // today's provisional figures (db/023)
   const stdToday = await hasStdTodayTables(client);
-  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays, stdToday };
+  // the bottleneck of today (db/024): needs today's standard rows (db/023)
+  const bottleneck = stdToday && (await hasBottleneckTables(client));
+  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays, stdToday, bottleneck };
 }
 
 /**
@@ -726,7 +744,9 @@ async function readStd(his, days, hisToday, withToday) {
     out.departments = await fetchStdDepartments(his);
     if (withToday) {
       await checkStdPlan(his, hisToday);
-      out.today = { day: hisToday, agg: aggregateStdToday(await fetchStdVisits(his, hisToday), out.departments) };
+      const visits = await fetchStdVisits(his, hisToday);
+      // visits: raw rows, kept in memory for the bottleneck (db/024) only
+      out.today = { day: hisToday, agg: aggregateStdToday(visits, out.departments), visits };
     }
     for (const day of todo) {
       await checkStdPlan(his, day);
@@ -755,7 +775,7 @@ async function readStdDry(his, day) {
     const agg = aggregateStd(visits, departments);
     // db/023: what /opd shows for the day (drug and total only of closed visits)
     const prov = aggregateStdToday(visits, departments);
-    return {
+    const result = {
       day,
       countCheck: visits.length === ovst ? "OK" : "MISMATCH",
       ovst,
@@ -764,6 +784,9 @@ async function readStdDry(his, day) {
       text: stdText(agg),
       today: { closed: prov.closed, ...stdTotals(prov), text: stdText(prov) },
     };
+    // the raw rows for the bottleneck (db/024) of a live dry run; non-enumerable: never printed
+    Object.defineProperty(result, "visits", { value: visits, enumerable: false });
+    return result;
   } catch (err) {
     return { day, failed: err instanceof SyncError ? err.code : `HIS_${errCode(err)}` };
   }
@@ -986,6 +1009,17 @@ async function writePg(client, h, s, startedAt) {
       h.std.todayWriteFailed = pgCode(err);
     }
   }
+  // db/024: the bottleneck of today; a failed write never fails the board
+  if (h.bottleneck) {
+    await client.query("SAVEPOINT bottleneck");
+    try {
+      await writeBottleneck(client, h.today, h.bottleneck.nowAt, h.bottleneck.agg);
+      await client.query("RELEASE SAVEPOINT bottleneck");
+    } catch (err) {
+      await client.query("ROLLBACK TO SAVEPOINT bottleneck");
+      h.bottleneckWriteFailed = pgCode(err);
+    }
+  }
 
   await client.query("COMMIT");
   return { runId: run.id, stepsLeftOut };
@@ -1127,6 +1161,17 @@ async function main() {
     }
     await his.close();
     his = null;
+    // the bottleneck of today (db/024): from the two reads above, no HOSxP query of its own
+    h.bottleneck = null;
+    const stdTodayVisits = dryRun ? h.std?.visits : h.std?.today?.visits;
+    if (!dateArg && stdTodayVisits && (dryRun || pgState.bottleneck)) {
+      const route = new Map(h.routes.routes.map((r) => [r.fromDep, r.clinicCode]));
+      const nowMs = hisMs(h.clock.now);
+      h.bottleneck = {
+        nowAt: new Date(nowMs).toISOString(),
+        agg: aggregateBottleneck(h.visits, stdTodayVisits, flowClassifier(s.clinicSet, route, nowMs), nowMs),
+      };
+    }
 
     if (dryRun) {
       console.log(JSON.stringify(dryRunReport(h, s), null, 2));
@@ -1145,6 +1190,7 @@ async function main() {
     if (h.std?.failed) console.error(`${ts()} opd sync WARNING: standard query not read (${h.std.failed}); a later run tries again`);
     for (const x of h.std?.skipped ?? []) console.error(`${ts()} opd sync WARNING: standard query ${x}: not written`);
     if (h.std?.todayWriteFailed) console.error(`${ts()} opd sync WARNING: today's standard figures not written (${h.std.todayWriteFailed})`);
+    if (h.bottleneckWriteFailed) console.error(`${ts()} opd sync WARNING: today's bottleneck not written (${h.bottleneckWriteFailed})`);
     const waiting = s.today.reduce((n, r) => n + r.e.waitingNow, 0);
     const seen = s.today.reduce((n, r) => n + r.seen, 0);
     console.log(
@@ -1158,6 +1204,7 @@ async function main() {
         (h.restepSkipped.length ? `, resteps SKIPPED ${h.restepSkipped.join(", ")}` : "") +
         (h.std?.days?.length ? `, standard query ${h.std.days.map((x) => x.day).join(" ")}` : "") +
         (h.std?.today && !h.std.todayWriteFailed ? `, standard today ${h.std.today.agg.included} visit(s)` : "") +
+        (h.bottleneck && !h.bottleneckWriteFailed ? `, bottleneck ${h.bottleneck.agg.rows.length} row(s)` : "") +
         `, ${Date.now() - startedAt.getTime()} ms`,
     );
   } catch (err) {

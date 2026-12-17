@@ -8,7 +8,8 @@
 // lock LOCK_KEY. writeStdDay (db/022, the province's standard query) touches
 // ONLY opd_std_day, opd_std_group and opd_std_department, under the same lock;
 // writeStdToday (db/023, today's provisional figures) ONLY opd_std_today_day,
-// opd_std_today_group and opd_std_department.
+// opd_std_today_group and opd_std_department; writeBottleneck (db/024, the
+// bottleneck of today) ONLY opd_bottleneck_day / _stage / _hourly.
 
 import { clinicGroupsOf, emptySteps, isCounted, LAB_SEGMENTS, waitStats } from "./hosxp-opd.mjs";
 import { STD_MEASURES } from "./hosxp-opd-std.mjs";
@@ -491,4 +492,78 @@ async function insertStdGroups(client, table, day, groups) {
     ],
   );
   return g.length;
+}
+
+/** Whether db/024 is applied (the bottleneck of /opd; the worker skips it before). */
+export async function hasBottleneckTables(client) {
+  const res = await client.query("SELECT to_regclass('wait.opd_bottleneck_day') IS NOT NULL AS ok");
+  return res.rows[0]?.ok === true;
+}
+
+/**
+ * Replaces the bottleneck of today (db/024): every row of the tables (they
+ * hold one day), then aggregateBottleneck() of the run (opd-bottleneck.mjs).
+ * nowAt: HOSxP's clock of the run (ISO with offset). Must run inside a
+ * transaction that holds LOCK_KEY.
+ */
+export async function writeBottleneck(client, day, nowAt, agg) {
+  await client.query("DELETE FROM opd_bottleneck_day");
+  await client.query(
+    "INSERT INTO opd_bottleneck_day (visit_date, now_at, visits, joined, computed_at) VALUES ($1::date, $2::timestamptz, $3, $4, now())",
+    [day, nowAt, agg.visits, agg.joined],
+  );
+  const r = agg.rows.filter((x) => x.scope === "" || STD_CODE_OK.test(x.scope));
+  if (r.length > 0) {
+    await client.query(
+      `INSERT INTO opd_bottleneck_stage (visit_date, dep_code, stage, target_min, wip, wip_over, wip_age_p50, wip_age_p90,
+                                         wip_age_max, wip_1h_ago, in_1h, out_1h, done_n, done_sec, done_neg, done_p50,
+                                         done_p90, done_over, done_1h_n, done_1h_p50)
+       SELECT $1::date, x.* FROM unnest($2::text[], $3::text[], $4::int[], $5::int[], $6::int[], $7::int[], $8::int[],
+                                         $9::int[], $10::int[], $11::int[], $12::int[], $13::int[], $14::bigint[],
+                                         $15::int[], $16::numeric[], $17::numeric[], $18::int[], $19::int[], $20::numeric[]) AS x`,
+      [
+        day,
+        r.map((x) => x.scope),
+        r.map((x) => x.stage),
+        r.map((x) => x.target),
+        r.map((x) => x.wip),
+        r.map((x) => x.wipOver),
+        r.map((x) => x.wipAgeP50),
+        r.map((x) => x.wipAgeP90),
+        r.map((x) => x.wipAgeMax),
+        r.map((x) => x.wip1hAgo),
+        r.map((x) => x.in1h),
+        r.map((x) => x.out1h),
+        r.map((x) => x.doneN),
+        r.map((x) => Math.round(x.doneSec)),
+        r.map((x) => x.doneNeg),
+        r.map((x) => x.doneP50),
+        r.map((x) => x.doneP90),
+        r.map((x) => x.doneOver),
+        r.map((x) => x.done1hN),
+        r.map((x) => x.done1hP50),
+      ],
+    );
+  }
+  const h = agg.hourly;
+  if (h.length > 0) {
+    await client.query(
+      `INSERT INTO opd_bottleneck_hourly (visit_date, stage, hour, in_n, out_n, wip_end, done_n, done_sec, done_p50, done_over)
+       SELECT $1::date, x.* FROM unnest($2::text[], $3::smallint[], $4::int[], $5::int[], $6::int[], $7::int[],
+                                         $8::bigint[], $9::numeric[], $10::int[]) AS x`,
+      [
+        day,
+        h.map((x) => x.stage),
+        h.map((x) => x.hour),
+        h.map((x) => x.inN),
+        h.map((x) => x.outN),
+        h.map((x) => x.wipEnd),
+        h.map((x) => x.doneN),
+        h.map((x) => Math.round(x.doneSec)),
+        h.map((x) => x.doneP50),
+        h.map((x) => x.doneOver),
+      ],
+    );
+  }
+  return r.length;
 }

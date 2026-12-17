@@ -24,7 +24,10 @@ import {
   type Quality,
 } from "../scene3dLook";
 import { buttonGhostClass, toneBadge } from "../ui";
+import type { BottleneckMeasureKey } from "@/lib/opd/bottleneck-types";
+import type { SceneHeat } from "./bottleneck/heat";
 import { OpdGrid2D } from "./OpdGrid2D";
+import { HeatLayer, type HeatSite } from "./OpdSceneHeat";
 
 /*
  * OPD hall organised by the WAITING POINTS of today's visit flow (OpdFlow):
@@ -907,8 +910,20 @@ function Ground({ w, d }: { w: number; d: number }) {
   );
 }
 
-function Scene({ lay, anim, goal, quality }: { lay: Layout; anim: boolean; goal: Goal; quality: Quality }) {
+type HeatProps = { heat: SceneHeat | null; selected: BottleneckMeasureKey | null; onSelect?: (k: BottleneckMeasureKey) => void };
+
+function Scene({ lay, anim, goal, quality, heat, selected, onSelect }: { lay: Layout; anim: boolean; goal: Goal; quality: Quality } & HeatProps) {
   const high = quality === "high";
+  const site = useMemo<HeatSite>(
+    () => ({
+      zones: lay.zones.map((z) => ({ key: z.key, x: z.x, z: z.z, w: z.w, depth: ZONE_D })),
+      corridorZ: lay.corridorZ,
+      W: lay.W,
+      exitX: lay.exit?.x ?? null,
+    }),
+    [lay],
+  );
+  const findingStage = heat?.finding?.stage ?? null;
   return (
     <>
       <SceneLights quality={quality} w={lay.W + 6} d={lay.D + 6} />
@@ -937,6 +952,7 @@ function Scene({ lay, anim, goal, quality }: { lay: Layout; anim: boolean; goal:
       {lay.exit ? <ExitDoor sign={lay.exit} /> : null}
       {lay.admit ? <PostSign sign={lay.admit} color={FLOW_COLOR.admit.hex} text={`Admit ${fmtNum(lay.admit.count)} คน → หอผู้ป่วยใน`} /> : null}
       {lay.other ? <PostSign sign={lay.other} color="#64748b" text={`อื่นๆ / ค้างในระบบ ${fmtNum(lay.other.count)}`} /> : null}
+      {heat ? <HeatLayer heat={heat} site={site} findingStage={findingStage} selected={selected} anim={anim} onSelect={onSelect} /> : null}
       <Rig goal={goal} />
     </>
   );
@@ -966,7 +982,35 @@ function Legend({ flow }: { flow: OpdFlow | null }) {
   );
 }
 
-export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clinics: ClinicWait[] }) {
+/** Legend of the bottleneck layer (heat colours, pillars, ribbons). */
+function HeatLegend() {
+  const items: [string, string][] = [
+    ["#10b981", "< 50% ของเกณฑ์"],
+    ["#f59e0b", "50-75%"],
+    ["#f97316", "75-100%"],
+    ["#ef4444", "ถึงเกณฑ์ขึ้นไป"],
+  ];
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+      <span className="font-medium">แท่งสี:</span>
+      {items.map(([c, t]) => (
+        <span key={t} className="inline-flex items-center gap-1">
+          <span className="inline-block h-3 w-2 rounded-sm" style={{ background: c }} aria-hidden />
+          {t}
+        </span>
+      ))}
+      <span>ความสูง = จำนวนคนที่อยู่ตอนนี้ · วงแดงกะพริบ = คอขวด · เส้นเขียว = จำนวนคนที่ย้ายจุดใน 1 ชม.ล่าสุด · คลิกแท่งเพื่อดูรายละเอียด</span>
+    </div>
+  );
+}
+
+export default function OpdScene({
+  flow,
+  clinics,
+  heat = null,
+  selected = null,
+  onSelect,
+}: { flow: OpdFlow | null; clinics: ClinicWait[] } & Partial<HeatProps>) {
   const webgl = useSyncExternalStore(
     () => () => {},
     detectWebGL,
@@ -998,7 +1042,7 @@ export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clin
   }, [webgl]);
 
   if (webgl === null) return <div className="h-[420px]" />;
-  if (!webgl) return <OpdGrid2D flow={flow} clinics={clinics} />;
+  if (!webgl) return <OpdGrid2D flow={flow} clinics={clinics} heat={heat} onSelect={onSelect} />;
 
   const toggleAnim = () => {
     const next = !anim;
@@ -1011,7 +1055,7 @@ export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clin
       <div
         ref={box}
         tabIndex={0}
-        aria-label="ภาพ 3 มิติ จุดที่ผู้ป่วยนอกนั่งรอ ใช้ลูกศรเพื่อเลื่อน"
+        aria-label={heat ? "ภาพ 3 มิติ จุดที่ผู้ป่วยนอกนั่งรอ แท่งสีแสดงจำนวนคนและเวลารอเทียบเกณฑ์ ใช้ลูกศรเพื่อเลื่อน ตัวเลขเดียวกันอยู่ในมุมมองตาราง" : "ภาพ 3 มิติ จุดที่ผู้ป่วยนอกนั่งรอ ใช้ลูกศรเพื่อเลื่อน"}
         className="relative h-[520px] overflow-hidden rounded-md bg-brand-50 outline-none focus-visible:ring-2 focus-visible:ring-brand-400 lg:h-[680px]"
       >
         <Canvas
@@ -1021,7 +1065,7 @@ export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clin
           camera={{ position: [0, 60, 50], fov: 45, far: 600 }}
         >
           <LabelPortal.Provider value={box as RefObject<HTMLElement>}>
-            <Scene lay={lay} anim={anim} goal={goal} quality={quality} />
+            <Scene lay={lay} anim={anim} goal={goal} quality={quality} heat={heat} selected={selected} onSelect={onSelect} />
           </LabelPortal.Provider>
           <NavDriver nav={nav} w={lay.W} d={lay.D} />
         </Canvas>
@@ -1036,6 +1080,17 @@ export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clin
             "ยังไม่มีข้อมูลสถานะ visit วันนี้ แสดงเฉพาะคิวห้องตรวจ"
           )}
         </div>
+        {heat ? (
+          <div className="pointer-events-none absolute left-3 top-12 z-20 max-w-[60%] rounded-md bg-white/90 px-2.5 py-1 text-xs text-slate-700 shadow">
+            <span className="font-medium">ย้ายจุดใน 1 ชม.ล่าสุด (เส้นเขียว):</span>{" "}
+            {heat.edges.map((e, i) => (
+              <span key={`${e.from}-${e.to}`} className="whitespace-nowrap">
+                {i > 0 ? " · " : ""}
+                {e.label} <b className="tabular-nums">{fmtNum(e.n)}</b>
+              </span>
+            ))}
+          </div>
+        ) : null}
         <div className="absolute bottom-3 right-3 z-30">
           <NavPad nav={nav} onReset={() => setResetN((n) => n + 1)} />
         </div>
@@ -1047,6 +1102,7 @@ export default function OpdScene({ flow, clinics }: { flow: OpdFlow | null; clin
         </div>
       </div>
       <Legend flow={flow} />
+      {heat ? <HeatLegend /> : null}
     </div>
   );
 }
