@@ -2,7 +2,7 @@
 
 import { useState, useSyncExternalStore } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, Info } from "lucide-react";
-import { BOTTLENECK_STAGES, TOTAL_DEF, stageDef, type BottleneckMeasureKey, type OpdBottleneck as Bottleneck } from "@/lib/opd/bottleneck-types";
+import { SHOWN_STAGES, TOTAL_DEF, stageDef, type BottleneckMeasureKey, type OpdBottleneck as Bottleneck } from "@/lib/opd/bottleneck-types";
 import type { ClinicWait, OpdFlow } from "@/lib/opd/types";
 import { fmtDateTime, fmtNum } from "../../format";
 import { Badge, Card, Chip, EmptyState, toneBadge } from "../../ui";
@@ -95,8 +95,8 @@ function FindingBanner({ b, onOpen }: { b: Bottleneck; onOpen: (k: BottleneckMea
 /** The path as a row of buttons: who is at each point now, how long, heat colour. */
 function StagePath({ b, selected, onOpen }: { b: Bottleneck; selected: BottleneckMeasureKey | null; onOpen: (k: BottleneckMeasureKey) => void }) {
   return (
-    <ol className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6" aria-label="จุดบริการตามลำดับ">
-      {BOTTLENECK_STAGES.map((d, i) => {
+    <ol className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5" aria-label="จุดบริการตามลำดับ">
+      {SHOWN_STAGES.map((d, i) => {
         const s = b.hospital[d.key];
         const tone = pressureTone(s.verdict.pressure);
         const isFinding = b.finding?.stage === d.key;
@@ -140,7 +140,7 @@ function StagePath({ b, selected, onOpen }: { b: Bottleneck; selected: Bottlenec
                 )}
               </div>
             </button>
-            {i < BOTTLENECK_STAGES.length - 1 ? (
+            {i < SHOWN_STAGES.length - 1 ? (
               <ArrowRight size={14} aria-hidden className="absolute -right-2 top-1/2 z-10 hidden -translate-y-1/2 text-slate-400 lg:block" />
             ) : null}
           </li>
@@ -156,6 +156,7 @@ function TotalStrip({ b, onOpen }: { b: Bottleneck; onOpen: (k: BottleneckMeasur
   const parts = (["screen", "doctor", "exam", "drug"] as const)
     .map((k) => ({ k, v: b.share[k] ?? null }))
     .filter((p): p is { k: "screen" | "doctor" | "exam" | "drug"; v: number } => p.v !== null && p.v > 0);
+  const shareLabel = (k: "screen" | "doctor" | "exam" | "drug") => (k === "exam" ? "พบแพทย์" : stageDef(k).label);
   const colors: Record<string, string> = { screen: "#fbbf24", doctor: "#f97316", exam: "#1f9a8f", drug: "#0d9488" };
   return (
     <div className="grid gap-2 lg:grid-cols-2">
@@ -178,16 +179,16 @@ function TotalStrip({ b, onOpen }: { b: Bottleneck; onOpen: (k: BottleneckMeasur
         <div className="text-sm font-semibold text-slate-700">เวลาเฉลี่ยแต่ละช่วง เทียบเวลารวม (คนที่เสร็จแล้ว)</div>
         {parts.length ? (
           <>
-            <div className="mt-1 flex h-3 w-full overflow-hidden rounded-full bg-slate-200" role="img" aria-label={parts.map((p) => `${stageDef(p.k).label} ${p.v}%`).join(", ")}>
+            <div className="mt-1 flex h-3 w-full overflow-hidden rounded-full bg-slate-200" role="img" aria-label={parts.map((p) => `${shareLabel(p.k)} ${p.v}%`).join(", ")}>
               {parts.map((p) => (
-                <div key={p.k} style={{ width: `${Math.min(p.v, 100)}%`, background: colors[p.k] }} title={`${stageDef(p.k).label} ${p.v}%`} />
+                <div key={p.k} style={{ width: `${Math.min(p.v, 100)}%`, background: colors[p.k] }} title={`${shareLabel(p.k)} ${p.v}%`} />
               ))}
             </div>
             <div className="mt-1 flex flex-wrap gap-x-3 text-slate-600">
               {parts.map((p) => (
                 <span key={p.k} className="inline-flex items-center gap-1">
                   <span className="inline-block h-2 w-2 rounded-sm" style={{ background: colors[p.k] }} aria-hidden />
-                  {stageDef(p.k).label} {p.v}%
+                  {shareLabel(p.k)} {p.v}%
                 </span>
               ))}
             </div>
@@ -280,7 +281,7 @@ export function OpdBottleneck({
             วิธีคิดและเกณฑ์
           </summary>
           <ul className="mt-2 space-y-1">
-            {BOTTLENECK_STAGES.map((d) => (
+            {SHOWN_STAGES.map((d) => (
               <li key={d.key}>
                 <span className="font-medium">{d.label}</span>
                 {b ? ` (เกณฑ์ ${b.hospital[d.key].target} นาที)` : ""}: {d.definition}
@@ -288,6 +289,9 @@ export function OpdBottleneck({
             ))}
             <li>
               <span className="font-medium">{TOTAL_DEF.label}</span>: {TOTAL_DEF.definition}
+            </li>
+            <li>
+              ไม่แสดงจุดห้องตรวจ เพราะ HOSxP บันทึกเวลาเปิดและปิดตรวจห่างกันเพียงไม่กี่นาที จึงนับคนที่อยู่ในห้องตรวจไม่ได้
             </li>
             <li>
               <span className="font-medium">90% รอไม่เกิน</span> = เรียงเวลารอจากน้อยไปมาก 10 คน คนที่ 9 รอไม่เกินเท่านี้ (มีเพียง 1 ใน 10 ที่รอนานกว่า) ·{" "}
