@@ -39,19 +39,28 @@ const WALL_TOP = 1.66;
 const PILLAR_R = 0.6;
 const MAX_H = 7;
 const RIBBON_Y = 0.13;
+/**
+ * Pillar labels float at least this high above the pillar's base, on a thin
+ * stem: above the area / sign labels of the hall (zone pills, exit, "other",
+ * Admit at about 2-3 units), so a short pillar's label never covers them.
+ * Corridor pillars (doctor / exam) stand on the floor further back, so their
+ * labels go higher, into the line of the doctor-queue label, not the signs.
+ */
+const LABEL_MIN_Y = { wall: 5.4, floor: 7.2 };
 
 type P = [number, number];
 
 /** Floor anchor of each node of the path, and the base of each pillar. */
 function sitesOf(site: HeatSite) {
   const zone = (k: OpdFlowKey) => site.zones.find((z) => z.key === k);
-  const side = Math.max(6, site.W * 0.2);
+  const side = Math.max(6, site.W * 0.15);
   const pillar = new Map<BottleneckStageKey, { x: number; y: number; z: number }>();
   const anchor = new Map<string, P>();
   for (const [stage, key] of Object.entries(STAGE_ZONE) as [BottleneckStageKey, OpdFlowKey][]) {
     const z = zone(key);
     if (!z) continue;
-    pillar.set(stage, { x: z.x, y: WALL_TOP, z: z.z + 0.08 });
+    // left part of the wall: the right ends hold the exit door / signs of the corridor
+    pillar.set(stage, { x: z.x - z.w * 0.25, y: WALL_TOP, z: z.z + 0.08 });
     anchor.set(stage, [z.x, z.z - 0.5]);
   }
   pillar.set("doctor", { x: -side, y: 0, z: site.corridorZ + 0.4 });
@@ -101,6 +110,7 @@ function Pillar({
   onSelect?: (k: BottleneckMeasureKey) => void;
 }) {
   const h = 0.35 + (MAX_H - 0.35) * Math.min(1, s.wip / maxWip);
+  const labelY = Math.max(h + 0.75, at.y > 0 ? LABEL_MIN_Y.wall : LABEL_MIN_Y.floor);
   const color = TONE_HEX[s.tone];
   const mat = useRef<MeshStandardMaterial>(null);
   const ring = useRef<Mesh>(null);
@@ -140,7 +150,13 @@ function Pillar({
           <meshBasicMaterial color={selected ? "#1f9a8f" : "#ef4444"} transparent opacity={0.85} />
         </mesh>
       ) : null}
-      <HeatLabel position={[0, h + 0.75, 0]}>
+      {labelY > h + 0.3 ? (
+        <mesh position={[0, (h + labelY) / 2, 0]}>
+          <cylinderGeometry args={[0.04, 0.04, labelY - h, 6]} />
+          <meshBasicMaterial color={color} />
+        </mesh>
+      ) : null}
+      <HeatLabel position={[0, labelY, 0]}>
         <button
           type="button"
           onClick={() => onSelect?.(s.key)}
