@@ -71,6 +71,7 @@ PostgreSQL bkh_wait.wait
    opd_daily_origin               RESTRICTED: the same for finalized days (seen, service steps)
    opd_std_day, opd_std_group     the province's standard query per day / department (db/022)
    opd_std_today_day / _group     the same for today so far, provisional (/opd, db/023)
+   opd_bottleneck_day/_stage/_hourly  bottleneck of today: WIP / waits per point (/opd, db/024)
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
    his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
@@ -351,6 +352,24 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
 - After the upgrade: sign in with a `WAIT_USERS` admin (or an
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
+
+Upgrade notes for 024 (bottleneck of today on `/opd`, "คอขวดและเวลารอแต่ละจุด (วันนี้)"):
+- Additive: tables `opd_bottleneck_day`, `opd_bottleneck_stage`, `opd_bottleneck_hourly` (app
+  SELECT, sync SELECT / INSERT / DELETE). Needs 023 first (it uses today's standard rows).
+- **No extra HOSxP query.** Every worker run joins, in memory by vn, today's visits of the
+  board with today's rows of the standard query it already reads (db/023; the standard query
+  now also selects `o.vn` as the join key, EXPLAIN unchanged, checked 2026-12-17) and writes
+  WIP, ages, in / out of the last hour and per hour, and completed waits per point, for the
+  hospital and per main_dep (`scripts/lib/opd-bottleneck.mjs`, docs/opd-history.md "คอขวดวันนี้").
+  Written in a SAVEPOINT: a failure logs `today's bottleneck not written`, the board is
+  written either way. When the standard read fails or backs off, nothing is written.
+- Deploy: `npm run -s db:migrate -- --to 024`, then build and restart as usual. No backfill.
+  The live dry run prints the hospital totals (`"bottleneck"`).
+- The per-point targets (screen 60, doctor 60, exam 30, after-doctor 60, lab 60, drug 30
+  min) are defaults of `STAGE_TARGET_MIN`, not hospital rules; the total keeps 120 min.
+- `/opd/preview` shows the page with synthetic data under `next dev` only (404 in production).
+- Check after a run: `SELECT visit_date, now_at, visits, joined, computed_at FROM wait.opd_bottleneck_day`
+- Rollback: an older build ignores the three tables.
 
 Upgrade notes for 023 (today's averages on `/opd`, "ค่าเฉลี่ยวันนี้ (คนที่จบแล้ว)"):
 - Additive: tables `opd_std_today_day`, `opd_std_today_group` (app SELECT,
