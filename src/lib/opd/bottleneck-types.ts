@@ -86,6 +86,14 @@ export const TOTAL_DEF = {
 };
 
 export const BOTTLENECK_STAGE_KEYS: readonly BottleneckStageKey[] = BOTTLENECK_STAGES.map((s) => s.key);
+/**
+ * The exam-room stage is kept in the data but never shown or picked as the
+ * finding: HOSxP stamps the start and the end of the exam a minute or two
+ * apart, so the people "in" the room are almost always 0.
+ */
+export const HIDDEN_STAGE: BottleneckStageKey = "exam";
+export const SHOWN_STAGES: readonly BottleneckStageDef[] = BOTTLENECK_STAGES.filter((s) => s.key !== HIDDEN_STAGE);
+export const SHOWN_STAGE_KEYS: readonly BottleneckStageKey[] = SHOWN_STAGES.map((s) => s.key);
 export const stageDef = (k: BottleneckStageKey): BottleneckStageDef => BOTTLENECK_STAGES.find((s) => s.key === k)!;
 export const measureLabel = (k: BottleneckMeasureKey): string => (k === "total" ? TOTAL_DEF.label : stageDef(k).label);
 

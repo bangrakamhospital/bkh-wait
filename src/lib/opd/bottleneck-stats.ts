@@ -1,6 +1,7 @@
 import { HISTORY_MIN_N } from "./history-types";
 import {
   BOTTLENECK_STAGE_KEYS,
+  SHOWN_STAGE_KEYS,
   type BottleneckDepartment,
   type BottleneckHour,
   type BottleneckMeasureKey,
@@ -154,7 +155,7 @@ export function verdictOf(f: StageFigures): StageVerdict {
 export function pickFinding(stages: Partial<Record<BottleneckMeasureKey, StageResult>>): { stage: BottleneckStageKey; level: "critical" | "warn" } | null {
   let best: { stage: BottleneckStageKey; level: "critical" | "warn"; p: number } | null = null;
   const rank = (l: "critical" | "warn") => (l === "critical" ? 2 : 1);
-  for (const k of BOTTLENECK_STAGE_KEYS) {
+  for (const k of SHOWN_STAGE_KEYS) {
     const v = stages[k]?.verdict;
     if (!v || (v.level !== "critical" && v.level !== "warn")) continue;
     const p = v.pressure ?? 0;
@@ -301,7 +302,7 @@ export function buildBottleneck(
       for (const k of MEASURES) if (fig[k]) stages[k] = withVerdict(fig[k]!);
       let worst: BottleneckStageKey | null = null;
       let worstPressure: number | null = null;
-      for (const k of BOTTLENECK_STAGE_KEYS) {
+      for (const k of SHOWN_STAGE_KEYS) {
         const p = stages[k]?.verdict.pressure ?? null;
         if (p !== null && (worstPressure === null || p > worstPressure)) {
           worst = k;

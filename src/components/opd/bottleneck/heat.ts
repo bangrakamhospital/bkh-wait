@@ -1,5 +1,5 @@
 import {
-  BOTTLENECK_STAGES,
+  SHOWN_STAGES,
   type BottleneckLevel,
   type BottleneckStageKey,
   type OpdBottleneck,
@@ -82,7 +82,7 @@ export interface SceneHeat {
 /** The figures the 3D hall needs (hospital only: public, never suppressed). */
 export function sceneHeatOf(b: OpdBottleneck): SceneHeat {
   const h = b.hospital;
-  const stages = BOTTLENECK_STAGES.map((d) => {
+  const stages = SHOWN_STAGES.map((d) => {
     const s = h[d.key];
     return {
       key: d.key,
@@ -99,9 +99,9 @@ export function sceneHeatOf(b: OpdBottleneck): SceneHeat {
   const edges: SceneFlowEdge[] = [
     { from: "entry", to: "screen", n: n(h.screen.in1h), label: "มาใหม่" },
     { from: "screen", to: "doctor", n: n(h.doctor.in1h), label: "ซักประวัติเสร็จ" },
-    { from: "doctor", to: "exam", n: n(h.exam.in1h), label: "เข้าห้องตรวจ" },
+    { from: "doctor", to: "post", n: n(h.exam.in1h), label: "พบแพทย์" },
     { from: "doctor", to: "lab", n: n(h.lab.in1h), label: "สั่งแลป" },
-    { from: "exam", to: "drug", n: n(h.drug.in1h), label: "ไปรับยา" },
+    { from: "post", to: "drug", n: n(h.drug.in1h), label: "ไปรับยา" },
     { from: "drug", to: "exit", n: n(h.drug.out1h), label: "รับยาแล้ว" },
   ];
   const finding = b.finding ? { stage: b.finding.stage, level: b.finding.level } : null;

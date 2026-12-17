@@ -1,5 +1,5 @@
 import {
-  BOTTLENECK_STAGES,
+  SHOWN_STAGES,
   TOTAL_DEF,
   measureLabel,
   type BottleneckMeasureKey,
@@ -29,7 +29,7 @@ export function deltaText(s: StageResult): string | null {
 
 /** Every stage of the hospital as a table (the accessible view of the 3D hall). */
 export function StageTable({ b, onSelect }: { b: OpdBottleneck; onSelect: (k: BottleneckMeasureKey) => void }) {
-  const keys: BottleneckMeasureKey[] = [...BOTTLENECK_STAGES.map((s) => s.key), "total"];
+  const keys: BottleneckMeasureKey[] = [...SHOWN_STAGES.map((s) => s.key), "total"];
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[720px] text-xs">
@@ -50,7 +50,7 @@ export function StageTable({ b, onSelect }: { b: OpdBottleneck; onSelect: (k: Bo
         <tbody>
           {keys.map((k) => {
             const s = b.hospital[k];
-            const def = k === "total" ? null : BOTTLENECK_STAGES.find((d) => d.key === k)!;
+            const def = k === "total" ? null : SHOWN_STAGES.find((d) => d.key === k)!;
             const hasDone = def ? def.hasDone : true;
             return (
               <tr key={k} className="border-b border-slate-100">
