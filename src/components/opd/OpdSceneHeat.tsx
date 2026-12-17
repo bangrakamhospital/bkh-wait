@@ -170,7 +170,7 @@ function Pillar({
             {s.p90 !== null ? (
               <>
                 <br />
-                90% รอไม่เกิน {fmtNum(Math.round(s.p90))} น.
+                90% รอไม่เกิน {fmtNum(Math.round(s.p90))} นาที
               </>
             ) : null}
           </span>

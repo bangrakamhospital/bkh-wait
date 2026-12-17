@@ -17,7 +17,7 @@ const hiddenCell = <span className="text-slate-400" title="ไม่แสดง
 /** In / out of the last hour, "เข้า 30 · ออก 18". */
 export function flowText(s: StageResult, hasOut = true): string {
   if (s.in1h === null) return "-";
-  return hasOut ? `เข้า ${fmtNum(s.in1h)} · ออก ${fmtNum(s.out1h ?? 0)}` : `เข้า ${fmtNum(s.in1h)}`;
+  return hasOut ? `เข้า ${fmtNum(s.in1h)} คน · ออก ${fmtNum(s.out1h ?? 0)} คน` : `เข้า ${fmtNum(s.in1h)} คน`;
 }
 
 /** WIP change against 60 min ago: "+8" / "-3" / "0". */
@@ -61,7 +61,7 @@ export function StageTable({ b, onSelect }: { b: OpdBottleneck; onSelect: (k: Bo
                   <span className="ml-1 text-slate-400">(เกณฑ์ {s.target} นาที)</span>
                 </th>
                 <td className="px-2 text-right tabular-nums">{n(s.wip)}</td>
-                <td className="px-2 text-right tabular-nums">{deltaText(s) ?? "-"}</td>
+                <td className="px-2 text-right tabular-nums">{deltaText(s) !== null ? `${deltaText(s)} คน` : "-"}</td>
                 <td className="px-2 text-right tabular-nums">{minText(s.wipAgeP90)}</td>
                 <td className="px-2 text-right tabular-nums">{n(s.wipOver)}</td>
                 <td className="px-2 tabular-nums">{k === "post" ? "-" : flowText(s, hasDone)}</td>

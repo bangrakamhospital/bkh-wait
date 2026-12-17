@@ -44,7 +44,7 @@ function reasonsOf(b: Bottleneck, k: Exclude<BottleneckMeasureKey, "total">): st
   const d = deltaText(s);
   if (s.verdict.growing && d) out.push(`คิวเปลี่ยน ${d} คนเทียบ 1 ชม.ก่อน`);
   if (s.in1h !== null && stageDef(k).hasDone && (s.in1h > 0 || (s.out1h ?? 0) > 0)) {
-    out.push(`1 ชม.ล่าสุด เข้า ${fmtNum(s.in1h)} ออก ${fmtNum(s.out1h ?? 0)}`);
+    out.push(`1 ชม.ล่าสุด เข้า ${fmtNum(s.in1h)} คน ออก ${fmtNum(s.out1h ?? 0)} คน`);
   }
   if (s.done1hN && s.done1hP50 !== null) out.push(`ผู้ที่ผ่านจุดนี้ใน 1 ชม.ล่าสุดรอ มัธยฐาน ${minText(s.done1hP50)}`);
   return out;
@@ -124,16 +124,16 @@ function StagePath({ b, selected, onOpen }: { b: Bottleneck; selected: Bottlenec
               </div>
               <div className="mt-1 text-base font-bold tabular-nums text-slate-900">
                 {fmtNum(s.wip ?? 0)} <span className="text-xs font-normal text-slate-600">คนตอนนี้</span>
-                {deltaText(s) && deltaText(s) !== "0" ? <span className="ml-1 text-xs font-normal text-slate-500">({deltaText(s)} / ชม.)</span> : null}
+                {deltaText(s) && deltaText(s) !== "0" ? <span className="ml-1 text-xs font-normal text-slate-500">({deltaText(s)} คน จาก 1 ชม.ก่อน)</span> : null}
               </div>
               <div className="text-xs text-slate-600">
-                90% รอไม่เกิน {minText(s.wipAgeP90)} · เกณฑ์ {s.target}
+                90% รอไม่เกิน {minText(s.wipAgeP90)} · เกณฑ์ {s.target} นาที
               </div>
               <div className="text-xs text-slate-600">
                 {d.hasDone ? (
                   <>
                     เสร็จแล้ว มัธยฐาน {minText(s.doneP50)}
-                    {s.in1h !== null ? ` · ชม.ล่าสุด เข้า ${fmtNum(s.in1h)} ออก ${fmtNum(s.out1h ?? 0)}` : ""}
+                    {s.in1h !== null ? ` · 1 ชม.ล่าสุด เข้า ${fmtNum(s.in1h)} คน ออก ${fmtNum(s.out1h ?? 0)} คน` : ""}
                   </>
                 ) : (
                   `เกินเกณฑ์ ${fmtNum(s.wipOver ?? 0)} คน`
