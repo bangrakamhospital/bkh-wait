@@ -40,7 +40,7 @@ export function OpdGrid2D({
               <div className="text-xs font-semibold text-slate-700">{s.label}</div>
               <div className="text-sm font-bold tabular-nums">{fmtNum(s.wip)} คน</div>
               <div className="text-xs text-slate-600">
-                {s.p90 !== null ? `P90 ${fmtNum(Math.round(s.p90))} นาที · ` : ""}
+                {s.p90 !== null ? `90% รอไม่เกิน ${fmtNum(Math.round(s.p90))} นาที · ` : ""}
                 {LEVEL_TEXT[s.level]}
               </div>
             </button>

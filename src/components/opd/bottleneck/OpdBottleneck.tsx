@@ -37,7 +37,7 @@ function reasonsOf(b: Bottleneck, k: Exclude<BottleneckMeasureKey, "total">): st
   if ((s.wip ?? 0) > 0) {
     out.push(
       `อยู่ที่จุดนี้ ${fmtNum(s.wip ?? 0)} คน` +
-        (s.wipAgeP90 !== null ? ` รอแล้ว P90 ${minText(s.wipAgeP90)} (เกณฑ์ ${s.target} นาที)` : "") +
+        (s.wipAgeP90 !== null ? ` 90% รอไม่เกิน ${minText(s.wipAgeP90)} (เกณฑ์ ${s.target} นาที)` : "") +
         (s.wipOver ? ` เกินเกณฑ์ ${fmtNum(s.wipOver)} คน` : ""),
     );
   }
@@ -127,7 +127,7 @@ function StagePath({ b, selected, onOpen }: { b: Bottleneck; selected: Bottlenec
                 {deltaText(s) && deltaText(s) !== "0" ? <span className="ml-1 text-xs font-normal text-slate-500">({deltaText(s)} / ชม.)</span> : null}
               </div>
               <div className="text-xs text-slate-600">
-                รอแล้ว P90 {minText(s.wipAgeP90)} · เกณฑ์ {s.target}
+                90% รอไม่เกิน {minText(s.wipAgeP90)} · เกณฑ์ {s.target}
               </div>
               <div className="text-xs text-slate-600">
                 {d.hasDone ? (
@@ -289,8 +289,12 @@ export function OpdBottleneck({
             <li>
               <span className="font-medium">{TOTAL_DEF.label}</span>: {TOTAL_DEF.definition}
             </li>
+            <li>
+              <span className="font-medium">90% รอไม่เกิน</span> = เรียงเวลารอจากน้อยไปมาก 10 คน คนที่ 9 รอไม่เกินเท่านี้ (มีเพียง 1 ใน 10 ที่รอนานกว่า) ·{" "}
+              <span className="font-medium">มัธยฐาน</span> = ครึ่งหนึ่งรอไม่เกินเท่านี้
+            </li>
             <li className="pt-1">
-              <span className="font-medium">สีของจุด</span> = เวลารอเทียบเกณฑ์ (ค่าที่มากกว่าระหว่าง P90 ของคนที่รออยู่ตอนนี้ กับมัธยฐานของคนที่ผ่านจุดใน 1 ชม.ล่าสุด):
+              <span className="font-medium">สีของจุด</span> = เวลารอเทียบเกณฑ์ (ค่าที่มากกว่าระหว่างค่า 90% รอไม่เกิน ของคนที่รออยู่ตอนนี้ กับมัธยฐานของคนที่ผ่านจุดใน 1 ชม.ล่าสุด):
               เขียว &lt; 50% · เหลือง 50-75% · ส้ม 75-100% · แดง ≥ 100%
             </li>
             <li>
