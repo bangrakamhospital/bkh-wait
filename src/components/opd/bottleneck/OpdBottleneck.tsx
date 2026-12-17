@@ -37,7 +37,7 @@ function reasonsOf(b: Bottleneck, k: Exclude<BottleneckMeasureKey, "total">): st
   if ((s.wip ?? 0) > 0) {
     out.push(
       `อยู่ที่จุดนี้ ${fmtNum(s.wip ?? 0)} คน` +
-        (s.wipAgeP90 !== null ? ` รอแล้ว 90% รอไม่เกิน ${minText(s.wipAgeP90)} (เกณฑ์ ${s.target} นาที)` : "") +
+        (s.wipAgeP90 !== null ? ` 90% รอไม่เกิน ${minText(s.wipAgeP90)} (เกณฑ์ ${s.target} นาที)` : "") +
         (s.wipOver ? ` เกินเกณฑ์ ${fmtNum(s.wipOver)} คน` : ""),
     );
   }
@@ -127,7 +127,7 @@ function StagePath({ b, selected, onOpen }: { b: Bottleneck; selected: Bottlenec
                 {deltaText(s) && deltaText(s) !== "0" ? <span className="ml-1 text-xs font-normal text-slate-500">({deltaText(s)} / ชม.)</span> : null}
               </div>
               <div className="text-xs text-slate-600">
-                รอแล้ว 90% รอไม่เกิน {minText(s.wipAgeP90)} · เกณฑ์ {s.target}
+                90% รอไม่เกิน {minText(s.wipAgeP90)} · เกณฑ์ {s.target}
               </div>
               <div className="text-xs text-slate-600">
                 {d.hasDone ? (

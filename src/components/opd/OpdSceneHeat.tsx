@@ -46,7 +46,7 @@ const RIBBON_Y = 0.13;
  * Corridor pillars (doctor / exam) stand on the floor further back, so their
  * labels go higher, into the line of the doctor-queue label, not the signs.
  */
-const LABEL_MIN_Y = { wall: 5.4, floor: 7.2 };
+const LABEL_MIN_Y = { wall: 5.4, floor: 8.8 };
 
 type P = [number, number];
 
@@ -80,10 +80,10 @@ function routeOf(e: SceneFlowEdge, a: P, b: P, lane: number, site: HeatSite): P[
   return [a, [a[0], zl], [b[0], zl], b];
 }
 
-function HeatLabel({ position, children }: { position: [number, number, number]; children: ReactNode }) {
+function HeatLabel({ position, front = false, children }: { position: [number, number, number]; front?: boolean; children: ReactNode }) {
   const portal = useContext(LabelPortal) ?? undefined;
   return (
-    <Html portal={portal} position={position} center zIndexRange={[16, 0]}>
+    <Html portal={portal} position={position} center zIndexRange={front ? [40, 17] : [16, 0]}>
       {children}
     </Html>
   );
@@ -156,7 +156,7 @@ function Pillar({
           <meshBasicMaterial color={color} />
         </mesh>
       ) : null}
-      <HeatLabel position={[0, labelY, 0]}>
+      <HeatLabel position={[0, labelY, 0]} front={pulse}>
         <button
           type="button"
           onClick={() => onSelect?.(s.key)}
