@@ -58,9 +58,12 @@ export const VISITS_PLAN = visitsPlan(1, [
 /**
  * STD_SQL of scripts/lib/hosxp-opd-std.mjs (the province's standard query, db/022; one day):
  * exactly one lookup each in lab_head (lh), xray_head (xh, by its primary key vn), opitemrece (r),
- * ovst_service_time (t) and rx_dispenser_detail (x), all by the visit.
+ * ovst_service_time (t) and rx_dispenser_detail (x), all by the visit. db/025 adds exactly one lookup
+ * in prscrpt_delivery (pd, by its unique index on vn: eq_ref, EXPLAIN checked 2026-12-21 on 2026-12-10);
+ * the one opitemrece lookup (r) now returns the drug item and the special investigation together.
  */
 export const STD_PLAN = visitsPlan(1, [
+  { tables: ["pd"], min: 1, max: 1, types: ["eq_ref", "ref"] },
   { tables: ["lh"], min: 1, max: 1 },
   { tables: ["xh"], min: 1, max: 1 },
   { tables: ["r"], min: 1, max: 1, types: ["ref"] },

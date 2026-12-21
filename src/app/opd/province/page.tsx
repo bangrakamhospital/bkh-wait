@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { getOpdProvince } from "@/lib/opd/province";
 import type { ProvinceResult } from "@/lib/opd/province-types";
 import { OpdTabs } from "@/components/opd/OpdTabs";
-import { ProvinceView } from "@/components/opd/province/ProvinceView";
+import { ProvinceModes, ProvinceView } from "@/components/opd/province/ProvinceView";
 import { fmtThaiDate } from "@/components/opd/history/historyFormat";
 import { EmptyState, ErrorState } from "@/components/ui";
 
@@ -24,11 +24,12 @@ async function load(params: Params): Promise<ProvinceResult | null> {
 
 export default async function OpdProvincePage({ searchParams }: { searchParams: Promise<Params> }) {
   const result = await load(await searchParams);
+  const unit = result?.status === "ok" ? (result.data.basis === "dep" ? "แผนก" : "สาขา") : result?.basis === "dep" ? "แผนก" : "สาขา";
   return (
     <>
       <OpdTabs active="province" />
       <div className="space-y-1">
-        <h1 className="text-base font-semibold">เวลารอคอยผู้ป่วยนอก (แยกตามแผนก)</h1>
+        <h1 className="text-base font-semibold">เวลารอคอยผู้ป่วยนอก (แยกตาม{unit})</h1>
         <p className="text-xs text-slate-500">
           {result?.status === "ok"
             ? `ข้อมูลถึงวันที่ ${fmtThaiDate(result.data.lastDay)} (ไม่รวมวันนี้ ซึ่งยังไม่ปิดวัน)`
@@ -38,7 +39,10 @@ export default async function OpdProvincePage({ searchParams }: { searchParams: 
       {result === null ? (
         <ErrorState message="ไม่สามารถโหลดข้อมูลแบบจังหวัดได้ กรุณาลองใหม่อีกครั้ง" />
       ) : result.status === "empty" ? (
-        <EmptyState message={result.message} />
+        <>
+          <ProvinceModes mode={{ shift: result.shift, basis: result.basis, definition: result.definition }} />
+          <EmptyState message={result.message} />
+        </>
       ) : (
         <>
           {result.notice ? (
