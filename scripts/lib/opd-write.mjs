@@ -9,10 +9,13 @@
 // ONLY opd_std_day, opd_std_group and opd_std_department, under the same lock;
 // writeStdToday (db/023, today's provisional figures) ONLY opd_std_today_day,
 // opd_std_today_group and opd_std_department; writeBottleneck (db/024, the
-// bottleneck of today) ONLY opd_bottleneck_day / _stage / _hourly.
+// bottleneck of today) ONLY opd_bottleneck_day / _stage / _hourly. With
+// `spclty` (db/025) writeStdDay also writes opd_std_spclty_day / _group and
+// opd_std_spclty, writeStdToday opd_std_today_spclty_day / _group and
+// opd_std_spclty, in the same transaction.
 
 import { clinicGroupsOf, emptySteps, isCounted, LAB_SEGMENTS, waitStats } from "./hosxp-opd.mjs";
-import { STD_MEASURES } from "./hosxp-opd-std.mjs";
+import { SPCLTY_MEASURES, STD_MEASURES } from "./hosxp-opd-std.mjs";
 
 /** Segments of opd_daily_lab (db/020) in column order: the lab ones, then xray. */
 const TAT_KEYS = [...LAB_SEGMENTS, "xray"];
@@ -394,13 +397,29 @@ export async function hasStdTables(client) {
   return res.rows[0]?.ok === true;
 }
 
-/** Days of from..to (inclusive) that have no opd_std_day row, oldest first. Read-only. */
-export async function missingStdDays(client, from, to) {
+/** Whether db/025 is applied (the spclty figures of the แบบจังหวัด tab; nothing is written for them before). */
+export async function hasSpcltyTables(client) {
+  const res = await client.query("SELECT to_regclass('wait.opd_std_spclty_day') IS NOT NULL AS ok");
+  return res.rows[0]?.ok === true;
+}
+
+/**
+ * Days of from..to (inclusive) that have no opd_std_day row, oldest first;
+ * withSpclty (db/025 applied): also the days computed before db/025 (no
+ * opd_std_spclty_day row), so the worker and the backfill fill them. Read-only.
+ */
+export async function missingStdDays(client, from, to, withSpclty = false) {
   const res = await client.query(
-    `SELECT d::date::text AS d
-       FROM generate_series($1::date, $2::date, interval '1 day') AS d
-      WHERE NOT EXISTS (SELECT 1 FROM opd_std_day s WHERE s.visit_date = d::date)
-      ORDER BY 1`,
+    withSpclty
+      ? `SELECT d::date::text AS d
+           FROM generate_series($1::date, $2::date, interval '1 day') AS d
+          WHERE NOT EXISTS (SELECT 1 FROM opd_std_day s WHERE s.visit_date = d::date)
+             OR NOT EXISTS (SELECT 1 FROM opd_std_spclty_day s WHERE s.visit_date = d::date)
+          ORDER BY 1`
+      : `SELECT d::date::text AS d
+           FROM generate_series($1::date, $2::date, interval '1 day') AS d
+          WHERE NOT EXISTS (SELECT 1 FROM opd_std_day s WHERE s.visit_date = d::date)
+          ORDER BY 1`,
     [from, to],
   );
   return res.rows.map((r) => r.d);
@@ -411,18 +430,37 @@ export async function missingStdDays(client, from, to) {
  * its opd_std_group rows (aggregateStd of the day's visits) and the names of the
  * departments (fetchStdDepartments). ovstVisits = COUNT(*) FROM ovst of the
  * day, which must equal agg.read (the caller checks: a bad read is never
- * written). Must run inside a transaction that holds LOCK_KEY.
+ * written). spclty (db/025, only when hasSpcltyTables): { agg:
+ * aggregateStdSpclty() of the same visits, names: fetchStdLookups().spclties }
+ * -> also opd_std_spclty_day / _group and the names; null = not written (the
+ * day then stays "missing" for missingStdDays(..., true)). Must run inside a
+ * transaction that holds LOCK_KEY.
  */
-export async function writeStdDay(client, day, agg, departments, ovstVisits, source) {
+export async function writeStdDay(client, day, agg, departments, ovstVisits, source, spclty = null) {
   if (agg.read !== ovstVisits) throw new Error("writeStdDay: the visits read differ from COUNT(*) of ovst");
+  if (spclty && spclty.agg.read !== agg.read) throw new Error("writeStdDay: the spclty figures are not of the same visits");
   await writeStdNames(client, departments);
+  // cascades to opd_std_group and (db/025) opd_std_spclty_day / _group
   await client.query("DELETE FROM opd_std_day WHERE visit_date = $1::date", [day]);
   await client.query(
     "INSERT INTO opd_std_day (visit_date, ovst_visits, included, computed_at, source) VALUES ($1::date, $2, $3, now(), $4)",
     [day, ovstVisits, agg.included, source],
   );
-  return insertStdGroups(client, "opd_std_group", day, agg.groups);
+  const n = await insertStdGroups(client, "opd_std_group", day, agg.groups);
+  if (spclty) {
+    await writeSpcltyNames(client, spclty.names);
+    await client.query("INSERT INTO opd_std_spclty_day (visit_date, included, admitted, computed_at) VALUES ($1::date, $2, $3, now())", [
+      day,
+      spclty.agg.included,
+      admittedOf(spclty.agg),
+    ]);
+    await insertSpcltyGroups(client, "opd_std_spclty_group", day, spclty.agg.groups);
+  }
+  return n;
 }
+
+/** Included visits admitted from the visit (the sum over the groups). */
+const admittedOf = (agg) => agg.groups.reduce((n, g) => n + (g.admitted ? g.visits : 0), 0);
 
 /** Whether db/023 is applied (today's figures of /opd; the worker skips them before). */
 export async function hasStdTodayTables(client) {
@@ -436,14 +474,25 @@ export async function hasStdTodayTables(client) {
  * and the department names. closed = included visits with ovstost '99'.
  * Must run inside a transaction that holds LOCK_KEY.
  */
-export async function writeStdToday(client, day, agg, departments, closed) {
+export async function writeStdToday(client, day, agg, departments, closed, spclty = null) {
   await writeStdNames(client, departments);
+  // cascades to opd_std_today_group and (db/025) opd_std_today_spclty_day / _group
   await client.query("DELETE FROM opd_std_today_day");
   await client.query(
     "INSERT INTO opd_std_today_day (visit_date, ovst_visits, included, closed, computed_at) VALUES ($1::date, $2, $3, $4, now())",
     [day, agg.read, agg.included, closed],
   );
-  return insertStdGroups(client, "opd_std_today_group", day, agg.groups);
+  const n = await insertStdGroups(client, "opd_std_today_group", day, agg.groups);
+  // db/025: spclty = { agg: aggregateStdSpclty(visits.map(stdVisitToday)), names }
+  if (spclty) {
+    await writeSpcltyNames(client, spclty.names);
+    await client.query(
+      "INSERT INTO opd_std_today_spclty_day (visit_date, included, admitted, closed, computed_at) VALUES ($1::date, $2, $3, $4, now())",
+      [day, spclty.agg.included, admittedOf(spclty.agg), spclty.agg.closed],
+    );
+    await insertSpcltyGroups(client, "opd_std_today_spclty_group", day, spclty.agg.groups);
+  }
+  return n;
 }
 
 const STD_CODE_OK = /^[0-9A-Za-z]{1,3}$/;
@@ -487,6 +536,64 @@ async function insertStdGroups(client, table, day, groups) {
       g.map((x) => x.appt),
       g.map((x) => x.labXray),
       g.map((x) => x.offsite),
+      g.map((x) => x.visits),
+      ...arrays,
+    ],
+  );
+  return g.length;
+}
+
+/** Upserts the spclty names (db/025; only changed ones are touched). */
+async function writeSpcltyNames(client, names) {
+  const list = [...names].filter(([c]) => STD_CODE_OK.test(c));
+  if (list.length > 0) {
+    await client.query(
+      `INSERT INTO opd_std_spclty (spclty, name, updated_at)
+       SELECT x.c, x.n, now() FROM unnest($1::text[], $2::text[]) AS x(c, n)
+       ON CONFLICT (spclty) DO UPDATE SET name = EXCLUDED.name, updated_at = now()
+         WHERE opd_std_spclty.name IS DISTINCT FROM EXCLUDED.name`,
+      [list.map(([c]) => c), list.map(([, n]) => n.slice(0, 200))],
+    );
+  }
+}
+
+/** Column prefix per measure of SPCLTY_MEASURES (hosxp-opd-std.mjs), db/025. */
+const SPCLTY_PREFIX = {
+  screen: "screen",
+  doctor: "doctor",
+  drug: "drug",
+  total: "total",
+  screenTime: "screen_time",
+  doctorTime: "doctor_time",
+  drugM: "drug_m",
+  totalM: "total_m",
+};
+
+/** Inserts the groups of aggregateStdSpclty into opd_std_spclty_group or opd_std_today_spclty_group (db/025). */
+export async function insertSpcltyGroups(client, table, day, groups) {
+  if (table !== "opd_std_spclty_group" && table !== "opd_std_today_spclty_group") throw new Error("insertSpcltyGroups: unknown table");
+  const g = groups.filter((x) => STD_CODE_OK.test(x.spclty));
+  if (g.length !== groups.length) throw new Error(`${table}: a spclty code is not 1-3 letters / digits`);
+  if (g.length === 0) return 0;
+  const cols = SPCLTY_MEASURES.flatMap((m) => ["n", "sec", "neg"].map((x) => `${SPCLTY_PREFIX[m]}_${x}`));
+  const arrays = SPCLTY_MEASURES.flatMap((m) => ["n", "sec", "neg"].map((x) => g.map((r) => r[m][x])));
+  const types = SPCLTY_MEASURES.flatMap(() => ["int[]", "bigint[]", "int[]"]);
+  const first = 10; // $1 day, $2..$9 the dimensions and visits
+  await client.query(
+    `INSERT INTO ${table} (visit_date, period, spclty, appt, lab_xray, special, admitted, delivery, visits, ${cols.join(", ")})
+     SELECT $1::date, x.p, x.s, x.a, x.l, x.sp, x.ad, x.dl, x.v, ${cols.map((c) => `x.${c}`).join(", ")}
+       FROM unnest($2::text[], $3::text[], $4::boolean[], $5::boolean[], $6::boolean[], $7::boolean[], $8::boolean[], $9::int[],
+                   ${types.map((t, i) => `$${i + first}::${t}`).join(", ")})
+            AS x(p, s, a, l, sp, ad, dl, v, ${cols.join(", ")})`,
+    [
+      day,
+      g.map((x) => x.period),
+      g.map((x) => x.spclty),
+      g.map((x) => x.appt),
+      g.map((x) => x.labXray),
+      g.map((x) => x.special),
+      g.map((x) => x.admitted),
+      g.map((x) => x.delivery),
       g.map((x) => x.visits),
       ...arrays,
     ],

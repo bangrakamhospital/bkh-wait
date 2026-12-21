@@ -121,7 +121,10 @@
 //
 // Province standard only (--province-std-only, README "Upgrade notes for 022"):
 // - Days: every day of --from..--to (before today) without an opd_std_day
-//   row; --redo: every day of the range (replaced). They do not depend on
+//   row (with db/025 also those without an opd_std_spclty_day row: days
+//   computed before 025, README "Upgrade notes for 025"); --redo: every day
+//   of the range (replaced). With db/025 the spclty figures (db/025,
+//   aggregateStdSpclty of the same visits) are written with the day. They do not depend on
 //   opd_daily. A day without any visit is written too (no groups).
 // - Per day: EXPLAIN check of the standard query (plan-check.mjs STD_PLAN),
 //   then the query (one row per visit, no VN / HN) and COUNT(*) of ovst;
@@ -156,10 +159,11 @@ import {
   STEP_KEYS,
   stepStats,
 } from "./lib/hosxp-opd.mjs";
-import { aggregateStd, checkStdPlan, fetchStdDepartments, fetchStdVisits, stdText } from "./lib/hosxp-opd-std.mjs";
+import { aggregateStd, aggregateStdSpclty, checkStdPlan, fetchStdLookups, fetchStdVisits, stdText } from "./lib/hosxp-opd-std.mjs";
 import {
   clinicSetOf,
   dayRows,
+  hasSpcltyTables,
   hasStdTables,
   LOCK_KEY,
   missingStdDays,
@@ -695,9 +699,9 @@ async function runStepsOnly(opts, deps) {
  * --province-std-only (header "Province standard only"): one day, one transaction.
  * -> "written"; throws LOCK_BUSY after LOCK_TRIES.
  */
-export function writeStdOne(client, day, agg, departments, ovst, sleep) {
+export function writeStdOne(client, day, agg, departments, ovst, sleep, spclty = null) {
   return underLock(client, sleep, async () => {
-    await writeStdDay(client, day, agg, departments, ovst, "backfill");
+    await writeStdDay(client, day, agg, departments, ovst, "backfill", spclty);
     return { commit: true, result: "written" };
   });
 }
@@ -726,10 +730,12 @@ async function runStdOnly(opts, deps) {
     if (officeNow()) throw new UsageError("refused: Mon-Fri 07:00-17:00 (Asia/Bangkok) needs --allow-office-hours");
 
     stage = "pg";
-    const { today, missing } = await withPg(deps, async (client) => {
+    const { today, missing, spclty } = await withPg(deps, async (client) => {
       if (!(await hasStdTables(client))) throw new UsageError("refused: migration 022 (province standard query) is not applied");
       const d = (await client.query("SELECT current_date::text AS d")).rows[0].d;
-      return { today: d, missing: new Set(await missingStdDays(client, opts.from, opts.to)) };
+      // db/025: days computed before it (no spclty figures) are missing too
+      const withSpclty = await hasSpcltyTables(client);
+      return { today: d, missing: new Set(await missingStdDays(client, opts.from, opts.to, withSpclty)), spclty: withSpclty };
     });
     if (opts.to >= today) throw new UsageError("--to must be before today (PostgreSQL clock)");
     const days = [];
@@ -776,7 +782,7 @@ async function runStdOnly(opts, deps) {
       return 1;
     }
     deps.log(`preflight ok: ${days.length} day(s)`);
-    const departments = await fetchStdDepartments(his);
+    const { departments, spclties } = await fetchStdLookups(his);
 
     for (const day of days) {
       if (officeNow()) {
@@ -804,16 +810,17 @@ async function runStdOnly(opts, deps) {
       }
       stage = "compute";
       const agg = aggregateStd(visits, departments);
+      const sp = spclty ? { agg: aggregateStdSpclty(visits, spclties), names: spclties } : null;
       let result = "would write";
       if (visits.length !== ovst) {
         result = "check";
         checks.push(`${day} COUNT_MISMATCH (read=${visits.length} ovst=${ovst})`);
       } else if (!opts.dryRun) {
         stage = "pg";
-        result = await withPg(deps, (client) => writeStdOne(client, day, agg, departments, ovst, deps.sleep));
+        result = await withPg(deps, (client) => writeStdOne(client, day, agg, departments, ovst, deps.sleep, sp));
       }
       if (result !== "check") count.done += 1;
-      deps.log(`${day} standard ${result}: ovst=${ovst} ${stdText(agg)}; read=${Math.round(readMs)} ms`);
+      deps.log(`${day} standard ${result}: ovst=${ovst} ${stdText(agg)}${sp ? ` spclty included=${sp.agg.included}` : ""}; read=${Math.round(readMs)} ms`);
       at = null;
       if (day < days.at(-1)) await deps.sleep(PAUSE_MS);
     }

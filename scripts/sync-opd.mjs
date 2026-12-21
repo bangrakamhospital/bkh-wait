@@ -139,6 +139,14 @@
 // transaction: a failed read or write is a WARNING, the board is written
 // as usual. Never written to opd_std_day / opd_std_group (closed days only).
 //
+// Spclty figures (db/025, the แบบจังหวัด tab "แบ่งตาม สาขา"): with db/025 the
+// same reads (no extra HOSxP query: the spclty names come with the
+// departments) are also grouped by ovst.spclty (aggregateStdSpclty) and
+// written in the same transaction as the day / today above. A day computed
+// before db/025 counts as missing for the catch-up, so the last
+// STD_CATCHUP_DAYS days are recomputed by themselves; older days:
+// backfill-opd.mjs --province-std-only.
+//
 // Bottleneck of today (db/024, "คอขวดวันนี้" of /opd): with db/024 every
 // non-dry run that read today's standard rows (above) also joins them in
 // memory with today's visits of the board (scripts/lib/opd-bottleneck.mjs:
@@ -181,18 +189,21 @@ import {
 } from "./lib/hosxp-opd.mjs";
 import {
   aggregateStd,
+  aggregateStdSpclty,
   aggregateStdToday,
   checkStdPlan,
-  fetchStdDepartments,
+  fetchStdLookups,
   fetchStdVisits,
   stdText,
   stdTotals,
+  stdVisitToday,
 } from "./lib/hosxp-opd-std.mjs";
 import { aggregateBottleneck, bottleneckText } from "./lib/opd-bottleneck.mjs";
 import {
   clinicSetOf,
   dayRows,
   hasBottleneckTables,
+  hasSpcltyTables,
   hasStdTables,
   hasStdTodayTables,
   LOCK_KEY,
@@ -714,15 +725,17 @@ async function readPgState(client) {
   }
   // the province's standard query (db/022): the newest days without figures, before today (PostgreSQL clock)
   let stdDays = [];
+  // db/025: the spclty figures are written with them (days computed before 025 count as missing)
+  const spclty = (await hasStdTables(client)) && (await hasSpcltyTables(client));
   if (await hasStdTables(client)) {
     const todayPg = (await client.query("SELECT current_date::text AS d")).rows[0].d;
-    stdDays = (await missingStdDays(client, addDays(todayPg, -STD_CATCHUP_DAYS), addDays(todayPg, -1))).slice(-STD_DAYS_PER_RUN);
+    stdDays = (await missingStdDays(client, addDays(todayPg, -STD_CATCHUP_DAYS), addDays(todayPg, -1), spclty)).slice(-STD_DAYS_PER_RUN);
   }
   // today's provisional figures (db/023)
   const stdToday = await hasStdTodayTables(client);
   // the bottleneck of today (db/024): needs today's standard rows (db/023)
   const bottleneck = stdToday && (await hasBottleneckTables(client));
-  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays, stdToday, bottleneck };
+  return { openDays: open.rows.map((x) => x.d), routesStored, backfillDays, resegmentDays, restepsDays, stdDays, stdToday, spclty, bottleneck };
 }
 
 /**
@@ -733,27 +746,31 @@ async function readPgState(client) {
  * (60, 120, 240, 360 min). A day whose visits read differ from COUNT(*) of
  * ovst is skipped (a later run tries it again). withToday: also HOSxP's
  * today first (db/023, aggregateStdToday; no COUNT(*) check: visits arrive
- * between two reads).
- * -> { days: [{ day, agg, ovst }], today: { day, agg } | null, departments, skipped: [text], failed }
+ * between two reads). withSpclty (db/025): each day and today also get
+ * `spclty` = { agg: aggregateStdSpclty, names } from the SAME visits (no
+ * extra HOSxP query: the names come with the departments, fetchStdLookups).
+ * -> { days: [{ day, agg, ovst, spclty }], today: { day, agg, spclty } | null, departments, skipped: [text], failed }
  */
-async function readStd(his, days, hisToday, withToday) {
+async function readStd(his, days, hisToday, withToday, withSpclty) {
   const out = { days: [], today: null, departments: new Map(), skipped: [], failed: null };
   const todo = days.filter((d) => d < hisToday);
   if (todo.length === 0 && !withToday) return out;
   try {
-    out.departments = await fetchStdDepartments(his);
+    const lookups = await fetchStdLookups(his);
+    out.departments = lookups.departments;
+    const spcltyOf = (visits) => (withSpclty ? { agg: aggregateStdSpclty(visits, lookups.spclties), names: lookups.spclties } : null);
     if (withToday) {
       await checkStdPlan(his, hisToday);
       const visits = await fetchStdVisits(his, hisToday);
       // visits: raw rows, kept in memory for the bottleneck (db/024) only
-      out.today = { day: hisToday, agg: aggregateStdToday(visits, out.departments), visits };
+      out.today = { day: hisToday, agg: aggregateStdToday(visits, out.departments), spclty: spcltyOf(visits.map(stdVisitToday)), visits };
     }
     for (const day of todo) {
       await checkStdPlan(his, day);
       const visits = await fetchStdVisits(his, day);
       const ovst = await fetchVisitCount(his, day);
       if (visits.length !== ovst) out.skipped.push(`${day} COUNT_MISMATCH (read=${visits.length} ovst=${ovst})`);
-      else out.days.push({ day, agg: aggregateStd(visits, out.departments), ovst });
+      else out.days.push({ day, agg: aggregateStd(visits, out.departments), ovst, spclty: spcltyOf(visits) });
     }
   } catch (err) {
     out.failed = err instanceof SyncError ? err.code : `HIS_${errCode(err)}`;
@@ -771,8 +788,10 @@ async function readStdDry(his, day) {
     const visits = await fetchStdVisits(his, day);
     const ms = Math.round(performance.now() - t0);
     const ovst = await fetchVisitCount(his, day);
-    const departments = await fetchStdDepartments(his);
+    const { departments, spclties } = await fetchStdLookups(his);
     const agg = aggregateStd(visits, departments);
+    // db/025: hospital totals of the spclty grouping (manual: admitted out)
+    const sp = aggregateStdSpclty(visits, spclties);
     // db/023: what /opd shows for the day (drug and total only of closed visits)
     const prov = aggregateStdToday(visits, departments);
     const result = {
@@ -783,6 +802,7 @@ async function readStdDry(his, day) {
       ...stdTotals(agg),
       text: stdText(agg),
       today: { closed: prov.closed, ...stdTotals(prov), text: stdText(prov) },
+      spclty: { included: sp.included, groups: sp.groups.length, admitted: sp.groups.reduce((n, g) => n + (g.admitted ? g.visits : 0), 0) },
     };
     // the raw rows for the bottleneck (db/024) of a live dry run; non-enumerable: never printed
     Object.defineProperty(result, "visits", { value: visits, enumerable: false });
@@ -997,12 +1017,12 @@ async function writePg(client, h, s, startedAt) {
   let stepsLeftOut = 0;
   for (const c of s.restep) stepsLeftOut += await writeSteps(client, c.day, c.rows, c.groups, c.lab);
   await writeDay(client, h.today, s.today, false);
-  for (const x of h.std?.days ?? []) await writeStdDay(client, x.day, x.agg, h.std.departments, x.ovst, "sync");
+  for (const x of h.std?.days ?? []) await writeStdDay(client, x.day, x.agg, h.std.departments, x.ovst, "sync", x.spclty);
   // db/023: today's provisional figures; a failed write never fails the board
   if (h.std?.today) {
     await client.query("SAVEPOINT std_today");
     try {
-      await writeStdToday(client, h.std.today.day, h.std.today.agg, h.std.departments, h.std.today.agg.closed);
+      await writeStdToday(client, h.std.today.day, h.std.today.agg, h.std.departments, h.std.today.agg.closed, h.std.today.spclty);
       await client.query("RELEASE SAVEPOINT std_today");
     } catch (err) {
       await client.query("ROLLBACK TO SAVEPOINT std_today");
@@ -1155,7 +1175,7 @@ async function main() {
       stage = "his";
       if (g.ok) {
         stdGuard = true;
-        h.std = await readStd(his, pgState.stdDays, h.clock.today, pgState.stdToday);
+        h.std = await readStd(his, pgState.stdDays, h.clock.today, pgState.stdToday, pgState.spclty);
         stdFailed = Boolean(h.std.failed);
       }
     }

@@ -48,6 +48,33 @@
 // soon as their times exist. After the day is closed, the finalized figures
 // (opd_std_day) are the province's numbers; today's are provisional.
 //
+// Manual (db/025, the แบบจังหวัด tab "แบ่งตาม สาขา"): the province's manual of
+// datacenter.plkhealth.go.th/opd-wait sends one row per hospital, record
+// date, opd_code (2-digit ovst.spclty) and patient_group A1-A4 / W1-W4
+// (A = appointment, W = walk-in; 1 = before 12:00 without an extra test,
+// 2 = after 12:00 without, 3 = before 12:00 with LAB / X-RAY / special
+// investigation, 4 = after 12:00 with). The same per-visit query also gives
+//   spclty    ovst.spclty (counted when it is a code of the spclty table,
+//             as the province's query joins spclty; ~3 visits a fortnight
+//             have none)
+//   admitted  ovst.an <> '' (admitted from this visit: the manual leaves
+//             same-day admissions out; the province's txt query does not)
+//   delivery  a prscrpt_delivery row of the vn (drug sent by post / health
+//             rider; any status): the manual counts its drug wait as 0, so
+//             drugM / totalM use rx = end_doctor for those visits
+//   special   ASSUMPTION: an opitemrece row of the vn with income '09'
+//             (SPECIAL_INCOME, "ค่าตรวจวินิจฉัยโดยวิธีพิเศษอื่นๆ", e.g. EKG,
+//             ultrasound), the rule of db/019; the manual's "extra test"
+//             = lab_xray OR special
+// All four are stored as dimensions (aggregateStdSpclty), so the reader
+// computes both definitions from the same rows: "ตามคู่มือ" (admitted out,
+// drugM / totalM, extra = lab_xray OR special) and "ตาม query" (every
+// visit, drug / total, extra = lab_xray). The opitemrece lookup now returns
+// drug item and special together (one lookup, as before); prscrpt_delivery
+// is one more lookup by its unique vn (eq_ref, STD_PLAN "pd", EXPLAIN
+// checked 2026-12-21). The spclty names come with the kskdepartment names
+// in one small read (fetchStdLookups).
+//
 // Query shape (header "Query shape" of hosxp-opd.mjs, plan check STD_PLAN in
 // plan-check.mjs): no derived table and no GROUP BY over joins; every visit
 // of ONE day looks up its own rows by vn in correlated subqueries (one per
@@ -57,6 +84,7 @@
 // kskdepartment (fetchStdDepartments).
 
 import { SyncError } from "./hosxp.mjs";
+import { SPECIAL_INCOME } from "./hosxp-opd.mjs";
 import { planProblem, STD_PLAN } from "./plan-check.mjs";
 
 /**
@@ -68,16 +96,17 @@ import { planProblem, STD_PLAN } from "./plan-check.mjs";
  */
 export const STD_MEASURES = ["screen", "doctor", "drug", "total", "screenTime", "doctorTime"];
 
-const STD_SQL = `SELECT o.vn, o.main_dep,
+const STD_SQL = `SELECT o.vn, o.main_dep, o.spclty,
             o.vsttime < '12:00:00' AS am,
             o.ovstist = '02' AS appt,
             o.ovstost = '99' AS closed,
             COALESCE(o.at_hospital, '') = BINARY 'N' AS offsite,
+            COALESCE(o.an, '') <> '' AS admitted,
+            EXISTS (SELECT 1 FROM prscrpt_delivery pd WHERE pd.vn = o.vn) AS delivery,
             (o.vn > 0 AND (EXISTS (SELECT 1 FROM lab_head lh WHERE lh.vn = o.vn)
                            OR EXISTS (SELECT 1 FROM xray_head xh WHERE xh.vn = o.vn))) AS lab_xray,
-            CASE WHEN o.ovstost = '99' THEN
-              (SELECT MAX(r.icode LIKE '1%') FROM opitemrece r WHERE r.vn = o.vn)
-            END AS drug,
+            (SELECT CONCAT(COALESCE(MAX(r.icode LIKE '1%'), ''), '|', COALESCE(MAX(r.income = :specialIncome), 0))
+               FROM opitemrece r WHERE r.vn = o.vn) AS items,
             (SELECT CONCAT(
                       COALESCE(TIME_TO_SEC(COALESCE(MIN(CASE WHEN t.ovst_service_time_type_code LIKE 'OPD-NEW-VISIT%'
                                                              THEN t.service_end_datetime END),
@@ -97,7 +126,7 @@ const STD_SQL = `SELECT o.vn, o.main_dep,
        FROM ovst o
       WHERE o.vstdate = :d`;
 
-const stdParams = (date) => ({ d: date });
+const stdParams = (date) => ({ d: date, specialIncome: SPECIAL_INCOME });
 
 const num = (v) => Number(v ?? 0);
 const code = (v) => (v === null || v === undefined ? "" : String(v).trim());
@@ -122,13 +151,31 @@ export async function checkStdPlan(his, date) {
  * (k.depcode <> '').
  */
 export async function fetchStdDepartments(his) {
-  const rows = await his.query("SELECT depcode, department FROM kskdepartment");
-  const out = new Map();
+  return (await fetchStdLookups(his)).departments;
+}
+
+/**
+ * Both name lists of the standard query in ONE small read (db/025: the
+ * same number of HOSxP queries per run as before):
+ *   departments  kskdepartment depcode -> department (as fetchStdDepartments)
+ *   spclties     spclty spclty -> name (the province's opd_name of the
+ *                แบบจังหวัด manual, opd_code = the 2-digit spclty)
+ * Empty codes left out (the province's spclty <> '').
+ */
+export async function fetchStdLookups(his) {
+  const rows = await his.query(
+    `SELECT 'd' AS k, depcode AS c, department AS label FROM kskdepartment
+     UNION ALL
+     SELECT 's', spclty, name FROM spclty`,
+  );
+  const departments = new Map();
+  const spclties = new Map();
   for (const r of rows) {
-    const c = code(r.depcode);
-    if (c) out.set(c, String(r.department ?? "").trim() || c);
+    const c = code(r.c);
+    if (!c) continue;
+    (r.k === "s" ? spclties : departments).set(c, String(r.label ?? "").trim() || c);
   }
-  return out;
+  return { departments, spclties };
 }
 
 /**
@@ -170,28 +217,42 @@ export function stdMetrics({ nv = null, bs = null, es = null, bd = null, ed = nu
  */
 export function stdVisit(r) {
   const [nv, bs, es, bd, ed] = String(r.st ?? "").split("|").map(sec);
-  const hasDrug = num(r.drug) === 1;
+  const [drugItem, specialItem] = String(r.items ?? "").split("|");
+  const closed = num(r.closed) === 1;
+  // the province's CASE: a drug only of a closed visit (ovstost '99')
+  const hasDrug = closed && drugItem === "1";
   const rx = hasDrug ? sec(r.rx_sec) : (ed ?? null);
+  const delivery = num(r.delivery) === 1;
+  const m = stdMetrics({ nv, bs, es, bd, ed, rx });
+  // the manual (header "Manual"): drug sent by post / rider = no wait for the drug
+  const manual = delivery ? stdMetrics({ nv, bs, es, bd, ed, rx: ed ?? null }) : m;
   return {
     vn: code(r.vn),
     hasDrug,
     times: { nv: nv ?? null, bs: bs ?? null, es: es ?? null, bd: bd ?? null, ed: ed ?? null, rx },
     mainDep: code(r.main_dep),
+    spclty: code(r.spclty),
     am: num(r.am) === 1,
     appt: num(r.appt) === 1,
     labXray: num(r.lab_xray) === 1,
+    special: specialItem === "1",
+    admitted: num(r.admitted) === 1,
+    delivery,
     offsite: num(r.offsite) === 1,
-    closed: num(r.closed) === 1,
-    ...stdMetrics({ nv, bs, es, bd, ed, rx }),
+    closed,
+    ...m,
+    drugM: manual.drug,
+    totalM: manual.total,
   };
 }
 
 /**
- * Today (db/023): a visit of stdVisit() with drug and total left out (null)
- * while the visit is not closed yet (header "Today"); else unchanged.
+ * Today (db/023, db/025): a visit of stdVisit() with drug and total (both
+ * variants) left out (null) while the visit is not closed yet (header
+ * "Today"); else unchanged.
  */
 export function stdVisitToday(v) {
-  return v.closed ? v : { ...v, drug: null, total: null };
+  return v.closed ? v : { ...v, drug: null, total: null, drugM: null, totalM: null };
 }
 
 const emptyMeasure = () => ({ n: 0, sec: 0, neg: 0 });
@@ -240,6 +301,59 @@ export function aggregateStdToday(visits, departments) {
   const agg = aggregateStd(visits.map(stdVisitToday), departments);
   const closed = visits.filter((v) => v.closed && v.mainDep && departments.has(v.mainDep)).length;
   return { ...agg, closed };
+}
+
+/**
+ * Measures of db/025 (opd_std_spclty_group), in column order: STD_MEASURES,
+ * then the manual's drug and total (drugM / totalM = drug_m / total_m: the
+ * drug sent by post or health rider counts 0 min, header "Manual").
+ */
+export const SPCLTY_MEASURES = [...STD_MEASURES, "drugM", "totalM"];
+
+/** The dimensions of a group of db/025, in key and sort order. */
+const SPCLTY_FLAGS = ["appt", "labXray", "special", "admitted", "delivery"];
+
+/**
+ * db/025 (header "Manual"): the same visits grouped by spclty instead of
+ * main_dep. visits: fetchStdVisits() (stdVisitToday for today); spclties:
+ * fetchStdLookups().spclties. A visit counts when its ovst.spclty is a code
+ * of the spclty table (the province's join and spclty <> ''); admitted
+ * visits, the special investigation and the delivery are dimensions (the
+ * reader chooses the definition).
+ * -> { read, included, closed, groups: [{ period, spclty, appt, labXray, special,
+ *      admitted, delivery, visits, <SPCLTY_MEASURES>: { n, sec, neg } }] }
+ */
+export function aggregateStdSpclty(visits, spclties) {
+  const map = new Map();
+  let included = 0;
+  let closed = 0;
+  for (const v of visits) {
+    if (!v.spclty || !spclties.has(v.spclty)) continue;
+    included += 1;
+    if (v.closed) closed += 1;
+    const period = v.am ? "AM" : "PM";
+    const key = [period, v.spclty, ...SPCLTY_FLAGS.map((f) => (v[f] ? 1 : 0))].join("|");
+    let g = map.get(key);
+    if (!g) {
+      g = { period, spclty: v.spclty, visits: 0 };
+      for (const f of SPCLTY_FLAGS) g[f] = v[f] === true;
+      for (const m of SPCLTY_MEASURES) g[m] = emptyMeasure();
+      map.set(key, g);
+    }
+    g.visits += 1;
+    for (const m of SPCLTY_MEASURES) {
+      if (v[m] === null || v[m] === undefined) continue;
+      g[m].n += 1;
+      g[m].sec += v[m];
+      if (v[m] < 0) g[m].neg += 1;
+    }
+  }
+  const groups = [...map.values()].sort(
+    (a, b) =>
+      a.spclty.localeCompare(b.spclty) || a.period.localeCompare(b.period) ||
+      SPCLTY_FLAGS.reduce((d, f) => d || Number(a[f]) - Number(b[f]), 0),
+  );
+  return { read: visits.length, included, closed, groups };
 }
 
 /** Hospital totals of aggregateStd (logs and dry runs: no department figures). */

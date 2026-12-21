@@ -72,6 +72,8 @@ PostgreSQL bkh_wait.wait
    opd_std_day, opd_std_group     the province's standard query per day / department (db/022)
    opd_std_today_day / _group     the same for today so far, provisional (/opd, db/023)
    opd_bottleneck_day/_stage/_hourly  bottleneck of today: WIP / waits per point (/opd, db/024)
+   opd_std_spclty_day / _group    the same visits per spclty, A1-W4 (/opd/province, db/025)
+   opd_std_today_spclty_*         the same for today so far (db/025)
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
    his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
@@ -352,6 +354,36 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
 - After the upgrade: sign in with a `WAIT_USERS` admin (or an
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
+
+Upgrade notes for 025 (แบบจังหวัด tab by spclty, as the provincial dashboard):
+- Additive: tables `opd_std_spclty_day`, `opd_std_spclty_group`, `opd_std_spclty`,
+  `opd_std_today_spclty_day`, `opd_std_today_spclty_group` (app SELECT, sync SELECT /
+  INSERT / DELETE, names also UPDATE). Needs 022 and 023. The day rows reference
+  `opd_std_day` / `opd_std_today_day` (ON DELETE CASCADE): written in the same transaction.
+- HOSxP: the standard query now also selects `ovst.spclty`, `ovst.an` (admitted), one more
+  lookup in `prscrpt_delivery` by its unique vn (eq_ref, `STD_PLAN` "pd") and the special
+  investigation (opitemrece income '09') from the existing opitemrece lookup; the spclty
+  names come in the same small read as the department names. No extra query per run.
+  EXPLAIN checked 2026-12-21; a weekday read stays well under 0.1 s.
+- `/opd/province` now shows spclty rows by default (`?by=dep` = the old department rows),
+  groups A1-A4 / W1-W4, with two definitions: the province's manual (default: admitted
+  visits out, drug by post / rider = 0 min, extra test = LAB / X-RAY or special) or the
+  txt query (`?def=txt`). docs/opd-history.md "แท็บแบบจังหวัด".
+- Deploy: `npm run -s db:migrate -- --to 025`, then build and restart the app and the OPD
+  worker. Days computed before 025 count as missing: the worker recomputes the last 7 days
+  by itself (2 per run); older days with the backfill (outside office hours, dry run first;
+  without --redo it reads only the days that have no spclty figures yet):
+
+```bash
+cd /var/www/wait
+node --env-file=.env.sync scripts/backfill-opd.mjs --province-std-only --from=2025-10-01 --to=2025-10-31 --dry-run
+node --env-file=.env.sync scripts/backfill-opd.mjs --province-std-only --from=2025-10-01 --to=2025-10-31
+# month by month up to yesterday
+```
+
+- Check: `SELECT count(*) FROM wait.opd_std_day d WHERE NOT EXISTS (SELECT 1 FROM wait.opd_std_spclty_day s WHERE s.visit_date = d.visit_date)` (0 = all filled)
+- Rollback: an older build ignores the new tables (its STD_SQL works as before).
+- Tests: `npm test` (node:test, PGlite with every migration; synthetic data only).
 
 Upgrade notes for 024 (bottleneck of today on `/opd`, "คอขวดและเวลารอแต่ละจุด (วันนี้)"):
 - Additive: tables `opd_bottleneck_day`, `opd_bottleneck_stage`, `opd_bottleneck_hourly` (app
