@@ -7,7 +7,7 @@ import { before, describe, it } from "node:test";
 
 import { aggregateStd, aggregateStdSpclty, aggregateStdToday, stdVisit, stdVisitToday } from "../scripts/lib/hosxp-opd-std.mjs";
 import { hasSpcltyTables, missingStdDays, writeStdDay, writeStdToday } from "../scripts/lib/opd-write.mjs";
-import { buildProvinceRows, SPCLTY_NAMING, SPCLTY_SCHEME } from "../src/lib/opd/province-stats.ts";
+import { buildProvinceRows, SPCLTY_NAMING } from "../src/lib/opd/province-stats.ts";
 import { loadSpcltyDays, loadSpcltyNames, loadSpcltyRows } from "../src/lib/opd/std-read.ts";
 import { stdRow } from "./fixtures.mjs";
 import { migratedDb, pgClient, queryable } from "./pg.mjs";
@@ -78,9 +78,9 @@ describe("db/025 spclty figures", () => {
     assert.equal(left.n, 0);
   });
 
-  it("manual: admitted out, special counts as an extra test, delivered drug = 0 min", async () => {
-    const data = await loadSpcltyRows(queryable(db), DAY, DAY, "manual");
-    const view = buildProvinceRows(data, await loadSpcltyNames(queryable(db)), SPCLTY_SCHEME, SPCLTY_NAMING).all;
+  it("txt query: every visit, extra test = LAB / X-RAY only, drug as dispensed, five lines per spclty", async () => {
+    const data = await loadSpcltyRows(queryable(db), DAY, DAY);
+    const view = buildProvinceRows(data, await loadSpcltyNames(queryable(db)), undefined, SPCLTY_NAMING).all;
     assert.equal(view.total.name, "รวมทุกสาขา");
     assert.deepEqual(
       view.rows.map((r) => [r.key, r.name]),
@@ -90,22 +90,14 @@ describe("db/025 spclty figures", () => {
       ],
     );
     const med = view.rows[0].cells;
-    assert.equal(med.total.visits, 22, "6 + 6 + 5 + 5, admitted left out");
-    assert.equal(med.W1.visits, 11, "plain + delivered");
-    assert.equal(med.W3.visits, 11, "lab + special");
-    assert.equal(med.A1.visits, 0);
-    // W1: 6 x 30 min + 5 x 0 min (delivered) over 11
-    assert.equal(med.W1.measures.drug.avg, Math.round(((6 * 30) / 11) * 100) / 100);
-    assert.equal(view.rows[1].cells.W2.visits, 6, "ER after noon, walk-in");
-  });
-
-  it("txt: every visit, extra test = LAB / X-RAY only, drug as dispensed", async () => {
-    const data = await loadSpcltyRows(queryable(db), DAY, DAY, "txt");
-    const med = buildProvinceRows(data, new Map(), SPCLTY_SCHEME, SPCLTY_NAMING).all.rows[0].cells;
-    assert.equal(med.total.visits, 27);
-    assert.equal(med.W3.visits, 6);
-    assert.equal(med.W1.visits, 21);
-    assert.equal(med.W1.measures.drug.avg, 30);
+    assert.deepEqual(Object.keys(med), ["appt", "apptLx", "walkIn", "walkInLx", "total"]);
+    assert.equal(med.total.visits, 27, "admitted included");
+    assert.equal(med.walkInLx.visits, 6, "LAB / X-RAY only; the special investigation is ignored");
+    assert.equal(med.walkIn.visits, 21);
+    assert.equal(med.appt.visits, 0);
+    assert.equal(med.walkIn.measures.drug.avg, 30, "no delivery = 0 min");
+    assert.equal(view.rows[1].cells.walkIn.visits, 6, "ER is its own spclty");
+    assert.equal(view.total.cells.total.visits, 33);
   });
 
   it("keeps the small-cell suppression (1-4) and its partner rule", async () => {
@@ -115,28 +107,28 @@ describe("db/025 spclty figures", () => {
       ...many(6, { lab_xray: 1 }).map(stdVisit),
     ];
     const g = aggregateStdSpclty(small, spclties).groups;
-    // the groups as the reader sums them (manual: no admitted / delivery here)
+    // the groups as the reader sums them (txt query)
     const data = g.map((x) => ({
       dep_code: x.spclty,
       period: x.period,
       appt: x.appt,
-      lab_xray: x.labXray || x.special,
+      lab_xray: x.labXray,
       visits: x.visits,
       screen_n: x.screen.n,
       screen_sec: x.screen.sec,
       doctor_n: x.doctor.n,
       doctor_sec: x.doctor.sec,
-      drug_n: x.drugM.n,
-      drug_sec: x.drugM.sec,
-      total_n: x.totalM.n,
-      total_sec: x.totalM.sec,
+      drug_n: x.drug.n,
+      drug_sec: x.drug.sec,
+      total_n: x.total.n,
+      total_sec: x.total.sec,
       neg: 0,
     }));
-    const cells = buildProvinceRows(data, spclties, SPCLTY_SCHEME, SPCLTY_NAMING).all.rows[0].cells;
-    assert.equal(cells.A1.suppressed, true);
-    assert.equal(cells.A1.visits, null);
-    assert.equal(cells.W3.suppressed, true, "partner: the smallest other non-empty group");
-    assert.equal(cells.W1.visits, 8);
+    const cells = buildProvinceRows(data, spclties, undefined, SPCLTY_NAMING).all.rows[0].cells;
+    assert.equal(cells.appt.suppressed, true);
+    assert.equal(cells.appt.visits, null);
+    assert.equal(cells.walkInLx.suppressed, true, "partner: the smallest other non-empty group");
+    assert.equal(cells.walkIn.visits, 8);
     assert.equal(cells.total.visits, 17);
   });
 

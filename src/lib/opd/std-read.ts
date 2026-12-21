@@ -98,14 +98,10 @@ export async function loadStdNames(tx: Queryable): Promise<Map<string, string>> 
 
 // ---------------------------------------------------------------------------
 // db/025: the same visits by spclty (wait.opd_std_spclty_day / _group /
-// opd_std_spclty), the แบบจังหวัด tab "แบ่งตาม สาขา". Two definitions of
-// the same rows (scripts/lib/hosxp-opd-std.mjs header "Manual"):
-//   manual  the province's manual: admitted visits left out, drug / total
-//           with the drug sent by post / rider = 0 (drug_m / total_m), extra
-//           test = LAB / X-RAY or a special investigation
-//   txt     the province's txt query: every visit, drug / total, extra
-//           test = LAB / X-RAY
-// lab_xray of the ProvinceGroupRow = the definition's extra test.
+// opd_std_spclty), the แบบจังหวัด tab (/opd/province). Only the province's txt
+// query: every visit (admitted included, no delivery = 0), extra test =
+// LAB / X-RAY (have_lab_xray; the special investigation is ignored), drug /
+// total as the query.
 // ---------------------------------------------------------------------------
 
 export type SpcltyDefinition = "manual" | "txt";
@@ -126,29 +122,15 @@ export async function readSpcltyMeta(db: Queryable): Promise<StdMeta> {
   return { firstDay: row.first_day, lastDay: row.last_day, version: row.version };
 }
 
-const SPCLTY_SQL: Record<SpcltyDefinition, string> = {
-  manual: `SELECT g.spclty AS dep_code, g.period, g.appt, (g.lab_xray OR g.special) AS lab_xray,
-                  sum(g.visits)::int AS visits,
-                  sum(g.screen_n)::int AS screen_n, sum(g.screen_sec)::float8 AS screen_sec,
-                  sum(g.doctor_n)::int AS doctor_n, sum(g.doctor_sec)::float8 AS doctor_sec,
-                  sum(g.drug_m_n)::int AS drug_n, sum(g.drug_m_sec)::float8 AS drug_sec,
-                  sum(g.total_m_n)::int AS total_n, sum(g.total_m_sec)::float8 AS total_sec,
-                  sum(g.screen_neg + g.doctor_neg + g.drug_m_neg + g.total_m_neg)::int AS neg
-             FROM opd_std_spclty_group g
-             JOIN opd_std_spclty_day d ON d.visit_date = g.visit_date
-            WHERE g.visit_date BETWEEN $1::date AND $2::date
-              AND NOT g.admitted
-            GROUP BY 1, 2, 3, 4`,
-  txt: `SELECT g.spclty AS dep_code, g.period, g.appt, g.lab_xray, ${SUMS}
-          FROM opd_std_spclty_group g
-          JOIN opd_std_spclty_day d ON d.visit_date = g.visit_date
-         WHERE g.visit_date BETWEEN $1::date AND $2::date
-         GROUP BY 1, 2, 3, 4`,
-};
+const SPCLTY_SQL = `SELECT g.spclty AS dep_code, g.period, g.appt, g.lab_xray, ${SUMS}
+  FROM opd_std_spclty_group g
+  JOIN opd_std_spclty_day d ON d.visit_date = g.visit_date
+ WHERE g.visit_date BETWEEN $1::date AND $2::date
+ GROUP BY 1, 2, 3, 4`;
 
-/** from..to summed per spclty, period, appointment and the definition's extra test. */
-export function loadSpcltyRows(tx: Queryable, from: string, to: string, definition: SpcltyDefinition): Promise<ProvinceGroupRow[]> {
-  return tx.query<ProvinceGroupRow>(SPCLTY_SQL[definition === "txt" ? "txt" : "manual"], [from, to]);
+/** from..to summed per spclty, period, appointment and LAB / X-RAY (the txt query). */
+export function loadSpcltyRows(tx: Queryable, from: string, to: string): Promise<ProvinceGroupRow[]> {
+  return tx.query<ProvinceGroupRow>(SPCLTY_SQL, [from, to]);
 }
 
 /** Days with spclty figures in from..to. */

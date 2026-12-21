@@ -72,7 +72,7 @@ PostgreSQL bkh_wait.wait
    opd_std_day, opd_std_group     the province's standard query per day / department (db/022)
    opd_std_today_day / _group     the same for today so far, provisional (/opd, db/023)
    opd_bottleneck_day/_stage/_hourly  bottleneck of today: WIP / waits per point (/opd, db/024)
-   opd_std_spclty_day / _group    the same visits per spclty, A1-W4 (/opd/province, db/025)
+   opd_std_spclty_day / _group    the same visits per spclty (/opd/province, db/025)
    opd_std_today_spclty_*         the same for today so far (db/025)
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
@@ -365,10 +365,8 @@ Upgrade notes for 025 (แบบจังหวัด tab by spclty, as the prov
   investigation (opitemrece income '09') from the existing opitemrece lookup; the spclty
   names come in the same small read as the department names. No extra query per run.
   EXPLAIN checked 2026-12-21; a weekday read stays well under 0.1 s.
-- `/opd/province` now shows spclty rows by default (`?by=dep` = the old department rows),
-  groups A1-A4 / W1-W4, with two definitions: the province's manual (default: admitted
-  visits out, drug by post / rider = 0 min, extra test = LAB / X-RAY or special) or the
-  txt query (`?def=txt`). docs/opd-history.md "แท็บแบบจังหวัด".
+- `/opd/province` shows only the province's txt query by spclty (no `?by` / `?def`): every
+  visit, extra test = LAB / X-RAY, five lines per spclty, no chart. docs/opd-history.md "แท็บแบบจังหวัด".
 - Deploy: `npm run -s db:migrate -- --to 025`, then build and restart the app and the OPD
   worker. Days computed before 025 count as missing: the worker recomputes the last 7 days
   by itself (2 per run); older days with the backfill (outside office hours, dry run first;
