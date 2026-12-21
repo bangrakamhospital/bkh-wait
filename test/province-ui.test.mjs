@@ -1,27 +1,19 @@
-// The แบบจังหวัด tab's choices (pure): groups per period and the links.
+// The แบบจังหวัด tab's choices (pure): groups and the links.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { provinceHref, rangeHref } from "../src/components/opd/province/provinceFormat.ts";
-import { provinceGroupsFor } from "../src/lib/opd/province-types.ts";
+import { PROVINCE_GROUPS, PROVINCE_TXT_GROUPS } from "../src/lib/opd/province-types.ts";
 
-describe("provinceGroupsFor", () => {
-  it("shows A1-A4 / W1-W4 for the whole day and only the period's groups for เช้า / บ่าย", () => {
+describe("PROVINCE_TXT_GROUPS", () => {
+  it("is the txt query's four groups and all, in the keys of the stats", () => {
     assert.deepEqual(
-      provinceGroupsFor("spclty", "all").map((g) => g.key),
-      ["A1", "A2", "A3", "A4", "W1", "W2", "W3", "W4", "total"],
+      PROVINCE_TXT_GROUPS.map((g) => g.key),
+      PROVINCE_GROUPS.map((g) => g.key),
     );
     assert.deepEqual(
-      provinceGroupsFor("spclty", "am").map((g) => g.key),
-      ["A1", "A3", "W1", "W3", "total"],
-    );
-    assert.deepEqual(
-      provinceGroupsFor("spclty", "pm").map((g) => g.key),
-      ["A2", "A4", "W2", "W4", "total"],
-    );
-    assert.deepEqual(
-      provinceGroupsFor("dep", "am").map((g) => g.key),
-      ["appt", "apptLx", "walkIn", "walkInLx", "total"],
+      PROVINCE_TXT_GROUPS.map((g) => g.label),
+      ["นัด ไม่มี LAB/X-RAY", "นัด มี LAB/X-RAY", "มาเอง ไม่มี LAB/X-RAY", "มาเอง มี LAB/X-RAY", "รวม"],
     );
   });
 });
@@ -29,11 +21,8 @@ describe("provinceGroupsFor", () => {
 describe("provinceHref", () => {
   it("leaves the defaults out and keeps the choices", () => {
     assert.equal(provinceHref({ shift: "all" }), "/opd/province");
-    assert.equal(provinceHref({ shift: "am", basis: "spclty", definition: "txt", month: "2026-01" }), "/opd/province?def=txt&shift=am&month=2026-01");
-    assert.equal(provinceHref({ shift: "pm", basis: "dep", definition: "txt" }), "/opd/province?by=dep&shift=pm");
-    assert.equal(
-      rangeHref({ shift: "all", basis: "spclty", definition: "manual" }, { from: "2026-01-01", to: "2026-01-10", month: null }),
-      "/opd/province?from=2026-01-01&to=2026-01-10",
-    );
+    assert.equal(provinceHref({ shift: "am", month: "2026-01" }), "/opd/province?shift=am&month=2026-01");
+    assert.equal(rangeHref("pm", { from: "2026-01-01", to: "2026-01-10", month: null }), "/opd/province?shift=pm&from=2026-01-01&to=2026-01-10");
+    assert.equal(rangeHref("all", { from: "2026-01-01", to: "2026-01-31", month: "2026-01" }), "/opd/province?month=2026-01");
   });
 });

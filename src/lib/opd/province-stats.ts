@@ -3,7 +3,6 @@ import {
   PROVINCE_GROUPS,
   PROVINCE_MEASURES,
   PROVINCIAL_PERIODS,
-  SPCLTY_GROUPS,
   type ProvinceCell,
   type ProvinceMeasureKey,
   type ProvinceRow,
@@ -13,7 +12,7 @@ import {
 /**
  * Statistics and suppression of the "แบบจังหวัด" tab (pure), on the sums of
  * db/022 (the province's standard query, rows = departments) or db/025 (the
- * same visits by spclty). Definitions and rules: docs/opd-history.md
+ * same visits by spclty, the txt query). Definitions and rules: docs/opd-history.md
  * "แท็บแบบจังหวัด".
  *
  * buildProvinceRows() adds up the group sums of a range per row (and for all
@@ -26,8 +25,7 @@ import {
 /**
  * Group sums of a range per row code, period, appointment and extra test.
  * db/022: per department, lab_xray = have_lab_xray. db/025 (std-read.ts
- * loadSpcltyRows): per spclty, lab_xray = the definition's extra test, drug /
- * total of the definition.
+ * loadSpcltyRows): per spclty, lab_xray = have_lab_xray (the txt query).
  */
 export interface ProvinceGroupRow {
   dep_code: string;
@@ -59,17 +57,8 @@ export function provinceGroupOf(r: Pick<ProvinceGroupRow, "appt" | "lab_xray">):
   return r.lab_xray ? "walkInLx" : "walkIn";
 }
 
-/** The manual's patient_group A1-A4 / W1-W4 of a group row (lab_xray = the extra test). */
-export function spcltyGroupOf(r: Pick<ProvinceGroupRow, "appt" | "lab_xray" | "period">): string {
-  const n = r.lab_xray ? (r.period === "AM" ? 3 : 4) : r.period === "AM" ? 1 : 2;
-  return `${r.appt ? "A" : "W"}${n}`;
-}
-
 /** db/022 rows (departments): five lines. */
 export const DEP_SCHEME: GroupScheme = { keys: PROVINCE_GROUPS.map((g) => g.key), groupOf: provinceGroupOf };
-
-/** db/025 rows (spclty): A1-A4, W1-W4 and the total. */
-export const SPCLTY_SCHEME: GroupScheme = { keys: SPCLTY_GROUPS.map((g) => g.key), groupOf: spcltyGroupOf };
 
 const TOTAL = "total";
 const MEASURE_KEYS = PROVINCE_MEASURES.map((m) => m.key);
