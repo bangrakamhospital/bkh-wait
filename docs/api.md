@@ -117,13 +117,13 @@ Per ward (`WardOccupancy`):
 | ----------------- | ------------------------------------------------------------------------------------------------ |
 | `wardName`        | `ward_config.display_name`, else HOSxP `ward.name`                                               |
 | `beds`            | เตียงทั้งหมด: `ward_config.bed_capacity`, else physical beds (HOSxP `bedno` ⨝ `roomno` per `roomno.ward`), else `ward.bedcount` |
-| `occupied`        | patients currently admitted: `ipt.dchdate IS NULL` and admitted within the last 180 days (older never-discharged rows are data-entry leftovers) |
+| `occupied`        | patients currently admitted: `ipt.dchdate IS NULL` or a discharge date + time still ahead of now (planned discharge entered ahead), admitted within the last 180 days (older never-discharged rows are data-entry leftovers) |
 | `occupiedNoBed`   | patients without a bed of their own: `occupied` − distinct `iptadm.bedno` in use                 |
 | beds in use       | เตียงคนนอน = `occupied - occupiedNoBed` (not a field; compute in the UI)                          |
 | `available`       | เตียงว่าง = `max(beds - (occupied - occupiedNoBed), 0)`                                          |
 | `occupancyPct`    | `(beds - available) / beds * 100`, 1 decimal, 0 when `beds = 0`                                  |
 | `admittedToday`   | `ipt.regdate = today`                                                                            |
-| `dischargedToday` | `ipt.dchdate = today`                                                                            |
+| `dischargedToday` | `ipt.dchdate = today` and the discharge time has passed                                          |
 | `referWaiting`    | refer-back requests with status `waiting` for this ward (0 without PostgreSQL)                   |
 | `departmentCode`  | the group in `departments[]` this ward belongs to (see below)                                    |
 | `byDepartment`    | current patients of the ward split by HOSxP `ipt.spclty` (most first)                            |

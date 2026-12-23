@@ -100,12 +100,12 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
 |---|---|
 | wards | `ward.ward_active = 'Y'`, minus virtual wards (`ward_config.is_virtual`, ward 17 Home Ward) and hidden ones |
 | beds (เตียงทั้งหมด) | `ward_config.bed_capacity`, else `bedno ⨝ roomno` per `roomno.ward`, else `ward.bedcount` |
-| patients | `ipt.dchdate IS NULL AND ipt.regdate >= CURDATE() - INTERVAL 180 DAY` (`ipt.ward` = current ward) |
+| patients | still admitted — `ipt.dchdate IS NULL`, or `TIMESTAMP(dchdate, dchtime) > NOW()` (a planned discharge entered ahead, e.g. same-day eye surgery: in the bed until that time) — `AND ipt.regdate >= CURDATE() - INTERVAL 180 DAY` (`ipt.ward` = current ward) |
 | beds in use (เตียงคนนอน) | distinct `iptadm.bedno` of those patients (bed of their current ward) |
 | free (เตียงว่าง) | `max(beds - beds in use, 0)` |
 | bed slots | every `bedno ⨝ roomno` of the ward, order `roomno`, `bed_order`, `bedno`; occupied = a current patient of the ward has it in `iptadm.bedno` |
 | department | `ward_config.department_code` → `wait.department`; fallback: ward's dominant `ipt.spclty` |
-| admitted / discharged (day D) | `ipt.regdate = D` / `ipt.dchdate = D` |
+| admitted / discharged (day D) | `ipt.regdate = D` / `ipt.dchdate = D` (board "today": only discharges whose time has passed) |
 | patient days (day D) | midnight census: `regdate <= D AND (dchdate IS NULL OR dchdate > D)`, same 180-day cutoff |
 | well newborns | left out of **every** row above (patients, beds in use, bed slots, admitted / discharged, patient days, spclty): `ipt.ipt_admit_type_id = 4` ("แรกเกิด"; NULL type → has an `ipt_newborn` row). A sick baby admitted in its own right (type 1) is counted. Same rule as bkh-kpi's ward box (`IS_NEWBORN`) |
 
