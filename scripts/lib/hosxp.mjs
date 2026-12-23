@@ -12,8 +12,14 @@
 // - Physical beds: COUNT(bedno JOIN roomno ON roomno) per roomno.ward —
 //   equals ward.bedcount for every active ward; ward.bedcount is the
 //   fallback when a ward has no bedno rows.
-// - Current inpatients: `ipt.dchdate IS NULL` AND
-//   `ipt.regdate >= CURDATE() - INTERVAL 180 DAY`. ipt.ward is the CURRENT
+// - Current inpatients: still admitted (STILL_ADMITTED: `ipt.dchdate IS
+//   NULL`, or the recorded discharge date + time is still AHEAD of now) AND
+//   `ipt.regdate >= CURDATE() - INTERVAL 180 DAY`. The day-surgery wards
+//   (admit and discharge the same day, e.g. eye surgery) record the planned
+//   discharge (date + time, e.g. this evening) in the morning, so the
+//   patient lies in the bed all day with dchdate already set. Checked with
+//   db-cli 2026-12-23: such stays were all set ahead of their discharge
+//   time; no ipt row has a dchdate with a NULL dchtime. ipt.ward is the CURRENT
 //   ward (updated on transfer; matches the last iptbedmove.nward).
 //   Stale-admission cutoff: a handful of never-discharged rows from
 //   2024-07 .. 2025-01 with ward NULL are data-entry leftovers; the longest
@@ -24,9 +30,11 @@
 //   bedno is unique, so the join adds no rows; iptadm has one row per AN.
 //   Patients without a bed of their own = patients - beds in use (no bed
 //   assigned, or several patients on one placeholder bed, e.g. Home Ward).
-// - Admitted / discharged on day D: ipt.regdate / ipt.dchdate = D
-//   (DB clock is Asia/Bangkok, +07). Ward = ipt.ward (current / discharge
-//   ward), so a patient transferred after admission counts in the new ward.
+// - Admitted / discharged on day D: ipt.regdate / ipt.dchdate = D; the
+//   board's "discharged today" counts only discharges already past, so a
+//   patient is never both current and discharged (DB clock is
+//   Asia/Bangkok, +07). Ward = ipt.ward (current / discharge ward), so a
+//   patient transferred after admission counts in the new ward.
 // - Patient days of day D (midnight census): admitted on or before D and
 //   not discharged on or before D (dchdate IS NULL OR dchdate > D), same
 //   180-day cutoff counted back from D.
@@ -34,7 +42,7 @@
 // - Bed slots: every bedno of the ward (bedno JOIN roomno, roomno.ward),
 //   ordered roomno, bed_order (NULLs last), bedno. bedno.bedname is empty
 //   for every bed (checked 2026-11-26), so the bed name falls back to bedno.
-// - Bed occupants: current inpatients (same 180-day cutoff) whose
+// - Bed occupants: current inpatients (STILL_ADMITTED, 180-day cutoff) whose
 //   iptadm.bedno belongs to their CURRENT ward (roomno.ward = ipt.ward) —
 //   the same set as "beds in use". Patients without such a bed are only
 //   counted (occupiedNoBed), never placed on a bed.
@@ -75,6 +83,14 @@
 import mysql from "mysql2/promise";
 
 export const STALE_ADMISSION_DAYS = 180;
+/**
+ * SQL condition on `ipt i`: the patient is in the ward right now — not
+ * discharged, or the recorded discharge (dchdate + dchtime) is later than
+ * now (a planned discharge entered ahead, see the header). Never NULL: a
+ * missing dchtime counts as 00:00 (discharged since midnight).
+ */
+export const STILL_ADMITTED = `(i.dchdate IS NULL
+                 OR TIMESTAMP(i.dchdate, COALESCE(i.dchtime, '00:00:00')) > NOW())`;
 /**
  * SQL condition on `ipt i`: the admission is NOT a well newborn (see the
  * header). The ipt_newborn lookup is by its primary key (eq_ref, 1 row).
@@ -289,16 +305,16 @@ export async function fetchSpclty(his) {
 export async function fetchWardCensus(his) {
   const rows = await his.query(
     `SELECT i.ward AS ward_code,
-            SUM(i.dchdate IS NULL) AS occupied,
-            COUNT(DISTINCT CASE WHEN i.dchdate IS NULL AND r.ward = i.ward THEN a.bedno END) AS beds_in_use,
+            SUM(${STILL_ADMITTED}) AS occupied,
+            COUNT(DISTINCT CASE WHEN ${STILL_ADMITTED} AND r.ward = i.ward THEN a.bedno END) AS beds_in_use,
             COALESCE(SUM(i.regdate = CURDATE()), 0) AS admitted_today,
-            COALESCE(SUM(i.dchdate <=> CURDATE()), 0) AS discharged_today
+            COALESCE(SUM(i.dchdate <=> CURDATE() AND NOT ${STILL_ADMITTED}), 0) AS discharged_today
        FROM ipt i
        LEFT JOIN iptadm a ON a.an = i.an
        LEFT JOIN bedno b ON b.bedno = a.bedno
        LEFT JOIN roomno r ON r.roomno = b.roomno
       WHERE i.regdate >= CURDATE() - INTERVAL :staleDays DAY
-        AND (i.dchdate IS NULL OR i.dchdate = CURDATE() OR i.regdate = CURDATE())
+        AND (i.dchdate IS NULL OR i.dchdate >= CURDATE() OR i.regdate = CURDATE())
         AND i.ward IS NOT NULL
         AND ${NOT_WELL_NEWBORN}
       GROUP BY i.ward`,
@@ -324,7 +340,7 @@ export async function fetchSpcltyCensus(his) {
   const rows = await his.query(
     `SELECT i.ward AS ward_code, i.spclty AS spclty_code, COUNT(*) AS occupied
        FROM ipt i
-      WHERE i.dchdate IS NULL
+      WHERE ${STILL_ADMITTED}
         AND i.regdate >= CURDATE() - INTERVAL :staleDays DAY
         AND i.ward IS NOT NULL
         AND ${NOT_WELL_NEWBORN}
@@ -427,7 +443,7 @@ export async function fetchBedOccupants(his) {
        JOIN iptadm a ON a.an = i.an
        JOIN bedno b ON b.bedno = a.bedno
        JOIN roomno r ON r.roomno = b.roomno
-      WHERE i.dchdate IS NULL
+      WHERE ${STILL_ADMITTED}
         AND i.regdate >= CURDATE() - INTERVAL :staleDays DAY
         AND i.ward IS NOT NULL
         AND ${NOT_WELL_NEWBORN}
