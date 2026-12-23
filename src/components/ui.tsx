@@ -68,19 +68,22 @@ export function StatTile({
   unit,
   tone = "brand",
   hint,
+  empty = false,
 }: {
   label: string;
   value: string;
   unit?: string;
   tone?: Tone;
   hint?: ReactNode;
+  /** No data yet: show the value as plain text-sm text instead of the big KPI number. */
+  empty?: boolean;
 }) {
   return (
     <div className="rounded-lg border border-brand-100 bg-surface p-4 shadow-sm">
       <div className="text-sm text-slate-600">{label}</div>
-      <div className={`mt-1 text-2xl font-bold ${toneText[tone]}`}>
+      <div className={empty ? "mt-1 text-sm text-slate-600" : `mt-1 text-2xl font-bold ${toneText[tone]}`}>
         {value}
-        {unit ? <span className="ml-1 text-xs font-normal text-slate-500">{unit}</span> : null}
+        {unit && !empty ? <span className="ml-1 text-xs font-normal text-slate-500">{unit}</span> : null}
       </div>
       {hint ? <div className="mt-0.5 text-xs text-slate-500">{hint}</div> : null}
     </div>
