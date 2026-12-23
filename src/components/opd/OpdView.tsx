@@ -44,17 +44,27 @@ export function OpdView({ board, todayStd, bottleneck }: { board: OpdBoard; toda
         />
         <StatTile
           label="ซักประวัติ → พบแพทย์ (มัธยฐาน)"
-          value={minutes(t.screenToDoctor.medianMinutes)}
+          empty={t.screenToDoctor.n === 0}
+          value={t.screenToDoctor.n === 0 ? "ยังไม่มีผู้พบแพทย์" : minutes(t.screenToDoctor.medianMinutes)}
           unit={`นาที${hours(t.screenToDoctor.medianMinutes)}`}
           tone={t.screenToDoctor.medianMinutes === null ? "slate" : waitTone(t.screenToDoctor.medianMinutes)}
-          hint={`เฉลี่ย ${minutesText(t.screenToDoctor.avgMinutes)} · ${fmtNum(t.screenToDoctor.n)} ราย`}
+          hint={
+            t.screenToDoctor.n === 0
+              ? "ยังไม่มีการบันทึกพบแพทย์ของวันนี้"
+              : `เฉลี่ย ${minutesText(t.screenToDoctor.avgMinutes)} · ${fmtNum(t.screenToDoctor.n)} ราย`
+          }
         />
         <StatTile
           label="พบแพทย์ → รับยา (มัธยฐาน)"
-          value={minutes(t.doctorToRx.medianMinutes)}
+          empty={t.doctorToRx.n === 0}
+          value={t.doctorToRx.n === 0 ? "ยังไม่มีผู้รับยา" : minutes(t.doctorToRx.medianMinutes)}
           unit={`นาที${hours(t.doctorToRx.medianMinutes)}`}
           tone={t.doctorToRx.medianMinutes === null ? "slate" : waitTone(t.doctorToRx.medianMinutes)}
-          hint={`เฉลี่ย ${minutesText(t.doctorToRx.avgMinutes)} · ${fmtNum(t.doctorToRx.n)} ราย ที่รับยาแล้ว`}
+          hint={
+            t.doctorToRx.n === 0
+              ? "ห้องยายังไม่บันทึกส่งมอบยาของวันนี้"
+              : `เฉลี่ย ${minutesText(t.doctorToRx.avgMinutes)} · ${fmtNum(t.doctorToRx.n)} ราย ที่รับยาแล้ว`
+          }
         />
         <StatTile
           label="รอนานสุดขณะนี้ (หลังซักประวัติ)"
