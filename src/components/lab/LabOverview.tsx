@@ -4,7 +4,7 @@ import { toneText } from "../ui";
 import type { Tone } from "../format";
 import { fyLabel, minText, numText, pctText, periodLabel } from "./labFormat";
 
-function KpiCard({
+export function KpiCard({
   label,
   value,
   unit,

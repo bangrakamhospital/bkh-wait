@@ -3,7 +3,10 @@
  * db/026 wait.lab_day* (written by scripts/sync-lab.mjs and
  * scripts/backfill-lab.mjs; definitions in scripts/lib/hosxp-lab.mjs and
  * README "Lab definitions"). Read by src/lib/lab/dashboard.ts.
+ * Tab "quality": db/027 (keyed in at /lab/entry), src/lib/lab/quality-read.ts.
  */
+
+import type { EqaStatus, SigmaRating } from "./quality";
 
 export const LAB_DEPTS = ["OPD", "IPD", "ER"] as const;
 export type LabDept = (typeof LAB_DEPTS)[number];
@@ -43,6 +46,7 @@ export const LAB_TABS = [
   { key: "cancel", label: "ยกเลิก/สั่งซ้ำ" },
   { key: "critical", label: "ค่าวิกฤต/ผลผิดปกติ" },
   { key: "income", label: "รายได้" },
+  { key: "quality", label: "คุณภาพ IQC/EQA" },
 ] as const;
 export type LabTab = (typeof LAB_TABS)[number]["key"];
 
@@ -155,6 +159,79 @@ export interface LabFormRow {
   items: number;
 }
 
+/** One test of the Six Sigma table (IQC rows of the period). */
+export interface LabSigmaRow {
+  testId: number;
+  code: string;
+  name: string;
+  unit: string;
+  section: string;
+  teaPct: number;
+  /** IQC rows (levels x months) used. */
+  n: number;
+  runs: number;
+  rejected: number;
+  /** mean |bias| %, mean CV %, sigma; null when not computable. */
+  bias: number | null;
+  cv: number | null;
+  sigma: number | null;
+  rating: SigmaRating | null;
+  rule: string;
+}
+
+export interface LabEqaProgramRow {
+  programId: number;
+  name: string;
+  targetPct: number;
+  warnPct: number;
+  /** Rounds dated in the period / in the whole fiscal year. */
+  rounds: number;
+  roundsFy: number;
+  analytes: number;
+  acceptable: number;
+  acceptablePct: number | null;
+  status: EqaStatus | null;
+  failedRounds: number;
+  /** Newest round of the period. */
+  lastLabel: string | null;
+  lastDate: string | null;
+}
+
+export interface LabQualityMonth {
+  /** "YYYY-MM" */
+  key: string;
+  runs: number;
+  rejected: number;
+  iqcPct: number | null;
+  analytes: number;
+  acceptable: number;
+  eqaPct: number | null;
+}
+
+export interface LabQuality {
+  /** db/027 applied. */
+  available: boolean;
+  /** Anything entered in the period. */
+  hasData: boolean;
+  /** Days the figures cover (month / fiscal year: the whole calendar span). */
+  from: string;
+  to: string;
+  runs: number;
+  rejected: number;
+  iqcPct: number | null;
+  analytes: number;
+  acceptable: number;
+  eqaPct: number | null;
+  roundsTotal: number;
+  roundsFailed: number;
+  sigmaGood: number;
+  sigmaTotal: number;
+  sigma: LabSigmaRow[];
+  programs: LabEqaProgramRow[];
+  /** The 12 months of the fiscal year. */
+  months: LabQualityMonth[];
+}
+
 export interface LabDashboard {
   period: LabPeriod;
   tab: LabTab;
@@ -172,6 +249,8 @@ export interface LabDashboard {
   reasons: (LabCode & { orders: number; items: number })[];
   itemsPeriod: LabItemRow[];
   income: { groups: LabIncomeGroup[]; opd: number; ipd: number; total: number };
+  /** Only for tab "quality" (null otherwise). */
+  quality: LabQuality | null;
 }
 
 export type LabResult =
