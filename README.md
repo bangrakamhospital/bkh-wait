@@ -77,6 +77,8 @@ PostgreSQL bkh_wait.wait
    opd_std_today_spclty_*         the same for today so far (db/025)
    lab_day, lab_day_*             lab dashboard: daily aggregates of the days before today
                                   (scripts/sync-lab.mjs, hourly; db/026), lab_label code names
+   lab_qc_test, lab_iqc_month,    lab quality keyed in by the lab at /lab/entry (db/027, written
+   lab_eqa_program, lab_eqa_round by the web app only, audited), lab_editor = who may enter
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
    his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
@@ -90,7 +92,8 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
    /api/beds/occupants            HN per bed, staff session only, audited
    /opd         OPD board (stale after 15 min during 06:15-20:30)
    /opd/history, /opd/province   finalized OPD days: statistics / province standard query (public)
-   /lab         lab dashboard (public, aggregates only, days before today)
+   /lab         lab dashboard (public, aggregates only, days before today; tab quality = IQC/EQA)
+   /lab/entry   IQC / EQA entry (admin or staff listed in lab_editor), /api/lab/quality/*
    /api/opd/board
    /api/opd/waiters               HN of a clinic's OPD waiters, staff session only, audited
    /api/opd/origins, /api/opd/history/origins   by origin department, staff session only
@@ -199,6 +202,35 @@ they were 3 days old, at most 3 per run, guard `lab`) and by
 Public page: per-test counts of 1-4 (critical / abnormal) and TAT cells with
 1-4 measured orders are shown as "<5". `/lab/preview` shows the page with
 synthetic data under `next dev` only.
+
+## Lab quality (IQC / EQA, db/027, `/lab?tab=quality`, `/lab/entry`)
+
+HOSxP has no IQC / EQA data: the lab keys in monthly IQC summaries and EQA
+rounds at `/lab/entry`; `/lab` shows the tab **คุณภาพ IQC/EQA** to everybody
+(aggregates of QC material, no patient data). Formulas: `src/lib/lab/quality.ts`.
+
+| | |
+|---|---|
+| IQC row | one per test × QC level (1-3) × month: target mean (required) / SD (optional), observed mean / SD (SD > 0), runs (≥ 1), rejected runs (≤ runs), optional Westgard violation counts (1-3s, 2-2s, R-4s, 4-1s, 10x), optional bias %, note |
+| CV % | observed SD ÷ observed mean × 100 |
+| Bias % | the entered bias %, else (observed mean − target mean) ÷ target mean × 100 |
+| per test (period) | CV = mean of the CVs of its rows (levels × months), \|Bias\| = mean of the \|bias\| of its rows (absolute first: +/− levels do not cancel) |
+| Sigma | (TEa − \|Bias\|) ÷ CV; ≥ 6 World class, ≥ 4 ดี, ≥ 3 พอใช้, < 3 ต้องปรับปรุง; recommended rules per "Westgard Sigma Rules" (`westgardRule`) |
+| TEa | per test (`lab_qc_test.tea_pct`); the seeds are generic CLIA 2024 limits (Na ±4 mmol/L and K ±0.3 mmol/L as % at 140 / 4.0) — **the lab must review them** |
+| % IQC accepted | 1 − Σ rejected runs ÷ Σ runs; target ≥ 98% (`IQC_TARGET_PCT`) |
+| % EQA acceptable | Σ acceptable analytes ÷ Σ analytes of the rounds; target ≥ 95% (`EQA_TARGET_PCT`) |
+| EQA status | per round and per programme: % ≥ programme `target_pct` (95) pass, ≥ `warn_pct` (80) warn, else fail; derived when read, so a changed threshold applies to the history |
+| period | IQC: the months overlapping the period; month / fiscal-year modes use the whole calendar month / fiscal year (not cut to the HOSxP days). EQA: by round date. The chart shows the 12 months of the fiscal year |
+
+**Who can enter** (`canEditLabQuality`): every admin; a staff member only
+when an admin listed them at `/lab/entry?tab=editors` (table
+`lab_editor`: `sso:<sub>` of an approved Provider ID user, or a
+`WAIT_USERS` name); partners (access codes) never. Editors may also edit the
+test / programme masters (never deleted, only switched off). Re-checked on
+every request; the APIs refuse cross-origin writes (same check as `/api/admin`).
+Every insert / update / delete appends one `audit_log` row in the same
+transaction: `action LIKE 'lab_quality.%'`, `entity` = table,
+`detail` = `{ old, new }`.
 
 ## HOSxP query safety
 
@@ -409,6 +441,18 @@ node --env-file=.env.sync scripts/backfill-lab.mjs --from=2025-10-01 --to=2025-1
 
 - Check: `SELECT min(day), max(day), count(*) FROM wait.lab_day`.
 - Rollback: remove the cron line; an older build ignores the tables.
+
+Upgrade notes for 027 (lab quality IQC / EQA, `/lab?tab=quality`, `/lab/entry`):
+- Additive: tables `lab_qc_test`, `lab_eqa_program` (app SELECT / INSERT / UPDATE, no DELETE),
+  `lab_iqc_month`, `lab_eqa_round`, `lab_editor` (app SELECT / INSERT / UPDATE / DELETE); the sync role
+  gets nothing. Seeds: 10 generic tests with public CLIA TEa and 7 generic EQA programmes (edit at
+  `/lab/entry?tab=master`). No HOSxP access, no new env, no cron.
+- Deploy: `npm run -s db:migrate -- --to 027`, build and restart.
+- Then an admin opens `/lab/entry?tab=editors` and grants the lab staff (they must have signed in
+  once with Provider ID and been approved at `/admin/users`, or have a `WAIT_USERS` entry).
+- Check: `SELECT count(*) FROM wait.lab_qc_test` (10 after the migration);
+  `SELECT at, actor, action FROM wait.audit_log WHERE action LIKE 'lab_quality.%' ORDER BY id DESC LIMIT 20`.
+- Rollback: an older build ignores the tables.
 
 Upgrade notes for 025 (แบบจังหวัด tab by spclty, as the provincial dashboard):
 - Additive: tables `opd_std_spclty_day`, `opd_std_spclty_group`, `opd_std_spclty`,

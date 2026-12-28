@@ -1,5 +1,17 @@
+import { eqaStatus, iqcAcceptedPct, pctOf, sigmaRating, westgardRule } from "@/lib/lab/quality";
 import { buildHeatmap, buildKpis, pct, type RangeSums } from "@/lib/lab/stats";
-import { LAB_TAT_TARGET_MIN, LAB_TEST_GROUPS, type Histogram, type LabDashboard, type LabMonth, type LabTab, type LabTatRow } from "@/lib/lab/types";
+import {
+  LAB_TAT_TARGET_MIN,
+  LAB_TEST_GROUPS,
+  type Histogram,
+  type LabDashboard,
+  type LabEqaProgramRow,
+  type LabMonth,
+  type LabQuality,
+  type LabSigmaRow,
+  type LabTab,
+  type LabTatRow,
+} from "@/lib/lab/types";
 
 /*
  * SYNTHETIC data for the dev-only preview (/lab/preview): made-up numbers
@@ -77,6 +89,52 @@ const days = Array.from({ length: 28 }, (_, i) => {
   return { day, hours: Array.from({ length: 24 }, (_, h) => (h >= 7 && h <= 15 ? (weekend ? 8 : 40 + (h === 8 ? 60 : 0)) : 3)) };
 });
 
+/** Synthetic IQC / EQA figures (made up, not hospital data). */
+function quality(): LabQuality {
+  const tests: [string, number, number, number][] = [
+    ["Glucose", 8, 1.2, 1.4],
+    ["Creatinine", 10, 2.5, 3.1],
+    ["Sodium", 2.9, 0.4, 1.1],
+    ["Hemoglobin", 4, 0.8, 1.3],
+    ["Platelet", 25, 3, 4.5],
+  ];
+  const sigma: LabSigmaRow[] = tests.map(([name, tea, bias, cv], i) => {
+    const s = Math.round(((tea - bias) / cv) * 100) / 100;
+    return { testId: i + 1, code: name.slice(0, 4).toUpperCase(), name, unit: "", section: i < 3 ? "เคมีคลินิก" : "โลหิตวิทยา", teaPct: tea, n: 6, runs: 120, rejected: i, bias, cv, sigma: s, rating: sigmaRating(s), rule: westgardRule(s) };
+  });
+  const prog = (programId: number, name: string, rounds: number, analytes: number, acceptable: number): LabEqaProgramRow => {
+    const p = pctOf(acceptable, analytes);
+    return { programId, name, targetPct: 95, warnPct: 80, rounds, roundsFy: rounds + 1, analytes, acceptable, acceptablePct: p, status: eqaStatus(p, 95, 80), failedRounds: p !== null && p < 80 ? 1 : 0, lastLabel: "รอบที่ 1", lastDate: "2026-12-10" };
+  };
+  const programs = [prog(1, "เคมีคลินิก", 1, 20, 19), prog(2, "โลหิตวิทยา", 1, 8, 7), prog(3, "HbA1c", 1, 5, 3)];
+  const months = ["2026-10", "2026-11", "2026-12", "2027-01", "2027-02", "2027-03", "2027-04", "2027-05", "2027-06", "2027-07", "2027-08", "2027-09"].map((key, i) => {
+    const runs = i < 3 ? 600 : 0;
+    const rejected = i < 3 ? 6 + i * 3 : 0;
+    const analytes = i < 3 ? 30 : 0;
+    const acceptable = i < 3 ? 27 + i : 0;
+    return { key, runs, rejected, iqcPct: iqcAcceptedPct(runs, rejected), analytes, acceptable, eqaPct: pctOf(acceptable, analytes) };
+  });
+  return {
+    available: true,
+    hasData: true,
+    from: "2026-12-01",
+    to: "2026-12-31",
+    runs: 600,
+    rejected: 10,
+    iqcPct: iqcAcceptedPct(600, 10),
+    analytes: 33,
+    acceptable: 29,
+    eqaPct: pctOf(29, 33),
+    roundsTotal: 3,
+    roundsFailed: 1,
+    sigmaGood: sigma.filter((r) => (r.sigma ?? 0) >= 4).length,
+    sigmaTotal: sigma.length,
+    sigma,
+    programs,
+    months,
+  };
+}
+
 export function previewLab(tab: LabTab): LabDashboard {
   return {
     period: { mode: "month", from: "2026-12-01", to: "2026-12-20", fyBE: 2570, fyFrom: "2026-10-01", fyTo: "2026-12-20" },
@@ -126,5 +184,6 @@ export function previewLab(tab: LabTab): LabDashboard {
       ipd: 600_000,
       total: 3_600_000,
     },
+    quality: tab === "quality" ? quality() : null,
   };
 }

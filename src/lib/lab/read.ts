@@ -3,6 +3,7 @@ import "server-only";
 import type { Queryable } from "@/lib/db/pg";
 
 import { monthsOf, resolveLabPeriod, parseTab, single, type LabParams } from "./period";
+import { loadLabQuality } from "./quality-read";
 import { buildHeatmap, buildKpis, histMedian, histN, histPercentile, histWithin, isSmall, pct, pttypeGroupOf, PTTYPE_GROUPS, OTHER_PTTYPE_GROUP, toHistogram, type RangeSums } from "./stats";
 import {
   LAB_DEPTS,
@@ -239,6 +240,7 @@ export async function loadLabDashboard(db: Queryable, params: LabParams): Promis
     loadRangeSums(db, fyFrom, fyTo, histFy),
     loadTat(db, from, to, histP),
   ]);
+  const quality = tab === "quality" ? await loadLabQuality(db, period) : null;
   const p = [from, to];
   const [hours, forms, itemRows, abortRows, reasonRows, incomeRows, computed] = await Promise.all([
     db.query<{ day: string; recv_hours: number[] }>("SELECT day::text AS day, recv_hours FROM lab_day WHERE day BETWEEN $1::date AND $2::date", p),
@@ -348,6 +350,7 @@ export async function loadLabDashboard(db: Queryable, params: LabParams): Promis
       ipd: round2(incomeGroups.reduce((n, g) => n + g.ipd, 0)),
       total: round2(incomeGroups.reduce((n, g) => n + g.total, 0)),
     },
+    quality,
   };
   return { status: "ok", data, notice };
 }

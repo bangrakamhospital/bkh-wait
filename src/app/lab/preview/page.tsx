@@ -19,7 +19,7 @@ export default async function LabPreviewPage({ searchParams }: { searchParams: P
       <h1 className="text-base font-semibold">
         ตัวอย่างหน้า /lab <span className="ml-2 text-xs font-normal text-red-600">ข้อมูลสมมติสำหรับพัฒนา ไม่ใช่ข้อมูลจริง</span>
       </h1>
-      <LabView data={previewLab(tab)} basePath="/lab/preview" />
+      <LabView data={previewLab(tab)} basePath="/lab/preview" canEnter />
     </>
   );
 }
