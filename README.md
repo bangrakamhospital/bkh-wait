@@ -14,7 +14,8 @@ patients wait from registration to the doctor (การรอคอยการ
   `scripts/sync-hosxp.mjs` (beds, cron every 5 min) and `scripts/sync-opd.mjs`
   (OPD waits, cron every 5 min 06:00-20:55), which have their own env file
   `.env.sync`, and by the one-time, hand-run `scripts/backfill-opd.mjs` (OPD
-  history, same env file). The web app has no HOSxP credentials.
+  history, same env file), plus `scripts/sync-lab.mjs` (lab aggregates, cron hourly)
+  and the hand-run `scripts/backfill-lab.mjs`. The web app has no HOSxP credentials.
 - API contract: [`docs/api.md`](docs/api.md); shared types: `src/lib/beds/types.ts`,
   `src/lib/opd/types.ts`, `src/lib/opd/waiter-types.ts` and
   `src/lib/opd/origin-types.ts` (both restricted)
@@ -74,6 +75,8 @@ PostgreSQL bkh_wait.wait
    opd_bottleneck_day/_stage/_hourly  bottleneck of today: WIP / waits per point (/opd, db/024)
    opd_std_spclty_day / _group    the same visits per spclty (/opd/province, db/025)
    opd_std_today_spclty_*         the same for today so far (db/025)
+   lab_day, lab_day_*             lab dashboard: daily aggregates of the days before today
+                                  (scripts/sync-lab.mjs, hourly; db/026), lab_label code names
    opd_clinic_config              staff overrides of clinic name / visible / order /
                                   merge_into (SQL)
    his_guard                      OPD worker: lease / back-off of HOSxP reads (db/015)
@@ -87,6 +90,7 @@ Next.js web app (pm2, 127.0.0.1:3084, nginx :84)
    /api/beds/occupants            HN per bed, staff session only, audited
    /opd         OPD board (stale after 15 min during 06:15-20:30)
    /opd/history, /opd/province   finalized OPD days: statistics / province standard query (public)
+   /lab         lab dashboard (public, aggregates only, days before today)
    /api/opd/board
    /api/opd/waiters               HN of a clinic's OPD waiters, staff session only, audited
    /api/opd/origins, /api/opd/history/origins   by origin department, staff session only
@@ -168,6 +172,33 @@ of stored days") recounts their steps and origins with the rule; their `visits`,
 merged clinic's own stored rows and does not add them to the target when it
 reads (docs/api.md "Hidden and merged clinics"). The backfill refuses to
 start without the rules of db/014.
+
+## Lab definitions (HOSxP, `scripts/lib/hosxp-lab.mjs`, db/026, `/lab`)
+
+Daily aggregates only (no HN / VN / order number in PostgreSQL), one row set
+per calendar day, written by `scripts/sync-lab.mjs` (cron hourly at :41:
+the last 10 days before today that are missing or were computed before
+they were 3 days old, at most 3 per run, guard `lab`) and by
+`scripts/backfill-lab.mjs` (history, outside office hours). The header of
+`scripts/lib/hosxp-lab.mjs` is the full definition; in short:
+
+| | |
+|---|---|
+| order (ใบสั่ง) | `lab_head` of `order_date` = day with at least one `lab_order` row (the empty "master" orders are left out) |
+| item (รายการตรวจ) | a `lab_order` row of such an order (a profile counts each row) |
+| department | ER = `order_department` '011' (ordered from the ER room, OPD or IPD); IPD = `department` 'IPD'; OPD = the rest. `lab_priority_id` is not used (mostly empty) |
+| TAT | receive (`receive_date + receive_time`) → report (`report_date + report_time`, `confirm_report` = 'Y'), whole minutes, per order, only the routine in-house forms (`TAT_FORM_IDS`: hematology, microscopy, chemistry, blood bank, immunology, ANC; not external lab, self-reported, microbiology, pathology, special tests). -60..-1 min (clock skew between the lab PCs) count as 0; below -60 or above 24 h are dropped. Stored as minute histograms, so medians / P90 / "% within target" are exact for any range |
+| targets | OPD 60 min (hospital target); IPD 60 and ER 30 min are defaults (`LAB_TAT_TARGET_MIN`, src/lib/lab/types.ts) until the lab confirms them |
+| test groups | an order is in a group when it has one of the group's `lab_items_code` (`TEST_GROUPS`); ALL = every TAT order |
+| heatmap | orders per `HOUR(receive_time)` of the orders received on their order day, averaged per weekday |
+| cancelled | `lab_head_abort` by `DATE(abort_datetime)` and `lab_abort_type_id`; % = cancelled ÷ (orders + cancelled) |
+| duplicate reasons | `lab_head_reason` rows of the day's orders by type |
+| critical / abnormal | `lab_order.critical_result` / `abnormal_result` = 'Y'; % abnormal = abnormal ÷ items with a result |
+| income | `opitemrece` income '07' of `rxdate` = day, `sum_price`, inpatient = has an AN, scheme = `pttype.hipdata_code` (groups as bkh-kpi :82) |
+
+Public page: per-test counts of 1-4 (critical / abnormal) and TAT cells with
+1-4 measured orders are shown as "<5". `/lab/preview` shows the page with
+synthetic data under `next dev` only.
 
 ## HOSxP query safety
 
@@ -354,6 +385,30 @@ Upgrade notes for 007 (sign-in like bkh-kpi):
 - After the upgrade: sign in with a `WAIT_USERS` admin (or an
   `AUTH_ADMIN_SUBS` Provider ID account once the :84 redirect URI is
   registered) and approve staff at `/admin/users`.
+
+Upgrade notes for 026 (lab dashboard `/lab`):
+- Additive: tables `lab_day`, `lab_day_volume`, `lab_day_tat`, `lab_day_item`, `lab_day_abort`,
+  `lab_day_reason`, `lab_day_income`, `lab_label` (app SELECT; sync SELECT / INSERT / DELETE, names
+  also UPDATE) and the guard job `lab` in `his_guard`. Nothing else changes.
+- HOSxP: five statements per day (`lab_head` by its order-date index with `lab_order` /
+  `lab_head_reason` looked up by the order number, `opitemrece` by its rxdate index with `pttype`,
+  the small `lab_head_abort` scanned) and one small read of code names per run. Every plan is
+  checked before it runs (`plan-check.mjs` `LAB_*_PLAN`); EXPLAIN checked 2026-12-28, a day reads
+  well under 0.1 s. New worker `scripts/sync-lab.mjs` (own guard and lock, never touches the bed /
+  OPD figures); `server-upgrade.sh` runs its dry run in the preflight and adds the cron line
+  (`41 * * * *`, log `logs/sync-lab.log`). No new env: `.env.sync` as the other workers.
+- Deploy: `npm run -s db:migrate -- --to 026`, build and restart, then the history (outside office
+  hours, dry run first; 31 days per run without `--max-days`):
+
+```bash
+cd /var/www/wait
+node --env-file=.env.sync scripts/backfill-lab.mjs --from=2025-10-01 --to=2025-10-31 --dry-run
+node --env-file=.env.sync scripts/backfill-lab.mjs --from=2025-10-01 --to=2025-10-31
+# month by month up to yesterday; --redo recomputes days that exist (after a definition changed)
+```
+
+- Check: `SELECT min(day), max(day), count(*) FROM wait.lab_day`.
+- Rollback: remove the cron line; an older build ignores the tables.
 
 Upgrade notes for 025 (แบบจังหวัด tab by spclty, as the provincial dashboard):
 - Additive: tables `opd_std_spclty_day`, `opd_std_spclty_group`, `opd_std_spclty`,
