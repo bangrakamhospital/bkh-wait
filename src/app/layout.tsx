@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { Sarabun } from "next/font/google";
 import Link from "next/link";
-import { BedDouble, Stethoscope } from "lucide-react";
+import { BedDouble, FlaskConical, Stethoscope } from "lucide-react";
 import { HeaderAuth } from "@/components/auth/HeaderAuth";
 import { KpiLink } from "@/components/KpiLink";
 import "./globals.css";
@@ -37,6 +37,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 </Link>
                 <Link href="/beds" className={navLink}>
                   <BedDouble size={16} aria-hidden /> เตียงผู้ป่วยใน
+                </Link>
+                <Link href="/lab" className={navLink}>
+                  <FlaskConical size={16} aria-hidden /> ห้องปฏิบัติการ Lab
                 </Link>
                 <KpiLink className={navLink} />
               </nav>

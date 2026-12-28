@@ -127,3 +127,83 @@ export function planProblem(rows, plan) {
   }
   return plan.lookups.every((l, i) => counts[i] >= l.min && counts[i] <= l.max) ? null : "SHAPE";
 }
+
+// ---------------------------------------------------------------------------
+// Lab dashboard (db/026, scripts/lib/hosxp-lab.mjs): statements of ONE day.
+// Unlike the visit queries above, two of them are plain joins with GROUP BY
+// (SIMPLE rows): lab_head of the day by its order-date index, then lab_order /
+// lab_head_reason looked up by the order number (ref on h.lab_order_number),
+// opitemrece of the day by its rxdate index with pttype by its primary key.
+// lab_head_abort has no date index: it is small (~8,000 rows in 2026-12), so a
+// full scan is allowed up to LAB_ABORT_MAX_ROWS. Shapes as EXPLAIN showed them
+// on the live server (MariaDB 10.11, 2026-12-28).
+// ---------------------------------------------------------------------------
+
+/** Highest estimate of lab_head rows of one day (EXPLAIN: ~1,250 on a busy weekday). */
+export const LAB_MAX_ORDERS_PER_DAY = 10_000;
+/** Highest estimate of opitemrece rows of one rxdate (EXPLAIN estimated ~46,000; a day holds ~7,000). */
+export const LAB_MAX_INCOME_ROWS_PER_DAY = 200_000;
+/** Highest estimate of the full scan of lab_head_abort (~8,000 rows in 2026-12; grows ~4,000 a year). */
+export const LAB_ABORT_MAX_ROWS = 100_000;
+
+const BY_ORDER = /(^|\.)h\.lab_order_number$/;
+const BY_PTTYPE = /(^|\.)r\.pttype$/;
+
+/** lab_head of one day, the first row of a plan. */
+const labHeadsOf = (selectType) => ({ table: "h", selectTypes: [selectType], types: ["ref", "range"], maxRows: LAB_MAX_ORDERS_PER_DAY });
+
+/** HEADS_SQL: the day's orders, one lookup in lab_order (lo) per order by its number. */
+export const LAB_HEADS_PLAN = [
+  labHeadsOf("PRIMARY"),
+  { table: "lo", selectTypes: ["DEPENDENT SUBQUERY"], types: ["ref", "eq_ref"], ref: BY_ORDER, maxRows: MAX_LOOKUP_ROWS },
+];
+/** ITEMS_SQL: the day's orders joined to their lab_order rows (lo) by the order number. */
+export const LAB_ITEMS_PLAN = [
+  labHeadsOf("SIMPLE"),
+  { table: "lo", selectTypes: ["SIMPLE"], types: ["ref", "eq_ref"], ref: BY_ORDER, maxRows: MAX_LOOKUP_ROWS },
+];
+/** REASON_SQL: the day's orders joined to their lab_head_reason rows (r) by the order number. */
+export const LAB_REASON_PLAN = [
+  labHeadsOf("SIMPLE"),
+  { table: "r", selectTypes: ["SIMPLE"], types: ["ref", "eq_ref"], ref: BY_ORDER, maxRows: MAX_LOOKUP_ROWS },
+];
+/** ABORT_SQL: the only full scan (small table, no date index). */
+export const LAB_ABORT_PLAN = [{ table: "a", selectTypes: ["SIMPLE"], types: ["ALL", "range", "ref"], maxRows: LAB_ABORT_MAX_ROWS, noKey: true }];
+/** INCOME_SQL: opitemrece of one rxdate (r), pttype (pt) by its primary key. */
+export const LAB_INCOME_PLAN = [
+  { table: "r", selectTypes: ["SIMPLE"], types: ["ref", "range"], maxRows: LAB_MAX_INCOME_ROWS_PER_DAY },
+  { table: "pt", selectTypes: ["SIMPLE"], types: ["eq_ref"], ref: BY_PTTYPE, maxRows: 1 },
+];
+
+/**
+ * rows: EXPLAIN result; plan: one of LAB_*_PLAN (expected rows in order: the
+ * first is the driving table). Every row must be the expected table, select
+ * type and access type, use a key (except noKey), be looked up by the
+ * expected column, stay under its row estimate and have only known Extra
+ * values. -> null (allowed) or FORMAT, SHAPE, TYPE, KEY, REF, ROWS or EXTRA.
+ */
+export function labPlanProblem(rows, plan) {
+  if (!Array.isArray(rows) || rows.length === 0) return "FORMAT";
+  for (const row of rows) {
+    if (!row || typeof row !== "object") return "FORMAT";
+    for (const k of ["select_type", "table", "type", "rows", "Extra"]) if (!(k in row)) return "FORMAT";
+    if (typeof row.table !== "string" || typeof row.select_type !== "string") return "FORMAT";
+  }
+  if (rows.length !== plan.length) return "SHAPE";
+  for (let i = 0; i < plan.length; i++) {
+    const row = rows[i];
+    const p = plan[i];
+    if (row.table !== p.table || !p.selectTypes.includes(row.select_type)) return "SHAPE";
+    if (p.noKey) {
+      if (!p.types.includes(String(row.type).replace(/\|filter$/, ""))) return "TYPE";
+      const n = rowEstimate(row.rows);
+      if (n === null || n > p.maxRows) return "ROWS";
+      const extras = String(row.Extra ?? "").split(";").map((x) => x.trim()).filter(Boolean);
+      if (!extras.every((x) => EXTRAS.has(x))) return "EXTRA";
+      continue;
+    }
+    const q = rowProblem(row, { types: p.types, ref: p.ref ?? null, maxRows: p.maxRows });
+    if (q) return q;
+  }
+  return null;
+}

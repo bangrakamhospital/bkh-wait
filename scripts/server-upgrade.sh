@@ -27,8 +27,9 @@
 #    7. pm2 restart
 #    8. OPD: first install (no OPD cron line yet) -> first sync with 30 days
 #       backfill
-#    9. cron: add the bed line (every 5 min) and the OPD line (every 5 min
-#       06:00-20:55) if missing; existing lines are left as they are
+#    9. cron: add the bed line (every 5 min), the OPD line (every 5 min
+#       06:00-20:55) and the lab line (hourly at :41, db/026) if missing;
+#       existing lines are left as they are
 #   10. check GET /api/board (bedSlots present) and that
 #       GET /api/beds/occupants and GET /api/opd/waiters answer 401
 #       without a login
@@ -41,6 +42,7 @@ APP_DIR=/var/www/wait
 LOG_DIR="$APP_DIR/logs"
 BED_CRON="*/5 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-hosxp.mjs >> $LOG_DIR/sync.log 2>&1"
 OPD_CRON="*/5 6-20 * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-opd.mjs >> $LOG_DIR/sync-opd.log 2>&1"
+LAB_CRON="41 * * * * cd $APP_DIR && /usr/bin/node --env-file=$APP_DIR/.env.sync scripts/sync-lab.mjs >> $LOG_DIR/sync-lab.log 2>&1"
 
 fail() {
   echo
@@ -162,6 +164,10 @@ main() {
   if [ -f scripts/sync-opd.mjs ]; then
     node --env-file="$APP_DIR/.env.sync" scripts/sync-opd.mjs --dry-run > /dev/null || fail "3/10 OPD dry run"
   fi
+  if [ -f scripts/sync-lab.mjs ]; then
+    # one day of the lab reads (db/026), plans checked; no PostgreSQL
+    node --env-file="$APP_DIR/.env.sync" scripts/sync-lab.mjs --dry-run > /dev/null || fail "3/10 lab dry run"
+  fi
   echo "    HOSxP ok"
 
   echo "==> 4/10 migrations"
@@ -202,6 +208,9 @@ main() {
   ensure_cron 'scripts/sync-hosxp.mjs' "$BED_CRON" || fail "9/10 crontab (beds)"
   if [ -f scripts/sync-opd.mjs ]; then
     ensure_cron 'scripts/sync-opd.mjs' "$OPD_CRON" || fail "9/10 crontab (OPD)"
+  fi
+  if [ -f scripts/sync-lab.mjs ]; then
+    ensure_cron 'scripts/sync-lab.mjs' "$LAB_CRON" || fail "9/10 crontab (lab)"
   fi
   crontab -l 2>/dev/null | grep -F "$APP_DIR" | sed 's/^/    /'
 

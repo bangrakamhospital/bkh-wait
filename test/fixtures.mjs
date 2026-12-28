@@ -23,3 +23,22 @@ export function stdRow(over = {}) {
     ...over,
   };
 }
+
+/**
+ * A row of HEADS_SQL (scripts/lib/hosxp-lab.mjs) as mysql2 returns it: an
+ * OPD chemistry order with 8 items (BUN, Creatinine, Na among them),
+ * received at 09:xx on its order day, reported 30 min later.
+ */
+export function labHeadRow(over = {}) {
+  return {
+    dept: "OPD",
+    form_id: 16,
+    confirmed: 1,
+    received: 1,
+    recv_same_day: 1,
+    recv_hour: 9,
+    tat_min: 30,
+    items: "8|77,78,240",
+    ...over,
+  };
+}
